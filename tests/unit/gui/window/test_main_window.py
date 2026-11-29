@@ -65,7 +65,7 @@ class TestMainWindowAnnotationCompletion:
 
         # 完了サマリーダイアログは廃止。失敗画像 (無し) と補足を「内訳」パネルへ渡すだけ
         mock_window_with_annotation.run_details_dialog.set_run_result.assert_called_once_with(
-            [], ["model1: CPU で実行しました"]
+            [], ["model1: CPU で実行しました"], []
         )
         mock_window_with_annotation.dataset_state_manager.refresh_annotations_after_execution.assert_called_once_with(
             {"abc123def456", "xyz789ghi012"}
@@ -89,8 +89,9 @@ class TestMainWindowAnnotationCompletion:
 
         MainWindow._on_annotation_finished(mock_window_with_annotation, result)
 
+        # 失敗画像に加え、DB に残らない L1 エラーの詳細 (model_errors) も内訳パネルへ渡す (Codex P2)
         mock_window_with_annotation.run_details_dialog.set_run_result.assert_called_once_with(
-            ["/d/a.png"], []
+            ["/d/a.png"], [], result.model_errors
         )
 
     def test_on_annotation_finished_handles_empty_result(self, mock_window_with_annotation):

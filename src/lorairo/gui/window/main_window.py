@@ -2165,7 +2165,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         dialog = getattr(self, "run_details_dialog", None)
         if dialog is not None:
-            dialog.set_run_result(collect_failed_image_paths(result), list(result.execution_notes))
+            dialog.set_run_result(
+                collect_failed_image_paths(result),
+                list(result.execution_notes),
+                result.model_errors,
+            )
 
         if not self.dataset_state_manager or not self.db_manager:
             return

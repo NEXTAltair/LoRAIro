@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QWidget
 from lorairo.gui.widgets.annotation_run_details_dialog import (
     AnnotationRunDetailsDialog,
     collect_failed_image_paths,
+    error_message_text,
 )
 from lorairo.gui.workers.annotation_worker import AnnotationExecutionResult, ModelErrorDetail
 from lorairo.services.annotation_progress import (
@@ -191,3 +192,99 @@ def test_dialog_hosts_batch_jobs_panel_and_refreshes_on_show(qtbot) -> None:
     assert dialog.isAncestorOf(panel)
     dialog.show()
     panel.refresh.assert_called_once()  # type: ignore[attr-defined]
+
+
+# -- エラー詳細 (L1 result.error は DB に残らないため内訳で見せる, Codex P2) -------------
+
+
+def _l1_errors() -> list[ModelErrorDetail]:
+    return [
+        ModelErrorDetail(
+            model_name="id-b",
+            image_path="a.png",
+            error_message="rate_limited",
+            error_type="result_error",
+            raw_image_path="/data/a.png",
+        ),
+        ModelErrorDetail(
+            model_name="id-b",
+            image_path="b.png",
+            error_message="推論中にメモリ不足になりました",
+            error_type="result_error",
+            raw_image_path="/data/b.png",
+            error_code="OUT_OF_MEMORY",
+        ),
+        ModelErrorDetail(
+            model_name="unknown-model",
+            image_path="c.png",
+            error_message="Annotation result contains unexpected model_id: unknown-model",
+            error_type="integrity_violation",
+        ),
+    ]
+
+
+@pytest.mark.unit
+def test_error_message_text_labels_memory_and_integrity() -> None:
+    errors = _l1_errors()
+    assert error_message_text(errors[0]) == "rate_limited"
+    assert error_message_text(errors[1]) == "メモリ不足: 推論中にメモリ不足になりました"
+    assert error_message_text(errors[2]).startswith("整合性違反: ")
+
+
+@pytest.mark.gui
+def test_error_details_table_keeps_l1_messages(qtbot) -> None:
+    """lib の result.error (L1) は error_records に無いので、内訳でメッセージを失わずに表示する。"""
+    dialog = AnnotationRunDetailsDialog()
+    qtbot.addWidget(dialog)
+    assert dialog.table_errors.isHidden()
+
+    dialog.set_run_result(["/data/a.png", "/data/b.png"], [], _l1_errors())
+
+    table = dialog.table_errors
+    assert not table.isHidden()
+    assert dialog.label_errors.text() == "エラー詳細 (3 件)"
+    rows = [tuple(table.item(r, c).text() for c in range(3)) for r in range(table.rowCount())]
+    assert rows == [
+        ("a.png", "id-b", "rate_limited"),
+        ("b.png", "id-b", "メモリ不足: 推論中にメモリ不足になりました"),
+        (
+            "c.png",
+            "unknown-model",
+            "整合性違反: Annotation result contains unexpected model_id: unknown-model",
+        ),
+    ]
+    assert table.item(0, 0).toolTip() == "/data/a.png"
+    assert dialog.label_errors_overflow.isHidden()
+
+
+@pytest.mark.gui
+def test_failed_model_row_tooltip_shows_error_messages(qtbot) -> None:
+    """失敗モデル行のツールチップに、そのモデルのエラー文を出す (進捗受信の前後どちらでも)。"""
+    dialog = AnnotationRunDetailsDialog()
+    qtbot.addWidget(dialog)
+    dialog.set_progress("annotation_1", _progress(AnnotationPhase.COMPLETED))
+    dialog.set_run_result([], [], _l1_errors())
+
+    failed_row_tooltip = dialog.table_models.item(1, 1).toolTip()
+    assert "rate_limited" in failed_row_tooltip
+    assert "メモリ不足: 推論中にメモリ不足になりました" in failed_row_tooltip
+    assert dialog.table_models.item(0, 1).toolTip() == ""
+
+
+@pytest.mark.gui
+def test_error_details_overflow_and_reset_on_new_run(qtbot) -> None:
+    dialog = AnnotationRunDetailsDialog()
+    qtbot.addWidget(dialog)
+    many = [ModelErrorDetail(model_name="m", image_path=f"{i}.png", error_message="x") for i in range(55)]
+
+    dialog.set_run_result([], [], many)
+
+    assert dialog.table_errors.rowCount() == 50
+    assert dialog.label_errors_overflow.text() == "他 5 件のエラー"
+    assert not dialog.label_errors_overflow.isHidden()
+
+    dialog.start_new_run()
+
+    assert dialog.model_errors == []
+    assert dialog.table_errors.rowCount() == 0
+    assert dialog.table_errors.isHidden()

@@ -1,13 +1,19 @@
 """ステータスバー「内訳」から開くパネル (#1682)。
 
-今回のアノテーション実行のモデル別状態 (待機中 / 実行中 / 完了 / 失敗)、失敗画像の
-「やり直し」1 クリック導線、エラー一覧への導線、Batch API ジョブの確認・取り込み
-(旧ジョブタブ = ``BatchJobsPanel``) を 1 つのモードレスダイアログにまとめる。
+今回のアノテーション実行のモデル別状態 (待機中 / 実行中 / 完了 / 失敗)、エラー詳細
+(画像・モデル・内容)、失敗画像の「やり直し」1 クリック導線、エラー一覧への導線、
+Batch API ジョブの確認・取り込み (旧ジョブタブ = ``BatchJobsPanel``) を 1 つの
+モードレスダイアログにまとめる。
+
+lib が例外でなく ``result.error`` で返した失敗 (L1, ADR 0033) は error_records に保存され
+ないため、エラー一覧ダイアログには出ない。その診断情報 (メッセージ・メモリ不足の分類・
+整合性違反) は旧完了サマリーと同じくここのエラー詳細表で見せる。
 旧完了サマリーダイアログ (6 タブモーダル) の代わりに、終了後もここで今回の結果を見直せる。
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Signal, Slot
@@ -27,13 +33,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from lorairo.services.annotation_execution_policy import is_memory_error_code
 from lorairo.services.annotation_progress import AnnotationProgress, ModelRunStatus
 
 from .. import theme
 
 if TYPE_CHECKING:
-    from ..workers.annotation_worker import AnnotationExecutionResult
+    from ..workers.annotation_worker import AnnotationExecutionResult, ModelErrorDetail
     from .batch_jobs_panel import BatchJobsPanel
+
+# エラー詳細表に並べる最大行数 (旧完了サマリーと同じ上限)。超過分は件数だけ示す
+_MAX_ERROR_ROWS = 50
+# 内部整合性違反 (選択外の model_id が結果に混入) の error_type
+_ERROR_TYPE_INTEGRITY = "integrity_violation"
+# 失敗モデル行のツールチップに載せるエラー文の最大件数
+_MAX_TOOLTIP_ERRORS = 3
 
 _STATUS_COLORS: dict[ModelRunStatus, str] = {
     ModelRunStatus.WAITING: theme.INK_MUTED,
@@ -41,6 +55,22 @@ _STATUS_COLORS: dict[ModelRunStatus, str] = {
     ModelRunStatus.COMPLETED: theme.OK,
     ModelRunStatus.FAILED: theme.ERR,
 }
+
+
+def error_message_text(error: ModelErrorDetail) -> str:
+    """エラー詳細の表示文。メモリ不足と整合性違反は分類名を前置して区別する (ADR 0109)。
+
+    Args:
+        error: worker が集めたモデルエラー。
+
+    Returns:
+        表示用のエラー文。
+    """
+    if error.error_type == _ERROR_TYPE_INTEGRITY:
+        return f"整合性違反: {error.error_message}"
+    if is_memory_error_code(error.error_code):
+        return f"メモリ不足: {error.error_message}"
+    return error.error_message
 
 
 def collect_failed_image_paths(result: AnnotationExecutionResult) -> list[str]:
@@ -100,6 +130,8 @@ class AnnotationRunDetailsDialog(QDialog):
         self.setModal(False)
         self.resize(920, 720)
         self._failed_image_paths: list[str] = []
+        self._model_errors: list[ModelErrorDetail] = []
+        self._progress: AnnotationProgress | None = None
         self._batch_jobs_panel = batch_jobs_panel
 
         layout = QVBoxLayout(self)
@@ -134,6 +166,26 @@ class AnnotationRunDetailsDialog(QDialog):
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.table_models.setMaximumHeight(200)
         group_layout.addWidget(self.table_models)
+
+        self.label_errors = QLabel(group)
+        self.label_errors.setObjectName("labelRunErrors")
+        self.table_errors = QTableWidget(0, 3, group)
+        self.table_errors.setObjectName("tableRunErrors")
+        self.table_errors.setHorizontalHeaderLabels(["画像", "モデル", "エラー内容"])
+        self.table_errors.verticalHeader().setVisible(False)
+        self.table_errors.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table_errors.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        error_header = self.table_errors.horizontalHeader()
+        error_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        error_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        error_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table_errors.setMaximumHeight(200)
+        self.label_errors_overflow = QLabel(group)
+        self.label_errors_overflow.setObjectName("labelRunErrorsOverflow")
+        group_layout.addWidget(self.label_errors)
+        group_layout.addWidget(self.table_errors)
+        group_layout.addWidget(self.label_errors_overflow)
+        self._render_errors()
 
         self.label_notes = QLabel(group)
         self.label_notes.setObjectName("labelRunNotes")
@@ -194,21 +246,36 @@ class AnnotationRunDetailsDialog(QDialog):
         """
         self._render_progress(progress)
 
+    @property
+    def model_errors(self) -> list[ModelErrorDetail]:
+        """表示中のエラー詳細 (今回の実行のモデルエラー)。"""
+        return list(self._model_errors)
+
     def start_new_run(self) -> None:
-        """新しい実行が始まったら、前回の失敗画像と補足を消す。"""
+        """新しい実行が始まったら、前回の失敗画像・エラー詳細・補足を消す。"""
         self.set_run_result([], [])
 
-    def set_run_result(self, failed_image_paths: list[str], notes: list[str]) -> None:
-        """終了した実行の失敗画像と実行状況の補足を設定する。
+    def set_run_result(
+        self,
+        failed_image_paths: list[str],
+        notes: list[str],
+        model_errors: Sequence[ModelErrorDetail] = (),
+    ) -> None:
+        """終了した実行の失敗画像・エラー詳細・実行状況の補足を設定する。
 
         Args:
             failed_image_paths: 「やり直し」対象の画像 (パス / ID 文字列)。
             notes: CPU 実行・メモリ不足による見送りなどの補足 (ADR 0109)。
+            model_errors: 今回の実行のモデルエラー。L1 (``result.error``) は DB に残らない
+                ため、メッセージ・エラーコードをここで保持して表示する。
         """
         self._failed_image_paths = list(failed_image_paths)
+        self._model_errors = list(model_errors)
         self.label_notes.setText("\n".join(notes))
         self.label_notes.setVisible(bool(notes))
         self._update_retry_button()
+        self._render_errors()
+        self._render_progress(self._progress)
 
     def refresh(self) -> None:
         """Batch API ジョブ一覧を再読込する。"""
@@ -223,6 +290,7 @@ class AnnotationRunDetailsDialog(QDialog):
     # -- 内部 ----------------------------------------------------------------
 
     def _render_progress(self, progress: AnnotationProgress | None) -> None:
+        self._progress = progress
         if progress is None:
             self.label_run_title.setText("このセッションではまだアノテーションを実行していません")
             self.label_run_status.setText("")
@@ -239,8 +307,44 @@ class AnnotationRunDetailsDialog(QDialog):
             name_item.setToolTip(state.model_id)
             status_item = QTableWidgetItem(state.status_text())
             status_item.setForeground(QColor(_STATUS_COLORS[state.status]))
+            tooltip = self._model_error_tooltip(state.model_id)
+            if tooltip:
+                status_item.setToolTip(tooltip)
             self.table_models.setItem(row, 0, name_item)
             self.table_models.setItem(row, 1, status_item)
+
+    def _model_error_tooltip(self, model_id: str) -> str:
+        """失敗モデル行のツールチップ (そのモデルのエラー文を先頭数件) を作る。"""
+        messages = list(
+            dict.fromkeys(error_message_text(e) for e in self._model_errors if e.model_name == model_id)
+        )
+        if not messages:
+            return ""
+        lines = messages[:_MAX_TOOLTIP_ERRORS]
+        if len(messages) > _MAX_TOOLTIP_ERRORS:
+            lines.append(f"他 {len(messages) - _MAX_TOOLTIP_ERRORS} 種類のエラー")
+        return "\n".join(lines)
+
+    def _render_errors(self) -> None:
+        """エラー詳細表 (画像・モデル・内容) を描画する。エラーが無ければ隠す。"""
+        errors = self._model_errors
+        shown = errors[:_MAX_ERROR_ROWS]
+        self.table_errors.setRowCount(len(shown))
+        for row, error in enumerate(shown):
+            image_item = QTableWidgetItem(error.image_path)
+            if error.raw_image_path:
+                image_item.setToolTip(error.raw_image_path)
+            message_item = QTableWidgetItem(error_message_text(error))
+            message_item.setToolTip(error.error_message)
+            self.table_errors.setItem(row, 0, image_item)
+            self.table_errors.setItem(row, 1, QTableWidgetItem(error.model_name))
+            self.table_errors.setItem(row, 2, message_item)
+        self.label_errors.setText(f"エラー詳細 ({len(errors)} 件)")
+        overflow = len(errors) - len(shown)
+        self.label_errors_overflow.setText(f"他 {overflow} 件のエラー" if overflow > 0 else "")
+        for widget in (self.label_errors, self.table_errors):
+            widget.setVisible(bool(errors))
+        self.label_errors_overflow.setVisible(overflow > 0)
 
     def _update_retry_button(self) -> None:
         count = len(self._failed_image_paths)
