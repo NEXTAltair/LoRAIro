@@ -37,7 +37,6 @@ from PySide6.QtWidgets import (
 )
 
 from ...database.db_core import resolve_stored_path
-from ...database.repository.dataset import DatasetRepository
 from ...services.export_overlay import ExportOverlayPlan, ExportTagOverlay, ScopedOverlayRule
 from ...services.service_container import SERVICE_WIRING_ERRORS
 from ...services.staging_tag_aggregation import StagingTagAggregationService
@@ -48,7 +47,6 @@ from ..state.staging_state import StagingStateManager
 from ..widgets.dataset_export_worker import DatasetExportWorker
 from ..widgets.export_overlay_bar import ExportOverlayBar
 from ..widgets.image_preview import ImagePreviewWidget
-from ..widgets.kohya_version_export_dialog import KohyaVersionExportDialog
 from ..widgets.selected_image_details_widget import SelectedImageDetailsWidget
 from ..widgets.staging_tag_panel import StagingTagPanel
 from ..widgets.thumbnail_selector_widget import ThumbnailSelectorWidget
@@ -74,6 +72,9 @@ class ExportTabWidget(QWidget):
 
     # アノテーション点検ダイアログを開く要求 (#1682)。MainWindow がダイアログを表示する。
     annotation_review_requested = Signal()
+    # 版の管理 (旧「Kohya 版を書き出す…」) をデータセットタブで開く要求 (#1683)。
+    # MainWindow がデータセットタブへ切り替える。
+    dataset_tab_requested = Signal()
 
     def __init__(
         self,
@@ -162,7 +163,7 @@ class ExportTabWidget(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # 取り込んだ Kohya データセットの版の書き出し (Issue #1456)。ステージング集合とは独立の操作
+        # 上部の操作行 (アノテーション点検・データセットタブへの切り替え)
         kohya_row = QHBoxLayout()
         kohya_row.setContentsMargins(6, 4, 6, 4)
         # アノテーション点検 (Clef) のタグ編集補助 (#1682、旧結果タブから移設)。
@@ -175,13 +176,13 @@ class ExportTabWidget(QWidget):
         self._annotation_review_button.clicked.connect(self.annotation_review_requested)
         kohya_row.addWidget(self._annotation_review_button)
         kohya_row.addStretch(1)
-        self._kohya_export_button = QPushButton("Kohya 版を書き出す…")
-        self._kohya_export_button.setObjectName("kohyaVersionExportButton")
+        # 版の一覧・書き出しはデータセットタブへ移した (#1683)。ここは切り替えの導線だけ置く
+        self._kohya_export_button = QPushButton("データセットの版を管理…")
+        self._kohya_export_button.setObjectName("openDatasetTabButton")
         self._kohya_export_button.setToolTip(
-            "取り込んだ Kohya データセットの版を一覧し、Kohya-ss 形式で書き出す"
+            "データセットタブへ切り替え、取り込んだ版の一覧・Kohya-ss 形式での書き出しを行う"
         )
-        self._kohya_export_button.setEnabled(self._db_manager is not None)
-        self._kohya_export_button.clicked.connect(self.open_kohya_version_export_dialog)
+        self._kohya_export_button.clicked.connect(self.dataset_tab_requested)
         kohya_row.addWidget(self._kohya_export_button)
         root.addLayout(kohya_row)
 
@@ -214,21 +215,12 @@ class ExportTabWidget(QWidget):
         root.addWidget(self._overlay_bar)
 
     @Slot()
-    def open_kohya_version_export_dialog(self) -> None:
-        """Kohya データセットの版の一覧・書き出しダイアログを開く (Issue #1456)。"""
-        if self._db_manager is None:
-            return
-        repository = DatasetRepository(session_factory=self._db_manager.image_repo.session_factory)
-        dialog = KohyaVersionExportDialog(repository, self)
-        tags_mutated = getattr(dialog, "tags_mutated", None)
-        if tags_mutated is not None:
-            tags_mutated.connect(self._on_kohya_tags_mutated)
-        dialog.exec()
-        dialog.deleteLater()
+    def refresh_after_dataset_tags_mutated(self) -> None:
+        """版の学習テキストのタグ反映・取り消し後に集計・選択状態・プレビューを更新する (#1490)。
 
-    @Slot()
-    def _on_kohya_tags_mutated(self) -> None:
-        """Kohya 学習テキストのタグ反映・取り消し後に集計・選択状態・プレビューを更新する (#1490)。"""
+        タグ反映・取り消しはデータセットタブで行う (#1683)。MainWindow が
+        ``DatasetTabWidget.tags_mutated`` をこのスロットへつなぐ。
+        """
         if not self._image_ids:
             return
         active = self._active_filter_tag

@@ -88,16 +88,17 @@ class TestMainWindowTabInitialization:
         assert main_window_with_tabs.tabWidgetMainMode is not None
         assert isinstance(main_window_with_tabs.tabWidgetMainMode, QTabWidget)
 
-    def test_five_tabs_created(self, main_window_with_tabs):
-        """5 つのタブ（検索/アノテーション/エクスポート/マップ/CLI）が作成される (#1682)
+    def test_six_tabs_created(self, main_window_with_tabs):
+        """6 つのタブ（検索/アノテーション/データセット/エクスポート/マップ/CLI）が作成される (#1683)
 
-        ジョブ / 結果 / エラータブは廃止し、ステータスバーと「内訳」パネル・ダイアログへ移した。
+        ジョブ / 結果 / エラータブは廃止し (#1682)、データセットの版管理をメインタブへ昇格した (#1683)。
         """
         tab_widget = main_window_with_tabs.tabWidgetMainMode
-        assert tab_widget.count() == 5
+        assert tab_widget.count() == 6
         assert [tab_widget.tabText(i) for i in range(tab_widget.count())] == [
             "検索",
             "アノテーション",
+            "データセット",
             "エクスポート",
             "マップ",
             "CLI",
@@ -114,14 +115,76 @@ class TestMainWindowTabInitialization:
         assert "tabErrors" not in names
 
     def test_tab_order(self, main_window_with_tabs):
-        """タブ順序: 検索 → アノテーション → エクスポート → マップ → CLI"""
+        """タブ順序: 検索 → アノテーション → データセット → エクスポート → マップ → CLI"""
         window = main_window_with_tabs
         tab_widget = window.tabWidgetMainMode
         assert tab_widget.widget(0) is window.tabWorkspace
         assert tab_widget.widget(1) is window.tabBatchTag
-        assert tab_widget.widget(2) is window.tabExport
-        assert tab_widget.widget(3) is window.tabMap
-        assert tab_widget.widget(4) is window.cli_tab
+        assert tab_widget.widget(2) is window.dataset_tab
+        assert tab_widget.widget(3) is window.tabExport
+        assert tab_widget.widget(4) is window.tabMap
+        assert tab_widget.widget(5) is window.cli_tab
+
+    def test_dataset_tab_embeds_version_panel(self, main_window_with_tabs):
+        """データセットタブが DatasetTabWidget で常設され、版の一覧・操作パネルを内包する (#1683)"""
+        from lorairo.gui.tab.dataset_tab import DatasetTabWidget
+        from lorairo.gui.widgets.kohya_version_panel import KohyaVersionPanel
+
+        window = main_window_with_tabs
+        dataset_tab = window.tabWidgetMainMode.widget(2)
+        assert isinstance(dataset_tab, DatasetTabWidget)
+        assert dataset_tab.objectName() == "tabDataset"
+        assert window.dataset_tab is dataset_tab
+        assert isinstance(dataset_tab.version_panel, KohyaVersionPanel)
+
+    def test_export_tab_button_switches_to_dataset_tab(self, main_window_with_tabs):
+        """エクスポートタブの「データセットの版を管理…」でデータセットタブへ切り替わる (#1683)"""
+        window = main_window_with_tabs
+        window.tabWidgetMainMode.setCurrentWidget(window.tabExport)
+
+        window.export_tab._kohya_export_button.click()
+
+        assert window.tabWidgetMainMode.currentWidget() is window.dataset_tab
+
+    def test_dataset_tab_build_request_opens_search_tab_dialog(self, main_window_with_tabs, monkeypatch):
+        """「+ 新しい版を作成…」は検索タブの選択画像で版の作成ダイアログを開き、作成後に一覧を読み直す"""
+        window = main_window_with_tabs
+        dialog = Mock()
+        monkeypatch.setattr(window.search_tab, "create_version_build_dialog", lambda: dialog)
+
+        window.dataset_tab.build_version_button.click()
+
+        dialog.version_built.connect.assert_called_once_with(window.dataset_tab.refresh)
+        dialog.exec.assert_called_once_with()
+
+    def test_dataset_tab_build_request_without_selection_shows_status(
+        self, main_window_with_tabs, monkeypatch
+    ):
+        """画像が選ばれていなければダイアログを開かず、ステータスバーで案内する (#1683)"""
+        window = main_window_with_tabs
+        monkeypatch.setattr(window.search_tab, "create_version_build_dialog", lambda: None)
+
+        window.dataset_tab.build_version_button.click()
+
+        assert "検索タブで選んで" in window.statusBar().currentMessage()
+
+    def test_dataset_tab_tags_mutated_refreshes_export_tab(self, main_window_with_tabs, monkeypatch):
+        """データセットタブのタグ反映・取り消しでエクスポートタブを読み直す (#1490 → #1683)"""
+        window = main_window_with_tabs
+        calls: list[bool] = []
+        # 接続済みの bound method の中から呼ばれる処理を差し替えて、呼ばれたことを見る
+        monkeypatch.setattr(
+            window.export_tab, "_invalidate_staged_metadata_cache", lambda: calls.append(True)
+        )
+        monkeypatch.setattr(window.export_tab, "_image_ids", [1])
+        monkeypatch.setattr(window.export_tab, "_ensure_staged_metadata_cached", lambda _ids: None)
+        monkeypatch.setattr(window.export_tab, "_on_filter_tag_changed", lambda _tag: None)
+        monkeypatch.setattr(window.export_tab, "_aggregation_service", None)
+        monkeypatch.setattr(window.export_tab, "_dataset_state_manager", None)
+
+        window.dataset_tab.tags_mutated.emit()
+
+        assert calls == [True]
 
     def test_error_list_dialog_embeds_triage_widget(self, main_window_with_tabs):
         """エラー一覧はモードレスダイアログで ErrorsTriageWidget を内包する (#871, #1682)"""
@@ -141,7 +204,7 @@ class TestMainWindowTabInitialization:
         from lorairo.gui.widgets.export_overlay_bar import ExportOverlayBar
         from lorairo.gui.widgets.staging_tag_panel import StagingTagPanel
 
-        export_container = main_window_with_tabs.tabWidgetMainMode.widget(2)
+        export_container = main_window_with_tabs.tabWidgetMainMode.widget(3)
         assert export_container.objectName() == "tabExport"
         export_tab = main_window_with_tabs.export_tab
         assert isinstance(export_tab, ExportTabWidget)
@@ -156,7 +219,7 @@ class TestMainWindowTabInitialization:
 
         window = main_window_with_tabs
         tab_widget = window.tabWidgetMainMode
-        cli_tab = tab_widget.widget(4)
+        cli_tab = tab_widget.widget(5)
         assert isinstance(cli_tab, CliTabWidget)
         assert window.cli_tab is cli_tab
         assert isinstance(cli_tab.reference, CliReferenceWidget)
@@ -443,7 +506,7 @@ class TestTabSwitching:
         assert expected.issubset(sequences)
 
     def test_navigate_menu_action_switches_tab(self, main_window_with_tabs):
-        """移動メニューのアクション発火でメインタブが切り替わる (#1682: Ctrl+1..5 = 表示順)。"""
+        """移動メニューのアクション発火でメインタブが切り替わる (#1683: Ctrl+1..6 = 表示順)。"""
         window = main_window_with_tabs
         tab_widget = window.tabWidgetMainMode
         action_by_seq = {a.shortcut().toString(): a for a in window.menuNavigate.actions()}
@@ -451,9 +514,10 @@ class TestTabSwitching:
         expected = {
             "Ctrl+1": window.tabWorkspace,
             "Ctrl+2": window.tabBatchTag,
-            "Ctrl+3": window.tabExport,
-            "Ctrl+4": window.tabMap,
-            "Ctrl+5": window.cli_tab,
+            "Ctrl+3": window.dataset_tab,
+            "Ctrl+4": window.tabExport,
+            "Ctrl+5": window.tabMap,
+            "Ctrl+6": window.cli_tab,
         }
         for sequence, tab in expected.items():
             action_by_seq[sequence].trigger()
