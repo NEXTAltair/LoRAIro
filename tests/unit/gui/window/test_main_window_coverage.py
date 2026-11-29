@@ -167,10 +167,11 @@ class TestBatchRegistrationHandlers:
 
         mock_window = Mock()
         mock_window.result_handler_service = Mock()
-        mock_window.database_registration_completed = Mock()
         result = Mock()
         MainWindow._on_batch_registration_finished(mock_window, result)
         mock_window.result_handler_service.handle_batch_registration_finished.assert_called_once()
+        # 取り込み完了後は検索をやり直す (#1680)
+        mock_window._reload_search_after_import.assert_called_once_with(refresh_dataset_usage=False)
 
     def test_on_batch_registration_finished_fallback_without_result_handler(self):
         from lorairo.gui.window.main_window import MainWindow
@@ -182,7 +183,8 @@ class TestBatchRegistrationHandlers:
         MainWindow._on_batch_registration_finished(mock_window, result)
         mock_window.statusBar().showMessage.assert_called()
 
-    def test_on_batch_registration_error_calls_qmessagebox(self):
+    def test_on_batch_registration_error_uses_import_error_dialog(self):
+        """登録の失敗は学習データセットの取り込みと同じ形で知らせる (#1680)。"""
         from lorairo.gui.window.main_window import MainWindow
 
         mock_window = Mock()
@@ -190,7 +192,23 @@ class TestBatchRegistrationHandlers:
         mock_window.error_notification_widget = Mock()
         with patch("lorairo.gui.window.main_window.show_critical") as mock_critical:
             MainWindow._on_batch_registration_error(mock_window, "登録エラー")
-            mock_critical.assert_called_once()
+            mock_critical.assert_not_called()
+        mock_window.result_handler_service.handle_import_error.assert_called_once_with(
+            "取り込みエラー", "登録エラー"
+        )
+
+    def test_on_batch_registration_error_calls_qmessagebox_without_result_handler(self):
+        from lorairo.gui.window.main_window import MainWindow
+
+        mock_window = Mock()
+        mock_window.progress_state_service = Mock()
+        mock_window.error_notification_widget = Mock()
+        mock_window.result_handler_service = None
+        with patch("lorairo.gui.window.main_window.show_critical") as mock_critical:
+            MainWindow._on_batch_registration_error(mock_window, "登録エラー")
+            mock_critical.assert_called_once_with(
+                mock_window, "取り込みエラー", "取り込みに失敗しました。", detail="登録エラー"
+            )
 
     def test_on_batch_registration_error_updates_notification_widget(self):
         from lorairo.gui.window.main_window import MainWindow

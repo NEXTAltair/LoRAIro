@@ -1,6 +1,7 @@
 # src/lorairo/services/worker_service.py
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -89,10 +90,8 @@ class WorkerService(QObject):
     batch_import_error = Signal(str)  # error_message
     batch_import_canceled = Signal(str)  # worker_id
 
-    dataset_import_started = Signal(str)  # worker_id
     dataset_import_finished = Signal(object)  # DatasetImportResult
     dataset_import_error = Signal(str)  # error_message
-    dataset_import_canceled = Signal(str)  # worker_id
 
     model_install_started = Signal(str)  # worker_id (Issue #754)
     model_install_finished = Signal(object)  # ModelInstallResult
@@ -190,23 +189,12 @@ class WorkerService(QObject):
 
     # === Database Registration ===
 
-    def start_batch_registration(self, directory: Path) -> str:
-        """
-        バッチ登録開始
-
-        Args:
-            directory: 登録対象ディレクトリ
-
-        Returns:
-            str: ワーカーID
-        """
-        return self.start_batch_registration_with_fsm(directory, self.fsm)
-
     def start_batch_registration_with_fsm(
         self,
         directory: Path,
         fsm: FileSystemManager,
         folder_tags: FolderCommonTags | None = None,
+        all_image_tags: Sequence[str] = (),
     ) -> str:
         """
         バッチ登録開始（FileSystemManager指定版）
@@ -215,11 +203,14 @@ class WorkerService(QObject):
             directory: 登録対象ディレクトリ
             fsm: 初期化済みFileSystemManager
             folder_tags: サブフォルダ (directory からの相対パス) → 共通タグ (Issue #1409)
+            all_image_tags: 直下・サブフォルダを問わず全画像に付けるタグ (#1680)
 
         Returns:
             str: ワーカーID
         """
-        worker = DatabaseRegistrationWorker(directory, self.db_manager, fsm, folder_tags=folder_tags)
+        worker = DatabaseRegistrationWorker(
+            directory, self.db_manager, fsm, folder_tags=folder_tags, all_image_tags=all_image_tags
+        )
         worker_id = f"batch_reg_{uuid.uuid4().hex[:8]}"
         self._register_operation(worker_id, OperationType.BATCH_REGISTRATION)
 
@@ -388,20 +379,6 @@ class WorkerService(QObject):
             if self._gpu_active_worker_id == worker_id:
                 self._gpu_active_worker_id = None
             raise RuntimeError(f"アノテーションワーカー開始失敗: {worker_id}")
-
-    def cancel_annotation(self, worker_id: str) -> bool:
-        """アノテーションキャンセル
-
-        queued (GPU 直列キュー待機中) のジョブは実行前に即時取り消す (ADR 0066 §6)。
-        """
-        if worker_id.startswith("dataset_import_"):
-            # 取り込みは版を先にコミットしてから複数トランザクションで書くため、強制終了すると
-            # 不完全な版が残って同名で再実行できなくなる。中断点を持たせるまでキャンセルを拒否する
-            logger.warning(f"データセット取り込みはキャンセルできません: {worker_id}")
-            return False
-        if self._cancel_queued_gpu_job(worker_id):
-            return True
-        return self._request_annotation_cancel(worker_id)
 
     # === Model Install (Issue #754, ADR 0066 §5) ===
 
@@ -1011,7 +988,6 @@ class WorkerService(QObject):
             self.batch_import_started.emit(worker_id)
         elif worker_id.startswith("dataset_import_"):
             operation_name = "データセット取り込み"
-            self.dataset_import_started.emit(worker_id)
         elif worker_id.startswith("annotation_"):
             operation_name = "アノテーション処理"
             self.enhanced_annotation_started.emit(worker_id)
@@ -1146,7 +1122,6 @@ class WorkerService(QObject):
         canceled_dispatch: dict[str, tuple[Any, str | None]] = {
             "batch_reg": (self.batch_registration_canceled, "current_registration_worker_id"),
             "batch_import": (self.batch_import_canceled, "current_batch_import_worker_id"),
-            "dataset_import": (self.dataset_import_canceled, "current_dataset_import_worker_id"),
             "annotation": (self.enhanced_annotation_canceled, "current_annotation_worker_id"),
             "model_install": (self.model_install_canceled, None),
             "search": (self.search_canceled, "current_search_worker_id"),

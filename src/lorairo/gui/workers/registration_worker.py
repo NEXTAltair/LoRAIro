@@ -1,6 +1,7 @@
 """データベース登録専用ワーカー"""
 
 import traceback
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -61,6 +62,7 @@ class DatabaseRegistrationResult:
     directory: Path | None = None
     detail: list[RegistrationDetailItem] = field(default_factory=list)
     folder_tag_added_count: int = 0
+    all_image_tag_added_count: int = 0
     cancelled: bool = False
     total_count: int = 0
     interrupted_file: str | None = None
@@ -85,6 +87,7 @@ class DatabaseRegistrationWorker(LoRAIroWorkerBase[DatabaseRegistrationResult]):
         db_manager: "ImageDatabaseManager",
         fsm: "FileSystemManager",
         folder_tags: FolderCommonTags | None = None,
+        all_image_tags: Sequence[str] = (),
     ) -> None:
         super().__init__(db_manager=db_manager)
         self.directory = directory
@@ -95,6 +98,10 @@ class DatabaseRegistrationWorker(LoRAIroWorkerBase[DatabaseRegistrationResult]):
         self.folder_tags: dict[Path, tuple[str, ...]] = {
             folder: tuple(tags) for folder, tags in (folder_tags or {}).items() if tags
         }
+        # 全画像に付けるタグ (#1680)。空白だけの要素を除き、順序を保って重複を落とす
+        self.all_image_tags: tuple[str, ...] = tuple(
+            dict.fromkeys(tag.strip() for tag in all_image_tags if tag.strip())
+        )
 
     def execute(self) -> DatabaseRegistrationResult:
         """データベース登録処理を実行する。
@@ -144,6 +151,8 @@ class DatabaseRegistrationWorker(LoRAIroWorkerBase[DatabaseRegistrationResult]):
         detail: list[RegistrationDetailItem] = []
         # Issue #1409: 共通タグ対象サブフォルダ → 画像 ID (重複画像は既存 ID)
         folder_image_ids: dict[Path, list[int]] = {}
+        # #1680: 全画像タグの対象 (直下・サブフォルダを問わず登録または重複で既存の画像 ID)
+        all_image_ids: list[int] = []
         current_path: Path | None = None
 
         try:
@@ -172,6 +181,8 @@ class DatabaseRegistrationWorker(LoRAIroWorkerBase[DatabaseRegistrationResult]):
                     tag_id_cache=tag_id_cache,
                 )
                 current_path = None
+                if image_id is not None and self.all_image_tags:
+                    all_image_ids.append(image_id)
                 folder = self._folder_tag_key(image_path)
                 if image_id is not None and folder is not None:
                     folder_image_ids.setdefault(folder, []).append(image_id)
@@ -192,7 +203,7 @@ class DatabaseRegistrationWorker(LoRAIroWorkerBase[DatabaseRegistrationResult]):
                 total_count=total_count,
                 interrupted_file=current_path.name if current_path is not None else None,
             )
-            # サブフォルダ共通タグは全画像の登録後にまとめて付けるため、中断時は付けない。
+            # 全画像タグとサブフォルダ共通タグは全画像の登録後にまとめて付けるため、中断時は付けない。
             # 同じフォルダの再登録で付く (既に同じタグを持つ画像は skip される)。
             logger.info(
                 f"データベース登録を中断: 処理済み={len(detail)}/{total_count}件, "
@@ -200,12 +211,15 @@ class DatabaseRegistrationWorker(LoRAIroWorkerBase[DatabaseRegistrationResult]):
             )
             return result
 
+        # 全画像タグを先に、サブフォルダの共通タグを後に付ける (同じタグは DB 側で skip される)
+        all_image_tag_added_count = self._apply_all_image_tags(all_image_ids)
         folder_tag_added_count = self._apply_folder_common_tags(folder_image_ids)
 
         # 完了処理
         self._report_progress(100, "データベース登録完了")
         result = self._build_registration_result(stats, processed_paths, detail, start_time)
         result.folder_tag_added_count = folder_tag_added_count
+        result.all_image_tag_added_count = all_image_tag_added_count
         result.total_count = total_count
         return result
 
@@ -268,13 +282,44 @@ class DatabaseRegistrationWorker(LoRAIroWorkerBase[DatabaseRegistrationResult]):
         )
         return added_total
 
-    def _save_folder_tag_error(self, folder: Path, error: SQLAlchemyError) -> None:
+    def _apply_all_image_tags(self, image_ids: list[int]) -> int:
+        """全画像に付けるタグを手動タグとして付ける (#1680)。
+
+        サブフォルダ共通タグと同じく、入力した表記のまま保存し、既に同じタグを持つ画像は
+        skip する。保存に失敗しても登録結果は残し、エラーレコードを残す。
+
+        Args:
+            image_ids: 登録 (または重複で既存) の画像 ID。登録順。
+
+        Returns:
+            実際に追加したタグの件数。
+        """
+        if not self.all_image_tags or not image_ids:
+            return 0
+        self._report_progress(95, "全画像に付けるタグを付与中...")
+        unique_ids = list(dict.fromkeys(image_ids))
+        added_total = 0
+        try:
+            for tag in self.all_image_tags:
+                added_total += self.db_manager.add_verbatim_manual_tag_batch(unique_ids, tag)
+        except SQLAlchemyError as e:
+            logger.opt(exception=True).error("全画像に付けるタグの保存に失敗")
+            self._save_folder_tag_error(Path("."), e, label="全画像に付けるタグ")
+        logger.info(
+            f"全画像タグ付与完了: 画像={len(unique_ids)}, タグ={len(self.all_image_tags)}, "
+            f"追加={added_total}件"
+        )
+        return added_total
+
+    def _save_folder_tag_error(
+        self, folder: Path, error: SQLAlchemyError, label: str = "サブフォルダ共通タグ"
+    ) -> None:
         """共通タグ保存失敗をエラーレコードへ残す (二次エラーはログのみ)。"""
         try:
             self.db_manager.save_error_record(
                 operation_type="registration",
                 error_type=type(error).__name__,
-                error_message=f"サブフォルダ共通タグの保存に失敗: {error}",
+                error_message=f"{label}の保存に失敗: {error}",
                 image_id=None,
                 stack_trace=traceback.format_exc(),
                 file_path=str(self.directory / folder),

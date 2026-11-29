@@ -8,7 +8,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from lorairo.gui.services.result_handler_service import ResultHandlerService
+from lorairo.gui.services.result_handler_service import (
+    IMPORT_DONE_MESSAGE,
+    ResultHandlerService,
+    registration_status_message,
+)
+from lorairo.gui.workers.registration_worker import DatabaseRegistrationResult
+from lorairo.services.dataset_import_service import DatasetImportResult
 
 
 @pytest.fixture
@@ -62,13 +68,8 @@ class TestHandleBatchRegistrationFinished:
         result.total_processing_time = 12.5
         result.variant_count = 0
 
-        completion_signal = Mock()
-        completion_signal.emit = Mock()
-
         # Execute
-        service.handle_batch_registration_finished(
-            result, status_bar=mock_status_bar, completion_signal=completion_signal
-        )
+        service.handle_batch_registration_finished(result, status_bar=mock_status_bar)
 
         # Assert
         # 進捗は常設部品が担うため、結果通知を消す clearMessage は呼ばない (ADR 0108)
@@ -77,7 +78,6 @@ class TestHandleBatchRegistrationFinished:
         assert "登録=100" in mock_status_bar.showMessage.call_args[0][0]
         assert "別版=0" in mock_status_bar.showMessage.call_args[0][0]
         assert "スキップ=10" in mock_status_bar.showMessage.call_args[0][0]
-        completion_signal.emit.assert_called_once_with(100)
 
     def test_handle_registration_shows_summary_widget(self, service, mock_status_bar):
         """summary_widget があれば show_result に委譲し、statusBar フラッシュは出さない。
@@ -93,19 +93,15 @@ class TestHandleBatchRegistrationFinished:
 
         summary_widget = Mock()
         summary_widget.show_result = Mock()
-        completion_signal = Mock()
-        completion_signal.emit = Mock()
 
         service.handle_batch_registration_finished(
             result,
             status_bar=mock_status_bar,
-            completion_signal=completion_signal,
             summary_widget=summary_widget,
         )
 
         summary_widget.show_result.assert_called_once_with(result)
         mock_status_bar.showMessage.assert_not_called()
-        completion_signal.emit.assert_called_once_with(9)
 
     def test_handle_registration_without_status_bar(self, service):
         """ステータスバー無し"""
@@ -274,3 +270,46 @@ class TestHandleModelSyncCompleted:
 
         # Execute - エラーなく完了すること
         service.handle_model_sync_completed(sync_result, status_bar=None)
+
+
+# --- 取り込み 2 経路の完了・失敗 (#1680) ---
+
+
+def test_dataset_import_finished_goes_to_summary_and_status_bar():
+    service = ResultHandlerService(parent=None)
+    status_bar, summary = Mock(), Mock()
+    result = DatasetImportResult(1, 3, 2, 10, 0, [], images_without_text=1)
+    service.handle_dataset_import_finished(result, "mychar", status_bar=status_bar, summary_widget=summary)
+    summary.show_dataset_import_result.assert_called_once_with(result, "mychar")
+    status_bar.showMessage.assert_called_once_with(IMPORT_DONE_MESSAGE, 8000)
+
+
+def test_import_error_uses_one_dialog_shape(monkeypatch):
+    shown = []
+    monkeypatch.setattr(
+        "lorairo.gui.services.result_handler_service.show_critical",
+        lambda parent, title, text, detail=None: shown.append((title, text, detail)),
+    )
+    ResultHandlerService(parent=None).handle_import_error("取り込みエラー", "boom")
+    assert shown == [("取り込みエラー", "取り込みに失敗しました。", "boom")]
+
+
+def test_registration_status_message_reports_completion():
+    result = DatabaseRegistrationResult(1, 0, 0, [], 0.1)
+    assert registration_status_message(result) == IMPORT_DONE_MESSAGE
+
+
+def test_cancelled_registration_status_message_reports_interruption():
+    """中断した登録を「完了」と案内せず、処理済み件数と再登録の案内を出す (#1621)。"""
+    result = DatabaseRegistrationResult(
+        registered_count=2,
+        skipped_count=0,
+        error_count=0,
+        processed_paths=[],
+        total_processing_time=1.0,
+        cancelled=True,
+        total_count=5,
+    )
+    assert registration_status_message(result) == (
+        "画像の登録を中断しました（2/5 件処理済み。同じフォルダを再登録すると残りを登録できます）"
+    )

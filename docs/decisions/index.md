@@ -111,3 +111,4 @@
 * [model_id が空のタグ行に出所を持たせる (擬似モデル SIDECAR_IMPORT / IMAGE_PROCESSING)](0111-tag-provenance-pseudo-models.md)
 * [プロジェクトを横断した画像の検索・コピーと由来の記録](0112-cross-project-image-copy-and-origins.md)
 * [複数プロジェクトを画像・タグ・データセットの版履歴ごと統合する](0113-project-merge-with-version-history.md)
+* [GUI は 1 画面 1 作業で組み、取り込みは 1 つのダイアログで作業を切り替える](0114-gui-one-screen-one-task.md)
