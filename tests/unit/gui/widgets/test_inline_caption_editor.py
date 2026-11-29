@@ -84,6 +84,46 @@ class TestInlineCaptionEditor:
         assert not editor.is_dirty()
 
 
+class TestDraftConflict:
+    """下書き保持中に他の操作でキャプションが変わったときの競合検出 (#1685 Codex P2)。"""
+
+    def test_reload_with_changed_caption_marks_conflict_and_keeps_base(
+        self, editor: InlineCaptionEditor
+    ) -> None:
+        """一括編集などで最新の行が変わっても、保存基準は編集開始時の行のまま残し競合を立てる。"""
+        editor.set_image(3, _rows("old", caption_id=8))
+        editor.set_text("my draft")
+        editor.set_image(3, _rows("old appended", caption_id=8))
+        assert editor.text() == "my draft"
+        assert editor.has_conflict()
+        assert editor.captions()[0]["caption"] == "old"
+        assert editor._status_label.text() == "他の操作で変更あり"
+
+    def test_reload_with_same_caption_is_not_conflict(self, editor: InlineCaptionEditor) -> None:
+        """タグ編集などキャプションが変わらない再読込は競合にしない。"""
+        editor.set_image(3, _rows("old"))
+        editor.set_text("my draft")
+        editor.set_image(3, _rows("old"))
+        assert not editor.has_conflict()
+
+    def test_conflict_when_caption_created_while_drafting_new(self, editor: InlineCaptionEditor) -> None:
+        """未設定画像で下書き中に一括編集で行が作られた場合も競合にする (新規作成で二重化させない)。"""
+        editor.set_image(4, [])
+        editor.set_text("my new caption")
+        editor.set_image(4, _rows("batch default", caption_id=20))
+        assert editor.has_conflict()
+        assert editor.captions() == []
+
+    def test_revert_loads_latest_and_clears_conflict(self, editor: InlineCaptionEditor) -> None:
+        editor.set_image(3, _rows("old"))
+        editor.set_text("my draft")
+        editor.set_image(3, _rows("newer"))
+        editor._revert_btn.click()
+        assert editor.text() == "newer"
+        assert not editor.has_conflict()
+        assert not editor.is_dirty()
+
+
 class TestDetailsWidgetInlineCaption:
     """SelectedImageDetailsWidget へ差し込んだ直接編集欄の保存経路。"""
 
@@ -158,6 +198,30 @@ class TestDetailsWidgetInlineCaption:
         warn.assert_called_once()
         assert editor.text() == "new"
         assert editor.is_dirty()
+
+    def test_conflicting_draft_is_not_saved(
+        self, details: SelectedImageDetailsWidget, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """一括編集後の再読込で競合した下書きは、書き込まずに警告して残す (#1685 Codex P2)。"""
+        import lorairo.gui.widgets.selected_image_details_widget as module
+
+        editor = details.enable_inline_caption_editor()
+        writer = MagicMock()
+        writer.edit_caption.return_value = True
+        details._image_db_write_service = writer
+        details.current_image_id = 3
+        editor.set_image(3, _rows("old", caption_id=8))
+        warn = MagicMock()
+        monkeypatch.setattr(module, "show_warning", warn)
+
+        editor.set_text("my draft")
+        editor.set_image(3, _rows("old appended", caption_id=8))
+        editor._save_btn.click()
+
+        writer.edit_caption.assert_not_called()
+        writer.update_caption.assert_not_called()
+        warn.assert_called_once()
+        assert editor.text() == "my draft"
 
     def test_clear_display_empties_editor(self, details: SelectedImageDetailsWidget) -> None:
         editor = details.enable_inline_caption_editor()

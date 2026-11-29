@@ -73,6 +73,7 @@ class TestComputeCaptionEdit:
             ("a red dress", "replace", "blue", "red", "a blue dress"),
             ("a red dress", "replace", "", "red ", "a dress"),
             ("", "set_if_empty", "new caption", "", "new caption"),
+            ("long_hair blue_eyes", "replace", " ", "_", "long hair blue eyes"),
         ],
     )
     def test_modes(self, current: str, mode: str, text: str, find: str, expected: str) -> None:

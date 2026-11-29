@@ -45,8 +45,13 @@ class InlineCaptionEditor(QWidget):
         """
         super().__init__(parent)
         self._image_id: int | None = None
+        # 保存の基準 (編集開始時点の行と文字列)。下書き保持中は再読込でも更新しない。
         self._captions: list[dict[str, Any]] = []
         self._saved_text = ""
+        # 再読込で届いた最新の行と文字列 (競合時の「元に戻す」で使う)。
+        self._latest_captions: list[dict[str, Any]] = []
+        self._latest_text = ""
+        self._conflict = False
         self._setup_ui()
         self._update_state()
 
@@ -109,22 +114,37 @@ class InlineCaptionEditor(QWidget):
     def set_image(self, image_id: int | None, captions: list[dict[str, Any]]) -> None:
         """表示対象の画像とキャプション行を設定する。
 
-        同じ画像で未保存の編集がある場合は入力を保持し、保存済みの基準だけ更新する。
+        同じ画像で未保存の編集がある場合は入力を保持する。このとき保存時の楽観的競合チェック
+        (``expected_text``) の基準は編集を始めた時点の行のまま残し、再読込で届いた最新の行は
+        別に持つ。最新のエクスポート用キャプションが基準と違えば「競合」とし、保存させずに
+        ``has_conflict()`` で知らせる (一括編集などの結果を下書きで黙って上書きしない、#1685 Codex P2)。
 
         Args:
             image_id: 画像 ID。None で空表示 (編集不可)。
             captions: 画像のキャプション行 (リポジトリ形式)。
         """
+        latest = [dict(row) for row in captions]
+        latest_row = resolve_export_caption(latest)
+        latest_text = str(latest_row.get("caption", "")) if latest_row is not None else ""
         keep_draft = image_id is not None and image_id == self._image_id and self.is_dirty()
         self._image_id = image_id
-        self._captions = [dict(row) for row in captions]
-        row = resolve_export_caption(self._captions)
-        self._saved_text = str(row.get("caption", "")) if row is not None else ""
-        if not keep_draft:
+        self._latest_captions = latest
+        self._latest_text = latest_text
+        if keep_draft:
+            # 基準 (self._captions / self._saved_text) は編集開始時のまま残す。
+            self._conflict = self._conflict or latest_text.strip() != self._saved_text.strip()
+        else:
+            self._captions = latest
+            self._saved_text = latest_text
+            self._conflict = False
             self._editor.blockSignals(True)
             self._editor.setPlainText(self._saved_text)
             self._editor.blockSignals(False)
         self._update_state()
+
+    def has_conflict(self) -> bool:
+        """編集中に他の操作でエクスポート用キャプションが変わったかを返す。"""
+        return self._conflict
 
     def image_id(self) -> int | None:
         """表示中の画像 ID を返す。"""
@@ -149,6 +169,7 @@ class InlineCaptionEditor(QWidget):
             text: 保存したキャプション。
         """
         self._saved_text = text.strip()
+        self._conflict = False
         self._update_state()
 
     def is_dirty(self) -> bool:
@@ -166,9 +187,11 @@ class InlineCaptionEditor(QWidget):
         dirty = has_image and self.is_dirty()
         self._editor.setEnabled(has_image)
         self._save_btn.setEnabled(dirty and bool(self.text()))
-        self._revert_btn.setEnabled(dirty)
+        self._revert_btn.setEnabled(dirty or (has_image and self._conflict))
         if not has_image:
             status = ""
+        elif self._conflict:
+            status = "他の操作で変更あり"
         elif dirty:
             status = "未保存"
         elif not self._saved_text:
@@ -187,5 +210,11 @@ class InlineCaptionEditor(QWidget):
 
     @Slot()
     def _on_revert_clicked(self) -> None:
-        """未保存の編集を破棄して保存済みの内容へ戻す。"""
+        """未保存の編集を破棄して最新の内容へ戻す (競合も解消する)。"""
+        self._captions = [dict(row) for row in self._latest_captions]
+        self._saved_text = self._latest_text
+        self._conflict = False
+        self._editor.blockSignals(True)
         self._editor.setPlainText(self._saved_text)
+        self._editor.blockSignals(False)
+        self._update_state()

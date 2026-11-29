@@ -164,16 +164,21 @@ class CaptionBatchEditBar(QWidget):
         """入力を検証して apply_requested を emit する。
 
         置換モードは置換前文字列が必須 (置換後は空で削除)。他モードは入力文字列が必須。
+        置換の置換前/置換後は空白も意味を持つ (例: ``_`` → 半角スペース) ため trim しない。
+        前後の空白を除くのは先頭/末尾追記と未設定への設定だけ (#1685 Codex P2)。
         """
         mode = self.mode()
-        text = self._text_edit.text().strip()
-        find = self._find_edit.text() if mode == "replace" else ""
         if mode == "replace":
-            if not find.strip():
+            text = self._text_edit.text()
+            find = self._find_edit.text()
+            if not find:
                 logger.debug("CaptionBatchEditBar: 置換前の文字列が空のため送らない")
                 return
-        elif not text:
-            logger.debug("CaptionBatchEditBar: 入力が空のため送らない")
-            return
+        else:
+            text = self._text_edit.text().strip()
+            find = ""
+            if not text:
+                logger.debug("CaptionBatchEditBar: 入力が空のため送らない")
+                return
         logger.debug(f"CaptionBatchEditBar: apply_requested emit mode={mode!r}, scope={self.scope()!r}")
         self.apply_requested.emit(mode, text, find, self.scope())

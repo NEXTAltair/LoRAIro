@@ -702,6 +702,15 @@ class SelectedImageDetailsWidget(QWidget):
         if self._image_db_write_service is None:
             show_warning(self, "保存できません", "データベースが未接続のためキャプションを保存できません。")
             return
+        if editor.has_conflict():
+            # 編集中に一括編集などでキャプションが変わった。下書きで黙って上書きしない (#1685 Codex P2)。
+            show_warning(
+                self,
+                "保存できません",
+                "編集中にキャプションが他の操作で変更されました。"
+                "「元に戻す」で最新の内容を読み込んでから編集し直してください。",
+            )
+            return
         if save_caption(self._image_db_write_service, image_id, editor.captions(), text):
             logger.debug(f"キャプションを直接編集で保存: image_id={image_id}")
             editor.mark_saved(text)
