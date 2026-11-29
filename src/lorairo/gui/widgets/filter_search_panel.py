@@ -663,8 +663,12 @@ class FilterSearchPanel(QWidget):
         ui.comboDataset.currentIndexChanged.connect(self._on_dataset_changed)
 
         # 値の変化 → 件数の見積もりと「効いている条件」の更新
+        # _condition_kwargs() が読む入力は、すべてここ (または _set_date_filter_state /
+        # _on_min_resolution_preset_changed / _on_dataset_changed) を通って未反映の表示まで届く。
         for signal in (
             ui.lineEditSearch.textChanged,
+            ui.checkboxTags.toggled,
+            ui.checkboxCaption.toggled,
             ui.radioAnd.toggled,
             ui.radioOr.toggled,
             ui.checkboxOnlyUntagged.toggled,

@@ -226,6 +226,73 @@ class TestPendingChanges:
         assert panel.has_pending_changes() is True
         assert not panel.ui.labelPendingChanges.isHidden()
 
+    @staticmethod
+    def _select_data(combo, value) -> None:
+        combo.setCurrentIndex(combo.findData(value))
+
+    def _input_changes(self):
+        """検索条件になる入力ごとの、利用者と同じ経路での変更 (PR #1690 Codex P2 の棚卸し)。"""
+
+        def sidebar_click(attr: str, index: int):
+            return lambda p: getattr(p._search_facets_sidebar, attr)[index].click()
+
+        return {
+            "keyword": lambda p: p.ui.lineEditSearch.setText("1girl"),
+            "target_tags": lambda p: p.ui.checkboxTags.setChecked(False),
+            "target_caption": lambda p: p.ui.checkboxCaption.setChecked(True),
+            "tag_logic": lambda p: p.ui.radioOr.setChecked(True),
+            "only_untagged": lambda p: p.ui.checkboxOnlyUntagged.setChecked(True),
+            "only_uncaptioned": lambda p: p.ui.checkboxOnlyUncaptioned.setChecked(True),
+            "exclude_duplicates": lambda p: p.ui.checkboxExcludeDuplicates.setChecked(True),
+            "manual_edit": sidebar_click("_manual_edit_buttons", 1),
+            "reviewed": sidebar_click("_reviewed_buttons", 1),
+            "review_warnings": sidebar_click("_review_warnings_buttons", 1),
+            "error_state": sidebar_click("_error_buttons", 1),
+            "model": lambda p: p._search_facets_sidebar._model_list.item(0).setSelected(True),
+            "manual_rating": lambda p: p._rating_chips._buttons["PG"].click(),
+            "ai_rating": lambda p: p._ai_rating_chips._buttons["UNRATED"].click(),
+            "rating_combine": lambda p: p._rating_combine_toggle._on_click("or"),
+            "score": lambda p: p.score_range_slider.slider.setValue((100, 900)),
+            "min_resolution": lambda p: self._select_data(p.ui.comboMinResolution, 768),
+            "min_resolution_side": lambda p: p._min_resolution_side_control._on_click("long"),
+            "date_preset": lambda p: p._date_preset_control._on_click(PRESET_LAST_7_DAYS),
+            "dataset": lambda p: self._select_data(p.ui.comboDataset, "char_a"),
+            "generation_status": lambda p: self._select_data(p.ui.comboGenerationStatus, "parsed"),
+            "generation_tool": lambda p: self._select_data(p.ui.comboGenerationTool, "comfyui"),
+            "generation_model": lambda p: p.ui.lineEditGenerationModel.setText("anim"),
+            "generation_lora": lambda p: p.ui.lineEditGenerationLora.setText("line"),
+            "generation_prompt": lambda p: p.ui.lineEditGenerationPrompt.setText("solo"),
+        }
+
+    def test_every_input_change_after_search_shows_pending(self, panel):
+        """検索後、検索条件になるどの入力を変えても「未反映の変更」の表示が出る。"""
+        panel.set_dataset_versions(_versions())
+        panel._search_facets_sidebar.update_models(["openai/gpt-4o"])
+        panel.worker_service = Mock()
+        panel.worker_service.start_search.return_value = "search_1"
+        not_shown = []
+        for name, change in self._input_changes().items():
+            panel._clear_all_inputs()
+            panel._on_search_requested()
+            assert panel.ui.labelPendingChanges.isHidden(), name
+
+            change(panel)
+
+            if panel.ui.labelPendingChanges.isHidden() or not panel.has_pending_changes():
+                not_shown.append(name)
+        assert not_shown == []
+
+    def test_dataset_version_change_after_search_shows_pending(self, panel):
+        panel.set_dataset_versions(_versions())
+        self._select_data(panel.ui.comboDataset, "char_a")
+        panel.worker_service = Mock()
+        panel.worker_service.start_search.return_value = "search_1"
+        panel._on_search_requested()
+
+        self._select_data(panel.ui.comboDatasetVersion, "v2")
+
+        assert not panel.ui.labelPendingChanges.isHidden()
+
     def test_changing_value_does_not_start_search(self, panel):
         panel.worker_service = Mock()
         panel._rating_chips.set_value("R")
