@@ -105,6 +105,8 @@ class KohyaVersionPanel(QWidget):
         self._exporting = False
         self._pending_copy_scope: tuple[int, list[str] | None] | None = None
         self._pending_revoke_scope: tuple[int | None, list[str] | None] | None = None
+        # 一覧の読み直しで同じ版を選び直したときに戻す、利用者の選択 (版 ID, 学習設定 ID, 対象フォルダ)
+        self._pending_detail_restore: tuple[int, object, object] | None = None
 
         self._build_ui()
         self.load_versions()
@@ -266,8 +268,14 @@ class KohyaVersionPanel(QWidget):
         reselect_row = next(
             (row for row, v in enumerate(self._versions) if v.version_id == previous_id), None
         )
-        if reselect_row is not None:
-            # 選択を保つ (詳細は読み直す)
+        if reselect_row is not None and previous_id is not None:
+            # 選択を保つ (詳細は読み直す)。読み直しで学習設定と対象フォルダの選択が消えないよう、
+            # 今の選択を控えておき、詳細が届いたら選択肢に残っていれば戻す (書き出し先は消えない)
+            self._pending_detail_restore = (
+                previous_id,
+                self.config_combo.currentData(),
+                self.tag_folder_combo.currentData(),
+            )
             self.version_table.selectRow(reselect_row)
         elif previous_id is not None:
             # 選択していた版が無くなった
@@ -288,6 +296,10 @@ class KohyaVersionPanel(QWidget):
     @Slot()
     def _on_version_selection_changed(self) -> None:
         version = self.selected_version()
+        restore = self._pending_detail_restore
+        if restore is not None and (version is None or version.version_id != restore[0]):
+            # 利用者が別の版を選んだ: 前の版の選択は戻さない
+            self._pending_detail_restore = None
         self._detail = None
         self.folder_table.setRowCount(0)
         self.config_combo.clear()
@@ -341,6 +353,7 @@ class KohyaVersionPanel(QWidget):
             if config.version_id == detail.version_id:
                 label += " (この版)"
             self.config_combo.addItem(label, config.id)
+        self._restore_detail_choice(detail.version_id)
         self.config_combo.blockSignals(False)
         self._update_unmapped_warning()
         selected = self.selected_version()
@@ -354,6 +367,24 @@ class KohyaVersionPanel(QWidget):
             f"{len(folders)} フォルダ、学習設定 {len(detail.training_configs)} 件"
         )
         self._update_export_enabled()
+
+    def _restore_detail_choice(self, version_id: int) -> None:
+        """一覧の読み直しで同じ版を選び直したとき、学習設定と対象フォルダの選択を戻す。
+
+        選んでいた選択肢が詳細に残っていなければ既定 (書き出さない / 全フォルダ) のままにする。
+
+        Args:
+            version_id: 届いた詳細の版 ID。
+        """
+        restore = self._pending_detail_restore
+        self._pending_detail_restore = None
+        if restore is None or restore[0] != version_id:
+            return
+        _, config_id, folder_name = restore
+        for combo, value in ((self.config_combo, config_id), (self.tag_folder_combo, folder_name)):
+            index = combo.findData(value) if value is not None else -1
+            if index >= 0:
+                combo.setCurrentIndex(index)
 
     def _selected_tag_dir_names(self) -> list[str] | None:
         folder_name = self.tag_folder_combo.currentData()

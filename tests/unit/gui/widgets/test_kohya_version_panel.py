@@ -574,3 +574,61 @@ def test_close_cancels_running_workers(qtbot: QtBot, repo: DatasetRepository) ->
 
     assert dialog._worker_routes == {}
     assert dialog._worker_manager.get_active_worker_count() == 0
+
+
+def test_reload_keeps_config_and_folder_choice(
+    qtbot: QtBot, repo: DatasetRepository, version_id: int, tmp_path: Path
+) -> None:
+    """#1693 Codex P2: 同じ版を選び直す読み直しで、学習設定・対象フォルダ・書き出し先を保つ。
+
+    学習設定が「書き出さない」へ戻ると training_config.toml が書き出しから漏れ、対象フォルダが
+    「全フォルダ」へ戻るとタグ反映・取消の対象が広がるため。
+    """
+    dialog = _open(qtbot, repo)
+    _select_first_version(qtbot, dialog)
+    dialog.config_combo.setCurrentIndex(1)
+    dialog.tag_folder_combo.setCurrentIndex(1)
+    config_id = dialog.config_combo.currentData()
+    out_dir = str(tmp_path / "out")
+    dialog.output_dir_edit.setText(out_dir)
+    assert config_id is not None
+    assert dialog.tag_folder_combo.currentData() == "10_kariginu"
+    generation = dialog._detail_generation
+
+    dialog.load_versions()
+    qtbot.waitUntil(
+        lambda: dialog._detail_generation > generation and dialog._detail is not None,
+        timeout=_TIMEOUT_MS,
+    )
+
+    assert dialog.config_combo.currentData() == config_id
+    assert dialog.tag_folder_combo.currentData() == "10_kariginu"
+    assert dialog.output_dir_edit.text() == out_dir
+    assert not dialog.unmapped_label.isHidden()
+    qtbot.waitUntil(lambda: dialog._worker_manager.get_active_worker_count() == 0, timeout=_TIMEOUT_MS)
+
+
+def test_selecting_other_version_does_not_restore_previous_choice(
+    qtbot: QtBot, repo: DatasetRepository, version_id: int
+) -> None:
+    """読み直しの途中で利用者が別の版を選んだら、前の版の学習設定は戻さない。"""
+    dataset_id = repo.ensure_dataset("other")
+    repo.create_version(dataset_id, "v02")
+    dialog = _open(qtbot, repo)
+    qtbot.waitUntil(lambda: dialog.version_table.rowCount() == 2, timeout=_TIMEOUT_MS)
+    first_row = next(r for r in range(2) if dialog.version_table.item(r, 2).text() == str(version_id))
+    other_row = 1 - first_row
+    dialog.version_table.selectRow(first_row)
+    qtbot.waitUntil(lambda: dialog.folder_table.rowCount() > 0, timeout=_TIMEOUT_MS)
+    dialog.config_combo.setCurrentIndex(1)
+
+    dialog.load_versions()
+    dialog.version_table.selectRow(other_row)
+    qtbot.waitUntil(
+        lambda: dialog._detail is not None and dialog._detail.version_id != version_id,
+        timeout=_TIMEOUT_MS,
+    )
+
+    assert dialog._pending_detail_restore is None
+    assert dialog.config_combo.currentData() is None
+    qtbot.waitUntil(lambda: dialog._worker_manager.get_active_worker_count() == 0, timeout=_TIMEOUT_MS)
