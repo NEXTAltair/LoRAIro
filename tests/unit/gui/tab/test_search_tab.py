@@ -1403,11 +1403,12 @@ def test_cross_project_button_opens_dialog_with_current_project_and_filter(
     assert dialog.kwargs["target_root"] == tmp_path
     assert dialog.kwargs["target_session_factory"] is db_manager.image_repo.session_factory
     assert dialog.kwargs["project_service"] is service_container.project_management_service
-    # 表示文と条件は、検索タブのフィルタ入力から作ったもの (既定では NSFW を除外する)
-    assert "NSFW除外" in dialog.kwargs["criteria_text"]
+    # 表示文と条件は、検索タブのフィルタ入力から作ったもの。Issue #1681: GUI の検索は
+    # レーティング条件が無ければ R / X / XXX も含めてすべて対象にする
+    assert dialog.kwargs["criteria_text"] == "すべての画像"
     criteria = dialog.kwargs["criteria_factory"]()
     assert criteria.keyword_groups is None
-    assert criteria.include_nsfw is False
+    assert criteria.include_nsfw is True
     (slot,) = dialog.images_copied.connect.call_args.args
 
     messages: list[str] = []

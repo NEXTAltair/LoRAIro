@@ -80,25 +80,32 @@ class SearchFacetsSidebar(QWidget):
         self._setup_ui()
 
     def _setup_ui(self) -> None:
-        """UIコンポーネントを初期化・配置する。"""
+        """UIコンポーネントを初期化・配置する。
+
+        ファセットは 3 つの区画 (:attr:`status_section` / :attr:`model_section` /
+        :attr:`date_section`) にまとめる。検索パネル (Issue #1681) は各区画を別々の折りたたみの
+        まとまりへ置くため、区画ごとに取り出せるようにしている。単体で使う場合は縦に並べて表示する。
+        """
         self.setStyleSheet(f"background: {theme.PAPER};")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 6, 10, 6)
         layout.setSpacing(0)
 
-        # 手動編集セクション (annotations state · MANUAL_EDIT)
+        # 画像の状態の区画: 手動編集 / レビュー / アノテーション状態 / エラー状態
+        self.status_section = QWidget()
+        status_layout = QVBoxLayout(self.status_section)
+        status_layout.setContentsMargins(0, 0, 0, 0)
+        status_layout.setSpacing(0)
+
         manual_box, self._manual_edit_group, self._manual_edit_buttons = self._make_radio_group(
             "手動編集", None, ["全て", "あり", "なし"]
         )
-        layout.addWidget(manual_box)
-        layout.addWidget(self._make_separator())
+        status_layout.addWidget(manual_box)
 
-        # レビュー状態セクション
         reviewed_box, self._reviewed_group, self._reviewed_buttons = self._make_radio_group(
             "レビュー", None, ["全て", "未レビュー", "済み"]
         )
-        layout.addWidget(reviewed_box)
-        layout.addWidget(self._make_separator())
+        status_layout.addWidget(reviewed_box)
 
         review_warnings_box, self._review_warnings_group, self._review_warnings_buttons = (
             self._make_radio_group("アノテーション状態", None, ["全て", "要確認あり"])
@@ -106,18 +113,20 @@ class SearchFacetsSidebar(QWidget):
         self._review_warnings_buttons[1].setToolTip(
             "現在の画像・タグ・キャプション・設定に対する保存済みの警告がある画像"
         )
-        layout.addWidget(review_warnings_box)
-        layout.addWidget(self._make_separator())
+        status_layout.addWidget(review_warnings_box)
 
-        # エラー状態セクション
         error_box, self._error_group, self._error_buttons = self._make_radio_group(
             "エラー状態", None, ["全て", "あり", "なし"]
         )
-        layout.addWidget(error_box)
+        status_layout.addWidget(error_box)
+        layout.addWidget(self.status_section)
         layout.addWidget(self._make_separator())
 
-        # モデルセクション (検索 input + 複数選択リスト)
-        model_group, model_layout = self._make_group("使用モデル", None)
+        # 使用モデルの区画 (検索 input + 複数選択リスト)
+        self.model_section = QWidget()
+        model_layout = QVBoxLayout(self.model_section)
+        model_layout.setContentsMargins(0, 0, 0, 0)
+        model_layout.setSpacing(6)
         self._model_search = QLineEdit()
         self._model_search.setPlaceholderText("モデル名で検索…")
         self._model_search.setClearButtonEnabled(True)
@@ -128,14 +137,16 @@ class SearchFacetsSidebar(QWidget):
         self._model_list.setMaximumHeight(140)
         self._model_list.setStyleSheet(_model_list_qss())
         model_layout.addWidget(self._model_list)
-        layout.addWidget(model_group)
+        layout.addWidget(self.model_section)
         layout.addWidget(self._make_separator())
 
-        # 登録日セクション
-        date_group, date_layout = self._make_group("登録日", None)
+        # 登録日の区画 (ヒストグラム。状態は登録日スライダーだけが持つ, ADR 0100)
+        self.date_section = QWidget()
+        date_layout = QVBoxLayout(self.date_section)
+        date_layout.setContentsMargins(0, 0, 0, 0)
         self._histogram = DateHistogramWidget()
         date_layout.addWidget(self._histogram)
-        layout.addWidget(date_group)
+        layout.addWidget(self.date_section)
 
         layout.addStretch()
 
@@ -279,13 +290,25 @@ class SearchFacetsSidebar(QWidget):
         self._review_warnings_buttons[int(enabled)].setChecked(True)
 
     def update_models(self, model_ids: list[str]) -> None:
-        """モデルフィルタ用リストに model_ids を設定する。
+        """モデルフィルタ用リストに model_ids を設定する。選択中のモデルは選んだまま保つ。
 
         Args:
             model_ids: litellm_model_id のリスト。
         """
-        self._model_list.clear()
-        self._model_list.addItems(model_ids)
+        # 読み直しても選択中のモデル条件は保つ (取り込み後の再読込などで黙って外れないように)。
+        # 新しい一覧に無い選択中のモデルも、条件として残すため項目に加える。
+        selected = [item.text() for item in self._model_list.selectedItems()]
+        items = list(model_ids) + [model_id for model_id in selected if model_id not in model_ids]
+        self._model_list.blockSignals(True)
+        try:
+            self._model_list.clear()
+            self._model_list.addItems(items)
+            for i in range(self._model_list.count()):
+                item = self._model_list.item(i)
+                if item.text() in selected:
+                    item.setSelected(True)
+        finally:
+            self._model_list.blockSignals(False)
         self._filter_model_list(self._model_search.text())
 
     def update_histogram(self, bins: list[tuple[datetime.date, datetime.date, int]]) -> None:
@@ -303,6 +326,26 @@ class SearchFacetsSidebar(QWidget):
             day_range: 登録日フィルタの暦日範囲。フィルタ無効時は None。
         """
         self._histogram.set_selected_range(day_range)
+
+    def reset_facet(self, key: str) -> None:
+        """指定したファセット 1 つを初期値 (全て) へ戻し、facets_changed を emit する (Issue #1681)。
+
+        Args:
+            key: :meth:`get_facet_values` のキー。未知のキーは無視する。
+        """
+        radio_buttons = {
+            "manual_edit_filter": self._manual_edit_buttons,
+            "reviewed_at_filter": self._reviewed_buttons,
+            "annotation_review_warnings_only": self._review_warnings_buttons,
+            "error_state_filter": self._error_buttons,
+        }
+        if key in radio_buttons:
+            radio_buttons[key][0].setChecked(True)
+        elif key == "model_filter":
+            self._model_list.clearSelection()
+        else:
+            return
+        self._emit_facets_changed()
 
     def clear_all(self) -> None:
         """すべての facet を初期値（全て）にリセットする。"""

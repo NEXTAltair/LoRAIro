@@ -1,22 +1,26 @@
-"""Kohya データセットの版を一覧し、Kohya-ss 形式で書き出すダイアログ (Issue #1456)。
+"""データセットの版の一覧・詳細・版操作・Kohya-ss 形式での書き出しを行うパネル (Issue #1456, #1683)。
 
-入口はエクスポートタブの「Kohya 版を書き出す…」ボタン。版の一覧・版の詳細の取得と書き出しは
-worker スレッドで行い、GUI をブロックしない (`kohya_version_workers`)。
-書き出しは CLI の `lorairo-cli dataset export` と同じ `KohyaDatasetExportService` を使う。
+メインの「データセット」タブ (`DatasetTabWidget`) に埋め込む。旧 `KohyaVersionExportDialog`
+(エクスポートタブから開くモーダルダイアログ) の中身をそのまま QWidget へ移したもの。
+版の一覧・版の詳細の取得、版操作、書き出しは worker スレッドで行い、GUI をブロックしない
+(`kohya_version_workers`)。worker の終端は `WorkerManager.worker_terminal` を GUI スレッドで
+受ける (#1676)。書き出しは CLI の `lorairo-cli dataset export` と同じ `KohyaDatasetExportService` を使う。
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
-    QDialog,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -42,6 +46,7 @@ from ...database.repository.dataset import (
 from ...services.kohya_dataset_export_service import KohyaExportResult
 from ...utils.log import logger
 from ..message_box import show_information, show_warning
+from ..workers.base import LoRAIroWorkerBase
 from ..workers.kohya_version_workers import (
     KohyaVersionCommitWorker,
     KohyaVersionCopyTagsWorker,
@@ -53,6 +58,7 @@ from ..workers.kohya_version_workers import (
     KohyaVersionRevokeTagsWorker,
 )
 from ..workers.manager import WorkerManager
+from ..workers.terminal import CancelReason, WorkerOutcome, WorkerTerminalEvent
 
 _VERSION_HEADERS = ["データセット", "版", "版 ID", "親の版", "フォルダ", "画像", "作成日", "状態"]
 _FOLDER_HEADERS = ["フォルダ", "繰り返し回数", "画像", "トリガーワード"]
@@ -67,54 +73,42 @@ def _unmapped_keys(config: TrainingConfigSnapshot) -> list[str]:
     return sorted(str(key) for key in loaded) if isinstance(loaded, dict) else []
 
 
-class KohyaVersionExportDialog(QDialog):
-    """データセットの版の一覧と、選んだ版の Kohya-ss 形式での書き出し。"""
+class KohyaVersionPanel(QWidget):
+    """データセットの版の一覧・詳細・版操作と、選んだ版の Kohya-ss 形式での書き出し。
+
+    Signals:
+        tags_mutated: タグの反映・取り消しで DB のタグ行が変化した。
+        busy_changed (bool): 版操作・書き出しの実行中かどうかが変わった。
+    """
 
     # タグの反映・取り消しで DB のタグ行が変化したときに親タブへ通知する
     tags_mutated = Signal()
-
-    # worker スレッドから GUI スレッドへ結果を渡す (受け手はダイアログ = GUI スレッド)
-    _versions_loaded = Signal(object)
-    _detail_loaded = Signal(int, object)
-    _export_finished = Signal(object)
-    _copy_tags_previewed = Signal(object)
-    _copy_tags_finished = Signal(object)
-    _revoke_tags_previewed = Signal(object)
-    _revoke_tags_finished = Signal(object)
-    _commit_working_finished = Signal(int, str)
-    _discard_working_finished = Signal(int, str)
-    _task_failed = Signal(str, str)
+    busy_changed = Signal(bool)
 
     def __init__(self, repository: DatasetRepository, parent: QWidget | None = None) -> None:
-        """ダイアログを初期化し、版の一覧の取得を始める。
+        """パネルを初期化し、版の一覧の取得を始める。
 
         Args:
             repository: データセット Repository。
             parent: 親ウィジェット。
         """
         super().__init__(parent)
-        self.setWindowTitle("Kohya 版の書き出し")
-        self.resize(900, 560)
         self._repository = repository
         self._worker_manager = WorkerManager(self)
+        # worker_id → (成功時の処理, 失敗時の処理名)。終端は GUI スレッドで受ける (#1676)
+        self._worker_routes: dict[str, tuple[Callable[[object], None], str]] = {}
+        self._worker_manager.worker_terminal.connect(self._on_worker_terminal)
         self._versions: list[VersionSummary] = []
         self._detail: KohyaVersionDetail | None = None
         self._detail_generation = 0
+        self._list_generation = 0
         self._exporting = False
         self._pending_copy_scope: tuple[int, list[str] | None] | None = None
         self._pending_revoke_scope: tuple[int | None, list[str] | None] | None = None
+        # 一覧の読み直しで同じ版を選び直したときに戻す、利用者の選択 (版 ID, 学習設定 ID, 対象フォルダ)
+        self._pending_detail_restore: tuple[int, object, object] | None = None
 
         self._build_ui()
-        self._versions_loaded.connect(self._on_versions_loaded)
-        self._detail_loaded.connect(self._on_detail_loaded)
-        self._export_finished.connect(self._on_export_finished)
-        self._copy_tags_previewed.connect(self._on_copy_tags_previewed)
-        self._copy_tags_finished.connect(self._on_copy_tags_finished)
-        self._revoke_tags_previewed.connect(self._on_revoke_tags_previewed)
-        self._revoke_tags_finished.connect(self._on_revoke_tags_finished)
-        self._commit_working_finished.connect(self._on_commit_working_finished)
-        self._discard_working_finished.connect(self._on_discard_working_finished)
-        self._task_failed.connect(self._on_task_failed)
         self.load_versions()
 
     # --- UI ---
@@ -210,29 +204,47 @@ class KohyaVersionExportDialog(QDialog):
         self.export_button.setToolTip("選択中の版を Kohya-ss 形式で指定ディレクトリへ書き出す")
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self._on_export_clicked)
-        self.close_button = QPushButton("閉じる")
-        self.close_button.setToolTip("ダイアログを閉じる")
-        self.close_button.clicked.connect(self.reject)
         buttons.addWidget(self.export_button)
-        buttons.addWidget(self.close_button)
         root.addLayout(buttons)
 
     # --- 版の一覧 ---
 
+    @property
+    def is_busy(self) -> bool:
+        """版操作・書き出しの実行中か (実行中は他の版操作を受け付けない)。"""
+        return self._exporting
+
+    @Slot()
     def load_versions(self) -> None:
-        """版の一覧を背景で取得する。"""
+        """版の一覧を背景で取得する。
+
+        版操作・書き出しの実行中は読み直さない (実行中の処理が選択中の版を前提にしているため)。
+        読み直した後も、同じ版 ID が残っていれば選択を保つ。
+        """
+        if self._exporting:
+            return
+        self._list_generation += 1
+        generation = self._list_generation
         self.status_label.setText("版の一覧を読み込み中...")
         worker = KohyaVersionListWorker(self._repository)
-        # 以下の lambda は worker スレッドで走るが Signal を emit するだけ (スレッド安全)
-        worker.finished.connect(lambda result: self._versions_loaded.emit(result))
-        worker.error_occurred.connect(lambda message: self._task_failed.emit("list", str(message)))
-        self._worker_manager.start_worker("kohya_version_list", worker)
+        self._start_worker(
+            f"kohya_version_list_{generation}",
+            worker,
+            partial(self._on_versions_loaded, generation),
+            "list",
+        )
 
-    @Slot(object)
-    def _on_versions_loaded(self, versions: object) -> None:
+    def _on_versions_loaded(self, generation: int, versions: object) -> None:
+        # 後から始めた読み直しがあれば、古い結果は捨てる
+        if generation != self._list_generation:
+            return
+        previous = self.selected_version()
+        previous_id = previous.version_id if previous is not None else None
         self._versions = (
             [v for v in versions if isinstance(v, VersionSummary)] if isinstance(versions, list) else []
         )
+        self.version_table.blockSignals(True)
+        self.version_table.clearSelection()
         self.version_table.setRowCount(len(self._versions))
         for row, version in enumerate(self._versions):
             created = version.created_at.strftime("%Y-%m-%d %H:%M") if version.created_at else "-"
@@ -249,10 +261,27 @@ class KohyaVersionExportDialog(QDialog):
             ]
             for column, value in enumerate(values):
                 self.version_table.setItem(row, column, QTableWidgetItem(value))
+        self.version_table.blockSignals(False)
         self.status_label.setText(
             f"{len(self._versions)} 件の版" if self._versions else "取り込んだデータセットの版がありません"
         )
-        self._update_export_enabled()
+        reselect_row = next(
+            (row for row, v in enumerate(self._versions) if v.version_id == previous_id), None
+        )
+        if reselect_row is not None and previous_id is not None:
+            # 選択を保つ (詳細は読み直す)。読み直しで学習設定と対象フォルダの選択が消えないよう、
+            # 今の選択を控えておき、詳細が届いたら選択肢に残っていれば戻す (書き出し先は消えない)
+            self._pending_detail_restore = (
+                previous_id,
+                self.config_combo.currentData(),
+                self.tag_folder_combo.currentData(),
+            )
+            self.version_table.selectRow(reselect_row)
+        elif previous_id is not None:
+            # 選択していた版が無くなった
+            self._on_version_selection_changed()
+        else:
+            self._update_export_enabled()
 
     def selected_version(self) -> VersionSummary | None:
         """選択中の版を返す。"""
@@ -267,6 +296,10 @@ class KohyaVersionExportDialog(QDialog):
     @Slot()
     def _on_version_selection_changed(self) -> None:
         version = self.selected_version()
+        restore = self._pending_detail_restore
+        if restore is not None and (version is None or version.version_id != restore[0]):
+            # 利用者が別の版を選んだ: 前の版の選択は戻さない
+            self._pending_detail_restore = None
         self._detail = None
         self.folder_table.setRowCount(0)
         self.config_combo.clear()
@@ -280,11 +313,13 @@ class KohyaVersionExportDialog(QDialog):
         generation = self._detail_generation
         self.status_label.setText(f"版 {version.version_id} を読み込み中...")
         worker = KohyaVersionDetailWorker(self._repository, version.version_id, version.dataset_id)
-        worker.finished.connect(lambda result, gen=generation: self._detail_loaded.emit(gen, result))
-        worker.error_occurred.connect(lambda message: self._task_failed.emit("detail", str(message)))
-        self._worker_manager.start_worker(f"kohya_version_detail_{generation}", worker)
+        self._start_worker(
+            f"kohya_version_detail_{generation}",
+            worker,
+            partial(self._on_detail_loaded, generation),
+            "detail",
+        )
 
-    @Slot(int, object)
     def _on_detail_loaded(self, generation: int, detail: object) -> None:
         # 選択を切り替えた後に届いた古い結果は捨てる
         if generation != self._detail_generation or not isinstance(detail, KohyaVersionDetail):
@@ -318,6 +353,7 @@ class KohyaVersionExportDialog(QDialog):
             if config.version_id == detail.version_id:
                 label += " (この版)"
             self.config_combo.addItem(label, config.id)
+        self._restore_detail_choice(detail.version_id)
         self.config_combo.blockSignals(False)
         self._update_unmapped_warning()
         selected = self.selected_version()
@@ -331,6 +367,24 @@ class KohyaVersionExportDialog(QDialog):
             f"{len(folders)} フォルダ、学習設定 {len(detail.training_configs)} 件"
         )
         self._update_export_enabled()
+
+    def _restore_detail_choice(self, version_id: int) -> None:
+        """一覧の読み直しで同じ版を選び直したとき、学習設定と対象フォルダの選択を戻す。
+
+        選んでいた選択肢が詳細に残っていなければ既定 (書き出さない / 全フォルダ) のままにする。
+
+        Args:
+            version_id: 届いた詳細の版 ID。
+        """
+        restore = self._pending_detail_restore
+        self._pending_detail_restore = None
+        if restore is None or restore[0] != version_id:
+            return
+        _, config_id, folder_name = restore
+        for combo, value in ((self.config_combo, config_id), (self.tag_folder_combo, folder_name)):
+            index = combo.findData(value) if value is not None else -1
+            if index >= 0:
+                combo.setCurrentIndex(index)
 
     def _selected_tag_dir_names(self) -> list[str] | None:
         folder_name = self.tag_folder_combo.currentData()
@@ -399,16 +453,14 @@ class KohyaVersionExportDialog(QDialog):
         version_name = version.version_name
         self._start_busy(f"作業版 {version_name} を確定中...")
         worker = KohyaVersionCommitWorker(self._repository, version_id)
-        worker.finished.connect(
-            lambda _res, vid=version_id, vname=version_name: self._commit_working_finished.emit(vid, vname)
+        self._start_worker(
+            f"kohya_commit_working_{version_id}",
+            worker,
+            partial(self._on_commit_working_finished, version_id, version_name),
+            "commit_working",
         )
-        worker.error_occurred.connect(
-            lambda message: self._task_failed.emit("commit_working", str(message))
-        )
-        self._worker_manager.start_worker(f"kohya_commit_working_{version_id}", worker)
 
-    @Slot(int, str)
-    def _on_commit_working_finished(self, version_id: int, version_name: str) -> None:
+    def _on_commit_working_finished(self, version_id: int, version_name: str, _result: object) -> None:
         self._end_export()
         for row, ver in enumerate(self._versions):
             if ver.version_id == version_id:
@@ -449,16 +501,14 @@ class KohyaVersionExportDialog(QDialog):
         version_name = version.version_name
         self._start_busy(f"作業版 {version_name} を破棄中...")
         worker = KohyaVersionDiscardWorker(self._repository, version_id)
-        worker.finished.connect(
-            lambda _res, vid=version_id, vname=version_name: self._discard_working_finished.emit(vid, vname)
+        self._start_worker(
+            f"kohya_discard_working_{version_id}",
+            worker,
+            partial(self._on_discard_working_finished, version_id, version_name),
+            "discard_working",
         )
-        worker.error_occurred.connect(
-            lambda message: self._task_failed.emit("discard_working", str(message))
-        )
-        self._worker_manager.start_worker(f"kohya_discard_working_{version_id}", worker)
 
-    @Slot(int, str)
-    def _on_discard_working_finished(self, version_id: int, version_name: str) -> None:
+    def _on_discard_working_finished(self, version_id: int, version_name: str, _result: object) -> None:
         self._end_export()
         for row, ver in enumerate(self._versions):
             if ver.version_id == version_id:
@@ -474,13 +524,15 @@ class KohyaVersionExportDialog(QDialog):
     def _start_busy(self, status_text: str) -> None:
         self._exporting = True
         self._update_export_enabled()
-        self.close_button.setEnabled(False)
         self.status_label.setText(status_text)
+        self.busy_changed.emit(True)
 
     def _end_export(self) -> None:
+        was_busy = self._exporting
         self._exporting = False
-        self.close_button.setEnabled(True)
         self._update_export_enabled()
+        if was_busy:
+            self.busy_changed.emit(False)
 
     @Slot()
     def _on_copy_tags_clicked(self) -> None:
@@ -496,11 +548,13 @@ class KohyaVersionExportDialog(QDialog):
             dir_names=dir_names,
             dry_run=True,
         )
-        worker.finished.connect(lambda result: self._copy_tags_previewed.emit(result))
-        worker.error_occurred.connect(lambda message: self._task_failed.emit("copy_tags", str(message)))
-        self._worker_manager.start_worker(f"kohya_copy_tags_preview_{version.version_id}", worker)
+        self._start_worker(
+            f"kohya_copy_tags_preview_{version.version_id}",
+            worker,
+            self._on_copy_tags_previewed,
+            "copy_tags",
+        )
 
-    @Slot(object)
     def _on_copy_tags_previewed(self, result: object) -> None:
         self._end_export()
         scope = self._pending_copy_scope
@@ -532,11 +586,10 @@ class KohyaVersionExportDialog(QDialog):
             dir_names=dir_names,
             dry_run=False,
         )
-        worker.finished.connect(lambda res: self._copy_tags_finished.emit(res))
-        worker.error_occurred.connect(lambda message: self._task_failed.emit("copy_tags", str(message)))
-        self._worker_manager.start_worker(f"kohya_copy_tags_apply_{version_id}", worker)
+        self._start_worker(
+            f"kohya_copy_tags_apply_{version_id}", worker, self._on_copy_tags_finished, "copy_tags"
+        )
 
-    @Slot(object)
     def _on_copy_tags_finished(self, result: object) -> None:
         self._end_export()
         if not isinstance(result, TagCopyResult):
@@ -578,11 +631,13 @@ class KohyaVersionExportDialog(QDialog):
             dir_names=dir_names,
             dry_run=True,
         )
-        worker.finished.connect(lambda result: self._revoke_tags_previewed.emit(result))
-        worker.error_occurred.connect(lambda message: self._task_failed.emit("revoke_tags", str(message)))
-        self._worker_manager.start_worker(f"kohya_revoke_tags_preview_{version_id or 'all'}", worker)
+        self._start_worker(
+            f"kohya_revoke_tags_preview_{version_id or 'all'}",
+            worker,
+            self._on_revoke_tags_previewed,
+            "revoke_tags",
+        )
 
-    @Slot(object)
     def _on_revoke_tags_previewed(self, result: object) -> None:
         self._end_export()
         scope = self._pending_revoke_scope
@@ -621,11 +676,13 @@ class KohyaVersionExportDialog(QDialog):
             dir_names=dir_names,
             dry_run=False,
         )
-        worker.finished.connect(lambda res: self._revoke_tags_finished.emit(res))
-        worker.error_occurred.connect(lambda message: self._task_failed.emit("revoke_tags", str(message)))
-        self._worker_manager.start_worker(f"kohya_revoke_tags_apply_{version_id or 'all'}", worker)
+        self._start_worker(
+            f"kohya_revoke_tags_apply_{version_id or 'all'}",
+            worker,
+            self._on_revoke_tags_finished,
+            "revoke_tags",
+        )
 
-    @Slot(object)
     def _on_revoke_tags_finished(self, result: object) -> None:
         self._end_export()
         if not isinstance(result, TagRevokeResult):
@@ -673,11 +730,10 @@ class KohyaVersionExportDialog(QDialog):
         worker = KohyaVersionExportWorker(
             self._repository, version.version_id, output_dir, config.id if config is not None else None
         )
-        worker.finished.connect(lambda result: self._export_finished.emit(result))
-        worker.error_occurred.connect(lambda message: self._task_failed.emit("export", str(message)))
-        self._worker_manager.start_worker(f"kohya_version_export_{version.version_id}", worker)
+        self._start_worker(
+            f"kohya_version_export_{version.version_id}", worker, self._on_export_finished, "export"
+        )
 
-    @Slot(object)
     def _on_export_finished(self, result: object) -> None:
         self._end_export()
         if not isinstance(result, KohyaExportResult):
@@ -698,7 +754,50 @@ class KohyaVersionExportDialog(QDialog):
         )
         show_information(self, "Kohya 版の書き出し完了", "\n".join(lines))
 
-    @Slot(str, str)
+    # --- worker の終端 ---
+
+    def _start_worker(
+        self,
+        worker_id: str,
+        worker: LoRAIroWorkerBase[Any],
+        on_success: Callable[[object], None],
+        task: str,
+    ) -> None:
+        """worker を開始し、終端を `WorkerManager.worker_terminal` で受ける (#1676)。
+
+        worker の signal へ lambda を直接つなぐと worker スレッドで実行され、GIL と
+        signalSlotLock の ABBA デッドロックを起こし得る (#1492 / #1497)。WorkerManager が
+        GUI スレッドで発行する終端 signal だけを受け、結果を GUI スレッドで ``on_success`` へ渡す。
+        worker の Python QObject も WorkerManager が thread 終了後に GUI スレッドで破棄する。
+
+        Args:
+            worker_id: worker の ID。
+            worker: 開始する worker。
+            on_success: 成功時に結果を渡す処理 (GUI スレッドで呼ばれる)。
+            task: 失敗時に ``_on_task_failed`` へ渡す処理名。
+        """
+        self._worker_routes[worker_id] = (on_success, task)
+        if not self._worker_manager.start_worker(worker_id, worker):
+            self._worker_routes.pop(worker_id, None)
+            self._on_task_failed(task, f"処理を開始できませんでした ({worker_id} が実行中です)")
+
+    @Slot(object)
+    def _on_worker_terminal(self, event: object) -> None:
+        """worker の終端 (GUI スレッド) を、開始時に決めた受け口へ振り分ける。"""
+        if not isinstance(event, WorkerTerminalEvent):
+            return
+        route = self._worker_routes.pop(event.worker_id, None)
+        if route is None:
+            return
+        on_success, task = route
+        if event.outcome is WorkerOutcome.SUCCEEDED:
+            on_success(event.result)
+        elif event.outcome is WorkerOutcome.FAILED:
+            self._on_task_failed(task, event.error or "")
+        else:
+            # 終了時の取り消し等。結果は使わない
+            self._end_export()
+
     def _on_task_failed(self, task: str, message: str) -> None:
         if task == "export":
             self._end_export()
@@ -730,17 +829,16 @@ class KohyaVersionExportDialog(QDialog):
 
     # --- 終了 ---
 
-    def reject(self) -> None:
-        """書き出し中は閉じない。"""
-        if self._exporting:
-            return
-        self._worker_manager.cancel_all_workers()
-        super().reject()
+    def shutdown(self) -> None:
+        """実行中の worker を止める (メインウィンドウを閉じるときに呼ぶ)。"""
+        self._worker_routes.clear()
+        self._worker_manager.cancel_all_workers(reason=CancelReason.SHUTDOWN, total_grace_ms=1000)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """書き出し中はウィンドウを閉じない。"""
-        if self._exporting:
-            event.ignore()
-            return
-        self._worker_manager.cancel_all_workers()
+        """単独で閉じられたときも実行中の worker を止める (旧ダイアログの閉じる処理と同じ)。
+
+        タブに埋め込んだときは親ウィンドウを閉じても発火しないため、MainWindow は
+        ``DatasetTabWidget.shutdown`` を明示的に呼ぶ。
+        """
+        self.shutdown()
         super().closeEvent(event)

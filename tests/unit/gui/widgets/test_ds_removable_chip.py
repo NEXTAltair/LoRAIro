@@ -103,3 +103,32 @@ class TestRemovableChip:
         body_qss = chip._body.styleSheet()
         assert theme.FONT_MONO_CSS not in body_qss
         assert f"font-size: {theme.FONT_SIZE_SMALL}px" in body_qss
+
+
+class TestRemovableChipElide:
+    """PR #1690: 長い本文でチップの最小幅が親を押し広げないよう、本文を省略表示できる。"""
+
+    @pytest.mark.parametrize("clickable", [False, True])
+    def test_long_text_is_elided_with_full_tooltip(self, qtbot, clickable):
+        long_text = "プロンプト: " + "masterpiece, best quality, " * 30
+        chip = RemovableChip(long_text, clickable=clickable, max_text_width=150)
+        qtbot.addWidget(chip)
+
+        assert chip.text() == long_text
+        assert chip._body.text().endswith("…")
+        assert chip._body.toolTip() == long_text
+        assert chip.minimumSizeHint().width() < 260
+        assert chip.sizeHint().width() < 260
+
+    def test_short_text_is_not_elided(self, qtbot):
+        chip = RemovableChip("未タグのみ", max_text_width=150)
+        qtbot.addWidget(chip)
+        assert chip._body.text() == "未タグのみ"
+        assert chip._body.toolTip() == ""
+
+    def test_set_text_reapplies_elide(self, qtbot):
+        chip = RemovableChip("short", max_text_width=80)
+        qtbot.addWidget(chip)
+        chip.set_text("x" * 300)
+        assert chip.text() == "x" * 300
+        assert chip._body.text().endswith("…")

@@ -479,6 +479,7 @@ class TestMainWindowSelectDeselectScoping:
             _refresh_search_tab=Mock(),
             _refresh_batch_tag_staging=Mock(),
             _refresh_export_tab=Mock(),
+            _refresh_dataset_tab=Mock(),
         )
         return window
 
@@ -660,6 +661,46 @@ class TestMainWindowCloseConfirmationAndCancel:
         )
         assert not event.isAccepted()
         window.export_tab.shutdown.assert_not_called()
+
+    def test_close_with_busy_dataset_tab_prompts_and_counts_job(self, qtbot, monkeypatch):
+        """データセットタブの版の書き出し・版操作の実行中も終了確認する (#1693 Codex P2)。"""
+        from PySide6.QtGui import QCloseEvent
+        from PySide6.QtWidgets import QMessageBox
+
+        window = self._make_closable_window(qtbot)
+        window.dataset_tab = SimpleNamespace(is_busy=True, shutdown=Mock())
+        question_mock = Mock(return_value=QMessageBox.StandardButton.No)
+        monkeypatch.setattr(QMessageBox, "question", question_mock)
+
+        event = QCloseEvent()
+        window.closeEvent(event)
+
+        question_mock.assert_called_once_with(
+            window,
+            "終了確認",
+            "実行中のジョブが 1 件あります。中断して終了しますか？",  # noqa: RUF001
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        assert not event.isAccepted()
+        window.dataset_tab.shutdown.assert_not_called()
+
+    def test_close_with_idle_dataset_tab_does_not_prompt(self, qtbot, monkeypatch):
+        """データセットタブが待機中なら終了確認を出さずに閉じ、worker を止める (#1683)。"""
+        from PySide6.QtGui import QCloseEvent
+        from PySide6.QtWidgets import QMessageBox
+
+        window = self._make_closable_window(qtbot)
+        window.dataset_tab = SimpleNamespace(is_busy=False, shutdown=Mock())
+        question_mock = Mock(return_value=QMessageBox.StandardButton.No)
+        monkeypatch.setattr(QMessageBox, "question", question_mock)
+
+        event = QCloseEvent()
+        window.closeEvent(event)
+
+        question_mock.assert_not_called()
+        assert event.isAccepted()
+        window.dataset_tab.shutdown.assert_called_once_with()
 
     def test_close_with_running_async_batch_dispatch_prompts_and_counts_job(self, qtbot, monkeypatch):
         """Batch API 非同期送信スレッド実行中も実行中ジョブ件数に含めて終了確認する (#1556 Codex P2)。"""

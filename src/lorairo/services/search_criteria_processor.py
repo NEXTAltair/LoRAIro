@@ -290,7 +290,6 @@ class SearchCriteriaProcessor:
         try:
             # フロントエンドフィルターが必要な条件のみ分離
             frontend_filters = {
-                "aspect_ratio": conditions.aspect_ratio_filter,
                 "exclude_duplicates": conditions.exclude_duplicates,
             }
 
@@ -451,12 +450,6 @@ class SearchCriteriaProcessor:
         try:
             filtered_images = images
 
-            # アスペクト比フィルター
-            if conditions.aspect_ratio_filter:
-                filtered_images = self._filter_by_aspect_ratio(
-                    filtered_images, conditions.aspect_ratio_filter
-                )
-
             # 重複除外フィルター
             if conditions.exclude_duplicates:
                 filtered_images = self._filter_by_duplicate_exclusion(filtered_images)
@@ -466,85 +459,6 @@ class SearchCriteriaProcessor:
 
         except Exception as e:
             logger.opt(exception=True).error(f"フロントエンドフィルター適用中にエラー: {e}")
-            return images
-
-    def _resolve_target_aspect_ratio(self, aspect_ratio_filter: str) -> float:
-        """フィルター文字列から目標アスペクト比を抽出する。
-
-        UIラベルの「x:y」形式を優先し、名前ベースのフォールバックを行う。
-
-        Args:
-            aspect_ratio_filter: アスペクト比フィルター条件（文字列）
-
-        Returns:
-            目標アスペクト比（width / height）
-        """
-        ratio_match = re.search(r"(\d+)\s*:\s*(\d+)", aspect_ratio_filter)
-        if ratio_match:
-            numerator = int(ratio_match.group(1))
-            denominator = int(ratio_match.group(2))
-            if denominator != 0:
-                return numerator / denominator
-
-        if "正方形" in aspect_ratio_filter:
-            return 1.0
-        if "風景" in aspect_ratio_filter:
-            return 16 / 9
-        if "縦長" in aspect_ratio_filter:
-            return 9 / 16
-        return 1.0
-
-    def _image_matches_aspect_ratio(
-        self, image: dict[str, Any], target_ratio: float, tolerance: float
-    ) -> bool:
-        """画像のアスペクト比が目標範囲内か判定する。
-
-        Args:
-            image: 画像データ辞書（width, heightキーを含む）
-            target_ratio: 目標アスペクト比
-            tolerance: 許容誤差
-
-        Returns:
-            マッチすればTrue
-        """
-        width = int(image.get("width", 0))
-        height = int(image.get("height", 0))
-        if width <= 0 or height <= 0:
-            return False
-        return bool(abs(width / height - target_ratio) <= tolerance)
-
-    def _filter_by_aspect_ratio(
-        self, images: list[dict[str, Any]], aspect_ratio_filter: str
-    ) -> list[dict[str, Any]]:
-        """アスペクト比フィルタリング。
-
-        指定されたアスペクト比条件で画像をフィルタリングします。
-
-        Args:
-            images: 画像データリスト
-            aspect_ratio_filter: アスペクト比フィルター条件（文字列）
-
-        Returns:
-            list: フィルター済み画像リスト
-        """
-        try:
-            if not aspect_ratio_filter or aspect_ratio_filter == "全て":
-                return images
-
-            target_ratio = self._resolve_target_aspect_ratio(aspect_ratio_filter)
-            tolerance = 0.1
-
-            filtered_images = [
-                image
-                for image in images
-                if self._image_matches_aspect_ratio(image, target_ratio, tolerance)
-            ]
-
-            logger.debug(f"アスペクト比フィルター完了: {len(images)} -> {len(filtered_images)}件")
-            return filtered_images
-
-        except Exception as e:
-            logger.opt(exception=True).error(f"アスペクト比フィルター中にエラー: {e}")
             return images
 
     def _filter_by_date_range(

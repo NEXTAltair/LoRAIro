@@ -9,12 +9,12 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy.exc import SQLAlchemyError
 
 from ...database.db_manager import ImageDatabaseManager
-from ...domain.registration_date_range import utc_bounds_to_day_range
 from ...services.model_registry_protocol import (
     ModelRegistryServiceProtocol,
     NullModelRegistry,
 )
 from ...services.model_selection_service import ModelSelectionCriteria, ModelSelectionService
+from ...services.search_condition_summary import describe_search_conditions
 from ...services.search_criteria_processor import build_tag_resolver
 from ...services.search_models import SearchConditions, ValidationResult
 from ...services.search_review_status import apply_review_filter
@@ -22,6 +22,7 @@ from ...utils.log import logger
 
 if TYPE_CHECKING:
     from ...database.filter_criteria import ImageFilterCriteria
+    from ...database.repository.dataset import VersionSummary
     from ...services.annotation_review_service import AnnotationReviewService
     from ...services.annotation_review_store import AnnotationReviewStore
 
@@ -125,8 +126,8 @@ class SearchFilterService:
         tag_logic: str = "and",
         search_tags: bool | None = None,
         search_caption: bool | None = None,
-        resolution_filter: str | None = None,
-        aspect_ratio_filter: str | None = None,
+        min_resolution: int | None = None,
+        min_resolution_side: str = "short",
         date_filter_enabled: bool = False,
         date_range_start: datetime | None = None,
         date_range_end: datetime | None = None,
@@ -136,11 +137,9 @@ class SearchFilterService:
         model_criteria: ModelSelectionCriteria | None = None,
         annotation_provider_filter: list[str] | None = None,
         annotation_function_filter: list[str] | None = None,
-        include_nsfw: bool = True,
         rating_filter: str | list[str] | None = None,
         ai_rating_filter: str | list[str] | None = None,
         rating_combine: str = "and",
-        include_unrated: bool = True,
         score_min: float | None = None,
         score_max: float | None = None,
         manual_edit_filter: bool | None = None,
@@ -153,6 +152,8 @@ class SearchFilterService:
         generation_model: str | None = None,
         generation_lora: str | None = None,
         generation_prompt: str | None = None,
+        dataset_name: str | None = None,
+        dataset_version_name: str | None = None,
     ) -> SearchConditions:
         """UIフォームデータからSearchConditionsオブジェクトを作成
 
@@ -170,8 +171,8 @@ class SearchFilterService:
             search_caption=search_caption,
             excluded_keywords=list(excluded_keywords) if excluded_keywords else [],
             tag_logic=tag_logic,
-            resolution_filter=resolution_filter,
-            aspect_ratio_filter=aspect_ratio_filter,
+            min_resolution=min_resolution,
+            min_resolution_side=min_resolution_side,
             date_filter_enabled=date_filter_enabled,
             date_range_start=date_range_start,
             date_range_end=date_range_end,
@@ -181,11 +182,9 @@ class SearchFilterService:
             model_criteria=model_criteria,
             annotation_provider_filter=annotation_provider_filter,
             annotation_function_filter=annotation_function_filter,
-            include_nsfw=include_nsfw,
             rating_filter=rating_filter,
             ai_rating_filter=ai_rating_filter,
             rating_combine=rating_combine,
-            include_unrated=include_unrated,
             score_min=score_min,
             score_max=score_max,
             manual_edit_filter=manual_edit_filter,
@@ -198,6 +197,8 @@ class SearchFilterService:
             generation_model=generation_model,
             generation_lora=generation_lora,
             generation_prompt=generation_prompt,
+            dataset_name=dataset_name,
+            dataset_version_name=dataset_version_name,
         )
 
         self.current_conditions = conditions
@@ -218,142 +219,14 @@ class SearchFilterService:
         target_conditions = conditions or self.current_conditions or SearchConditions()
         return self.criteria_processor.execute_search_with_filters(target_conditions)
 
-    def _format_keyword_parts(self, conditions: SearchConditions) -> list[str]:
-        """キーワード条件のプレビューパーツを返す。"""
-        parts: list[str] = []
-        if conditions.keywords:
-            keyword_text = f" {conditions.tag_logic.upper()} ".join(conditions.keywords)
-            targets = []
-            if conditions.is_tag_search_enabled():
-                targets.append("tags")
-            if conditions.is_caption_search_enabled():
-                targets.append("caption")
-            target_text = " OR ".join(targets) if targets else conditions.search_type
-            parts.append(f"キーワード: {keyword_text} ({target_text})")
-        if conditions.excluded_keywords:
-            parts.append(f"除外キーワード: {', '.join(conditions.excluded_keywords)}")
-        return parts
-
-    def _format_filter_parts(self, conditions: SearchConditions) -> list[str]:
-        """解像度・アスペクト比・日付フィルター条件のプレビューパーツを返す。"""
-        parts: list[str] = []
-        if conditions.resolution_filter:
-            parts.append(f"解像度: {conditions.resolution_filter}")
-        if conditions.aspect_ratio_filter:
-            parts.append(f"アスペクト比: {conditions.aspect_ratio_filter}")
-        if conditions.date_filter_enabled and conditions.date_range_start and conditions.date_range_end:
-            # 境界 (naive UTC の半開区間) をローカル暦日へ戻して表示する (ADR 0100)
-            day_range = utc_bounds_to_day_range(conditions.date_range_start, conditions.date_range_end)
-            parts.append(
-                f"日付範囲: 開始: {day_range.start.isoformat()}, 終了: {day_range.end.isoformat()}"
-            )
-        return parts
-
-    def _format_flag_parts(self, conditions: SearchConditions) -> list[str]:
-        """特殊フラグ条件（未タグ・未キャプション・重複除外）のプレビューパーツを返す。"""
-        parts: list[str] = []
-        if conditions.only_untagged:
-            parts.append("未タグ付きのみ")
-        if conditions.only_uncaptioned:
-            parts.append("未キャプションのみ")
-        if conditions.exclude_duplicates:
-            parts.append("重複除外")
-        return parts
-
-    @staticmethod
-    def _rating_display_label(rating_filter: str | list[str]) -> str:
-        """レーティングフィルタ値を表示用ラベルに変換する。
-
-        単一値・複数値 (Issue #811 マルチセレクト chip) どちらも受け付ける。
-        複数値は選択集合の OR を表す " / " 区切りで連結する。
-        """
-        values = [rating_filter] if isinstance(rating_filter, str) else list(rating_filter)
-
-        def _label(value: str) -> str:
-            if value == "UNRATED":
-                return "未設定のみ"
-            if value == "RATED":
-                return "レーティング済み"
-            return value
-
-        return " / ".join(_label(v) for v in values if v)
-
-    @staticmethod
-    def _rating_is_specific(rating_filter: str | list[str]) -> bool:
-        """選択値に番兵以外の具体レーティング (PG 等) が含まれるか判定する。"""
-        values = [rating_filter] if isinstance(rating_filter, str) else list(rating_filter)
-        return any(v and v not in ("UNRATED", "RATED") for v in values)
-
-    def _format_rating_parts(self, conditions: SearchConditions) -> list[str]:
-        """レーティング・NSFW 関連のプレビューパーツを返す。"""
-        parts: list[str] = []
-        if conditions.rating_filter:
-            rating_display = self._rating_display_label(conditions.rating_filter)
-            parts.append(f"手動レーティング: {rating_display}")
-        if conditions.ai_rating_filter:
-            ai_rating_display = self._rating_display_label(conditions.ai_rating_filter)
-            # 多数決ロジックは特定レーティング値の判定にのみ適用される
-            is_specific = self._rating_is_specific(conditions.ai_rating_filter)
-            ai_rating_text = f"AIレーティング: {ai_rating_display}"
-            if is_specific:
-                ai_rating_text += " (多数決)"
-            # Issue #604: manual / AI は AND 結合 (優先関係なし)。優先注記は付けない。
-            parts.append(ai_rating_text)
-        # Issue #811: manual / AI 両方指定かつ OR 結合時のみ注記する
-        if conditions.rating_filter and conditions.ai_rating_filter and conditions.rating_combine == "or":
-            parts.append("レーティング結合: いずれか (OR)")
-        if not conditions.include_nsfw:
-            parts.append("NSFW除外")
-        if not conditions.include_unrated:
-            parts.append("未評価除外 (手動/AI両方なし)")
-        return parts
-
-    def _format_model_parts(self, conditions: SearchConditions) -> list[str]:
-        """モデルフィルター条件のプレビューパーツを返す。"""
-        if conditions.model_criteria:
-            return ["高度なモデルフィルター有効"]
-        return []
-
-    def _format_phase4_parts(self, conditions: SearchConditions) -> list[str]:
-        """Phase 4 facet の検索プレビューパーツを返す。"""
-        parts: list[str] = []
-        if conditions.manual_edit_filter is not None:
-            label = "手動編集あり" if conditions.manual_edit_filter else "手動編集なし"
-            parts.append(label)
-        if conditions.reviewed_at_filter == "unreviewed":
-            parts.append("未レビュー")
-        elif conditions.reviewed_at_filter == "reviewed":
-            parts.append("レビュー済み")
-        if conditions.error_state_filter == "has_error":
-            parts.append("エラーあり")
-        elif conditions.error_state_filter == "no_error":
-            parts.append("エラーなし")
-        if conditions.model_filter:
-            parts.append(f"モデル: {', '.join(conditions.model_filter)}")
-        return parts
-
-    def _format_generation_parts(self, conditions: SearchConditions) -> list[str]:
-        """生成メタデータ検索条件のプレビューパーツを返す (Issue #1483)。"""
-        parts: list[str] = []
-        if conditions.generation_status:
-            parts.append(f"生成状態: {conditions.generation_status}")
-        if conditions.generation_tool:
-            parts.append(f"生成ツール: {conditions.generation_tool}")
-        if conditions.generation_model:
-            parts.append(f"生成モデル: {conditions.generation_model}")
-        if conditions.generation_lora:
-            parts.append(f"LoRA: {conditions.generation_lora}")
-        if conditions.generation_prompt:
-            parts.append(f"プロンプト: {conditions.generation_prompt}")
-        return parts
-
     def build_filter_criteria_factory(
         self, conditions: SearchConditions
     ) -> Callable[[], "ImageFilterCriteria"]:
         """検索条件を DB 層の条件へ変換する callable を返す (Issue #1661)。
 
         タグ語の翻訳解決はタグ DB を引くため、呼び出し (変換) は worker スレッドで行う前提にする。
-        画面側だけで絞り込む条件 (縦横比・重複除外・要確認) は含まない。
+        画面側だけで絞り込む条件 (重複除外・要確認) は含まない。データセット / 版はプロジェクトごとの
+        ものなので、呼び出し側が外してから渡す (Issue #1681)。
 
         Args:
             conditions: 画面の入力から作った検索条件。
@@ -373,14 +246,8 @@ class SearchFilterService:
             str: プレビューテキスト
 
         """
-        preview_parts: list[str] = []
-        preview_parts.extend(self._format_keyword_parts(conditions))
-        preview_parts.extend(self._format_filter_parts(conditions))
-        preview_parts.extend(self._format_flag_parts(conditions))
-        preview_parts.extend(self._format_rating_parts(conditions))
-        preview_parts.extend(self._format_model_parts(conditions))
-        preview_parts.extend(self._format_phase4_parts(conditions))
-        preview_parts.extend(self._format_generation_parts(conditions))
+        # 「効いている条件」の一覧と同じ対応表から文を作る (Issue #1681)
+        preview_parts = [item.label for item in describe_search_conditions(conditions)]
 
         if not preview_parts:
             return "すべての画像"
@@ -405,22 +272,6 @@ class SearchFilterService:
             "1536x1536",  # SDXL高解像度
         ]
 
-    def get_available_aspect_ratios(self) -> list[str]:
-        """UI選択肢用の利用可能アスペクト比リストを取得
-
-        Returns:
-            list: アスペクト比選択肢リスト
-
-        """
-        return [
-            "1:1 (正方形)",
-            "4:3 (標準)",
-            "16:9 (ワイド)",
-            "3:2 (一眼レフ)",
-            "2:3 (ポートレート)",
-            "9:16 (縦長ワイド)",
-        ]
-
     def validate_ui_inputs(self, inputs: dict[str, Any]) -> ValidationResult:
         """UI入力の妥当性検証
 
@@ -441,7 +292,7 @@ class SearchFilterService:
                 inputs.get("excluded_keywords"),
                 inputs.get("only_untagged"),
                 inputs.get("only_uncaptioned"),
-                inputs.get("resolution_filter"),
+                inputs.get("min_resolution"),
                 inputs.get("date_filter_enabled"),
             ],
         ):
@@ -573,4 +424,22 @@ class SearchFilterService:
             return self.db_manager.get_created_at_histogram(bins=bins)
         except SQLAlchemyError as e:
             logger.opt(exception=True).error(f"ヒストグラム取得エラー: {e}")
+            return []
+
+    def list_dataset_versions(self) -> list["VersionSummary"]:
+        """検索の絞り込みに使える、確定済みのデータセットの版を返す (Issue #1681)。
+
+        作業中の版 (``is_working=True``) は含めない。GUI スレッドで DB を叩かないよう、
+        ファセット取得 worker から呼ぶ。
+
+        Returns:
+            データセット名・版 ID 順の版の一覧。取得に失敗した場合は空。
+        """
+        from ...database.repository.dataset import DatasetRepository
+
+        try:
+            repository = DatasetRepository(session_factory=self.db_manager.image_repo.session_factory)
+            return [summary for summary in repository.list_versions() if not summary.is_working]
+        except SQLAlchemyError as e:
+            logger.opt(exception=True).error(f"データセットの版一覧の取得エラー: {e}")
             return []

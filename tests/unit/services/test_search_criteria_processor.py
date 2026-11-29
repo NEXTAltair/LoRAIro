@@ -65,7 +65,8 @@ class TestSearchCriteriaProcessor:
             search_type="tags",
             keywords=["tag1", "tag2"],
             tag_logic="and",
-            resolution_filter="1024x1024",
+            min_resolution=1024,
+            min_resolution_side="long",
             only_untagged=False,
         )
 
@@ -76,7 +77,10 @@ class TestSearchCriteriaProcessor:
         assert [g.tag_terms for g in criteria.keyword_groups] == [["tag1"], ["tag2"]]
         assert all(g.caption_terms == [] for g in criteria.keyword_groups)
         assert criteria.caption is None
-        assert criteria.resolution == 1024  # max(1024, 1024)
+        # Issue #1681: 処理済み画像の解像度では絞らず、元画像の長辺 1024px 以上で絞る
+        assert criteria.resolution == 0
+        assert criteria.min_long_side == 1024
+        assert criteria.min_short_side is None
         assert criteria.use_and is True
         assert criteria.include_untagged is False
         assert criteria.start_date is None
@@ -152,25 +156,6 @@ class TestSearchCriteriaProcessor:
         # keywordsが空の場合は空の辞書
         assert "tags" not in result or not result.get("tags")
 
-    def test_apply_simple_frontend_filters_aspect_ratio(self, processor):
-        """シンプルフロントエンドフィルター適用テスト（アスペクト比）"""
-        images = [
-            {"width": 1000, "height": 1000},  # 1:1
-            {"width": 1920, "height": 1080},  # 16:9
-            {"width": 800, "height": 800},  # 1:1
-        ]
-
-        conditions = SearchConditions(
-            search_type="tags", keywords=["test"], tag_logic="and", aspect_ratio_filter="正方形 (1:1)"
-        )
-
-        result = processor._apply_simple_frontend_filters(images, conditions)
-
-        # 正方形(1:1)画像のみ残る
-        assert len(result) == 2
-        assert result[0]["width"] == 1000
-        assert result[1]["width"] == 800
-
     def test_apply_simple_frontend_filters_basic(self, processor):
         """シンプルフロントエンドフィルター基本テスト"""
         images = [
@@ -206,54 +191,6 @@ class TestSearchCriteriaProcessor:
         assert len(result) == 2
         assert result[0]["id"] == 1
         assert result[1]["id"] == 3
-
-    def test_filter_by_aspect_ratio_square(self, processor):
-        """正方形アスペクト比フィルタリングテスト"""
-        images = [
-            {"width": 1024, "height": 1024},  # 正方形
-            {"width": 1920, "height": 1080},  # 横長
-            {"width": 512, "height": 512},  # 正方形
-        ]
-
-        result = processor._filter_by_aspect_ratio(images, "正方形 (1:1)")
-
-        assert len(result) == 2
-        assert all(img["width"] == img["height"] for img in result)
-
-    def test_filter_by_aspect_ratio_landscape_16_9(self, processor):
-        """16:9フィルターで16:9画像のみ残ることを確認"""
-        images = [
-            {"id": 1, "width": 1920, "height": 1080},  # 16:9
-            {"id": 2, "width": 1600, "height": 1200},  # 4:3
-            {"id": 3, "width": 1080, "height": 1920},  # 9:16
-        ]
-
-        result = processor._filter_by_aspect_ratio(images, "風景 (16:9)")
-
-        assert len(result) == 1
-        assert result[0]["id"] == 1
-
-    def test_filter_by_aspect_ratio_landscape_4_3(self, processor):
-        """4:3フィルターで16:9を混在させないことを確認"""
-        images = [
-            {"id": 1, "width": 1920, "height": 1080},  # 16:9
-            {"id": 2, "width": 1600, "height": 1200},  # 4:3
-            {"id": 3, "width": 1080, "height": 1920},  # 9:16
-        ]
-
-        result = processor._filter_by_aspect_ratio(images, "風景 (4:3)")
-
-        assert len(result) == 1
-        assert result[0]["id"] == 2
-
-    def test_filter_by_aspect_ratio_no_filter(self, processor):
-        """アスペクト比フィルターなしテスト"""
-        images = [{"width": 1024, "height": 1024}, {"width": 1920, "height": 1080}]
-
-        result = processor._filter_by_aspect_ratio(images, "全て")
-
-        # フィルターなしの場合は全画像が残る
-        assert len(result) == 2
 
     def test_filter_by_date_range_with_range(self, processor):
         """日付範囲フィルタリングテスト"""
@@ -374,8 +311,7 @@ class TestSearchCriteriaProcessorIntegration:
             search_type="tags",
             keywords=["anime", "girl"],
             tag_logic="and",
-            resolution_filter="1024x1024",
-            aspect_ratio_filter="正方形 (1:1)",
+            min_resolution=1024,
             date_filter_enabled=True,
             date_range_start=datetime(2023, 1, 1),
             date_range_end=datetime(2023, 12, 31),
@@ -392,12 +328,12 @@ class TestSearchCriteriaProcessorIntegration:
         assert criteria.keyword_groups is not None
         assert [g.tag_terms for g in criteria.keyword_groups] == [["anime"], ["girl"]]
         assert criteria.use_and is True
-        assert criteria.resolution == 1024
+        assert criteria.resolution == 0
+        assert criteria.min_short_side == 1024
 
-        # フロントエンドフィルター適用後の結果確認
-        assert count == 1  # 正方形のみ
-        assert len(results) == 1
-        assert results[0]["id"] == 1
+        # フロントエンドフィルターが無いので DB の結果と総件数をそのまま返す
+        assert count == 2
+        assert [r["id"] for r in results] == [1, 2]
 
 
 @pytest.mark.unit
@@ -472,45 +408,10 @@ class TestSearchCriteriaProcessorErrorPaths:
 
         class _BrokenConditions:
             @property
-            def aspect_ratio_filter(self) -> str:
+            def exclude_duplicates(self) -> bool:
                 raise RuntimeError("crash")
 
         result = processor._apply_simple_frontend_filters(images, _BrokenConditions())
-
-        assert result == images
-        mock_logger.error.assert_called_once()
-
-    def test_resolve_target_aspect_ratio_denominator_zero(self, processor) -> None:
-        """分母がゼロのアスペクト比指定はフォールバックとして 1.0 を返す。"""
-        # "0:0" のように分母が 0 となるケース
-        result = processor._resolve_target_aspect_ratio("0:0")
-        # denominator == 0 のため ratio_match はマッチするが除算スキップ → 後続ブランチへ
-        # "0:0" に "正方形"/"風景"/"縦長" は含まれないのでデフォルト 1.0
-        assert result == 1.0
-
-    def test_resolve_target_aspect_ratio_縦長(self, processor) -> None:
-        """'縦長' を含む文字列は 9/16 を返す。"""
-        result = processor._resolve_target_aspect_ratio("縦長ポートレート")
-        assert result == pytest.approx(9 / 16)
-
-    def test_image_matches_aspect_ratio_zero_width_returns_false(self, processor) -> None:
-        """幅が 0 の画像は False を返す。"""
-        image = {"width": 0, "height": 100}
-        assert processor._image_matches_aspect_ratio(image, 1.0, 0.1) is False
-
-    def test_image_matches_aspect_ratio_zero_height_returns_false(self, processor) -> None:
-        """高さが 0 の画像は False を返す。"""
-        image = {"width": 100, "height": 0}
-        assert processor._image_matches_aspect_ratio(image, 1.0, 0.1) is False
-
-    @patch("lorairo.services.search_criteria_processor.logger")
-    def test_filter_by_aspect_ratio_exception_returns_original_images(self, mock_logger, processor) -> None:
-        """_filter_by_aspect_ratio で例外が起きた場合、元リストを返してエラーログを出す。"""
-        mock_logger.opt.return_value = mock_logger
-        images = [{"id": 1}]
-        # _resolve_target_aspect_ratio が例外を投げるようにする
-        with patch.object(processor, "_resolve_target_aspect_ratio", side_effect=RuntimeError("bad")):
-            result = processor._filter_by_aspect_ratio(images, "some_filter")
 
         assert result == images
         mock_logger.error.assert_called_once()

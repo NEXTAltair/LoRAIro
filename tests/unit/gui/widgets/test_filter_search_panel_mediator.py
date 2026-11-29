@@ -277,24 +277,24 @@ class TestRatingFilterOptions:
     def test_manual_rating_single_select_returns_list(self, panel):
         """手動 chip 1 個選択で単一要素リストを返す。"""
         panel._rating_chips.set_value("PG")
-        assert panel._get_rating_filter_value() == ["PG"]
+        assert panel._rating_chips.selected_values() == ["PG"]
 
     def test_manual_rating_multi_select_returns_or_set(self, panel):
         """手動 chip 複数選択で選択集合 (OR) のリストを返す。"""
         panel._rating_chips.set_value("PG")
         panel._rating_chips.set_value("R")
-        assert panel._get_rating_filter_value() == ["PG", "R"]
+        assert panel._rating_chips.selected_values() == ["PG", "R"]
 
     def test_ai_rating_multi_select_with_unrated_sentinel(self, panel):
         """AI chip は通常値と番兵 (UNRATED=未設定) を併用できる。"""
         panel._ai_rating_chips.set_value("PG")
         panel._ai_rating_chips.set_value("UNRATED")
-        assert panel._get_ai_rating_filter_value() == ["PG", "UNRATED"]
+        assert panel._ai_rating_chips.selected_values() == ["PG", "UNRATED"]
 
     def test_default_is_empty_selection(self, panel):
         """既定では chip は未選択 (絞り込みなし) で空リストを返す。"""
-        assert panel._get_rating_filter_value() == []
-        assert panel._get_ai_rating_filter_value() == []
+        assert panel._rating_chips.selected_values() == []
+        assert panel._ai_rating_chips.selected_values() == []
 
     def test_combine_toggle_default_and(self, panel):
         """手動×AI の組合せトグルは既定で AND。"""
@@ -330,8 +330,9 @@ class TestRatingFilterOptions:
         assert panel._build_search_conditions_from_ui() is panel._sentinel
         _, kwargs = panel.search_filter_service.create_search_conditions.call_args
         assert kwargs["ai_rating_filter"] == ["R", "X"]
-        # NSFW (R/X) を含む選択は include_nsfw=True を解決する
-        assert kwargs["include_nsfw"] is True
+        # Issue #1681: GUI は NSFW 除外の切替を持たない (R/X/XXX も既定で表示する)
+        assert "include_nsfw" not in kwargs
+        assert "include_unrated" not in kwargs
 
     def test_combine_or_passed_to_service(self, panel_with_service):
         """手動×AI 両方選択 + OR トグルで rating_combine='or' を渡す。"""
@@ -358,15 +359,18 @@ class TestRatingFilterOptions:
         """checkboxExcludeDuplicates が非表示化されず利用可能である (Issue #1106 項目1)。"""
         assert not panel.ui.checkboxExcludeDuplicates.isHidden()
 
-    def test_nsfw_resolution_accepts_list_and_str(self, panel):
-        """_resolve_include_nsfw は単一値(後方互換)と複数値の両方を解決する。"""
-        # 後方互換: 単一 str の RATED / None
-        assert panel._resolve_include_nsfw("RATED", None) is True
-        assert panel._resolve_include_nsfw(None, "RATED") is True
-        assert panel._resolve_include_nsfw(None, None) is False
-        # マルチセレクト: NSFW 値を含むリスト
-        assert panel._resolve_include_nsfw(["PG", "X"], None) is True
-        assert panel._resolve_include_nsfw(["PG"], ["PG-13"]) is False
+    def test_rating_options_use_unrated_label_for_both_rows(self, panel):
+        """Issue #1681: 手動・AI とも「未設定」(UNRATED) を含む同じ 6 個の選択肢を持つ。"""
+        expected = ["PG", "PG-13", "R", "X", "XXX", "未設定"]
+        for row in (panel._rating_chips, panel._ai_rating_chips):
+            assert [button.text() for button in row._buttons.values()] == expected
+            assert list(row._buttons) == ["PG", "PG-13", "R", "X", "XXX", "UNRATED"]
+
+    def test_include_unrated_checkbox_removed(self, panel):
+        """Issue #1681: 「レーティング選択時も未設定を含める」と NSFW の非表示チェックは無い。"""
+        assert not hasattr(panel.ui, "checkboxIncludeUnrated")
+        assert not hasattr(panel.ui, "checkboxIncludeNSFW")
+        assert not hasattr(panel, "_resolve_include_nsfw")
 
     def test_manual_multi_builds_conditions_without_keyword(self, panel_with_service):
         """手動レーティング複数選択のみ(キーワード無し)で検索条件を返す (対称ケース)。"""
@@ -397,8 +401,8 @@ class TestRatingFilterOptions:
         panel._ai_rating_chips.set_value("R")
         panel._rating_combine_toggle.set_value("or")
         panel._clear_all_inputs()
-        assert panel._get_rating_filter_value() == []
-        assert panel._get_ai_rating_filter_value() == []
+        assert panel._rating_chips.selected_values() == []
+        assert panel._ai_rating_chips.selected_values() == []
         assert panel._rating_combine_toggle.value() == "and"
 
     def test_exclusion_only_rejected_when_tags_disabled(self, panel_with_service):
@@ -427,61 +431,47 @@ class TestPublicAPICompat:
         assert not hasattr(panel, "search_completed")
         assert not hasattr(panel, "pipeline_state_changed")
 
-    def test_legacy_method_extract_last_token(self, panel):
-        """旧 API: 静的ヘルパー _extract_last_token が delegation で利用可能。"""
-        assert panel._extract_last_token("a, b") == "b"
+    def test_legacy_delegation_methods_removed(self, panel):
+        """Issue #1681: 旧 API 互換の委譲メソッドとテスト向けの別名は残していない。"""
+        for name in (
+            "_extract_last_token",
+            "_on_search_text_edited",
+            "_update_tag_completions",
+            "_clear_tag_suggestions",
+            "_on_tag_completion_activated",
+            "edit_generation_model",
+            "get_filter_conditions",
+            "clear_filters",
+        ):
+            assert not hasattr(panel, name), name
 
-    def test_legacy_method_on_search_text_edited(self, panel):
-        """旧 API: _on_search_text_edited が TagSuggestionWidget へ delegate される。"""
-        panel._tag_suggestion.on_search_text_edited = MagicMock()
-        panel._on_search_text_edited("test")
-        panel._tag_suggestion.on_search_text_edited.assert_called_once_with("test")
+    def test_search_text_edit_reaches_tag_suggestion(self, panel):
+        """検索欄の編集は TagSuggestionWidget に直接届く (委譲メソッドを経由しない)。"""
+        panel._tag_suggestion._tag_completer_model.setStringList(["stale"])
+        panel.ui.checkboxTags.setChecked(False)
+        # タグ検索 OFF の編集では候補を出さない (補完側の判定が呼ばれている)
+        panel.ui.lineEditSearch.textEdited.emit("bl")
+        assert panel._tag_suggestion._tag_completer_model.stringList() == []
 
 
-class TestPlaceholderReplacement:
-    """placeholder 差し替えのリグレッション (#821)。
-
-    レーティング chip の placeholder はネストした子レイアウト (ratingFilterLayout)
-    内にあるため、`_replace_placeholder` がネスト探索できないと chip が
-    ratingGroup の末尾にまとめて追加されラベルと分離してズレる。
-    """
+class TestLayoutPlacement:
+    """部品が .ui の置き場 (``*Host``) に入り、ラベルと同じ行に並ぶ (#821 / Issue #1681)。"""
 
     def test_rating_chips_placed_in_their_label_rows(self, panel):
-        """各レーティング chip 行が [ラベル, chip, ...] の順で同じ行に並ぶ。"""
-        from PySide6.QtWidgets import QBoxLayout, QLabel, QWidget
+        """手動 / AI / 組合せの部品が、それぞれのラベルの行の置き場に入っている。"""
+        from PySide6.QtWidgets import QFormLayout
 
-        from lorairo.gui.widgets.ds_segmented_control import DsSegmentedControl
-        from lorairo.gui.widgets.filter_search_panel import RatingChipToggleRow
-
-        # 手動/AI は複数選択 RatingChipToggleRow、組合せ (AND/OR) は排他 DsSegmentedControl (#1105)
-        rating_controls = (RatingChipToggleRow, DsSegmentedControl)
-        rating_group = panel.findChild(QWidget, "ratingGroup")
-        rating_layout = rating_group.layout()
-
-        chip_rows = []
-        for i in range(rating_layout.count()):
-            sub = rating_layout.itemAt(i).layout()
-            if not isinstance(sub, QBoxLayout):
-                continue
-            widget_types = [
-                type(sub.itemAt(j).widget()) for j in range(sub.count()) if sub.itemAt(j).widget()
-            ]
-            if any(issubclass(t, rating_controls) for t in widget_types):
-                chip_rows.append(widget_types)
-
-        # 手動 / AI / 組合せ の 3 行それぞれにラベルと chip が同居している
-        assert len(chip_rows) == 3
-        for types in chip_rows:
-            assert QLabel in types
-            assert any(issubclass(t, rating_controls) for t in types)
-
-        # ratingGroup 直下に rating chip 部品が裸で append されていない (ズレ防止)
-        direct_widgets = [
-            rating_layout.itemAt(i).widget()
-            for i in range(rating_layout.count())
-            if rating_layout.itemAt(i).widget() is not None
+        form = panel.ui.ratingFormLayout
+        assert isinstance(form, QFormLayout)
+        expected = [
+            (panel.ui.labelManualRating, panel.ui.manualRatingHost, panel._rating_chips),
+            (panel.ui.labelAiRating, panel.ui.aiRatingHost, panel._ai_rating_chips),
+            (panel.ui.labelRatingCombine, panel.ui.ratingCombineHost, panel._rating_combine_toggle),
         ]
-        assert not any(isinstance(w, rating_controls) for w in direct_widgets)
+        for row, (label, host, control) in enumerate(expected):
+            assert form.itemAt(row, QFormLayout.ItemRole.LabelRole).widget() is label
+            assert form.itemAt(row, QFormLayout.ItemRole.FieldRole).widget() is host
+            assert control.parentWidget() is host
 
     def test_combine_toggle_is_segmented_control(self, panel):
         """AND/OR 結合トグルは排他のため DsSegmentedControl へ統一されている (#1105)。"""
@@ -492,22 +482,26 @@ class TestPlaceholderReplacement:
         panel._rating_combine_toggle.set_value("or")
         assert panel._rating_combine_toggle.value() == "or"
 
-    def test_date_slider_replaces_placeholder(self, panel):
-        """日付スライダー placeholder が CustomRangeSlider に差し替えられる。"""
+    def test_date_slider_lives_in_date_range_frame(self, panel):
+        """日付スライダーはカスタム選択時だけ見える frameDateRange の中にある。"""
         from lorairo.gui.widgets.custom_range_slider import CustomRangeSlider
 
         assert isinstance(panel.date_range_slider, CustomRangeSlider)
-        assert panel.date_range_slider.parentWidget() is panel.ui.frameDateRange
+        assert panel.ui.frameDateRange.isAncestorOf(panel.date_range_slider)
 
     def test_date_filter_labels_clarify_registration_date(self, panel):
         """登録日であることが分かるラベルになっている (#821 UX)。"""
-        from PySide6.QtWidgets import QWidget
-
-        assert panel.findChild(QWidget, "dateGroup").title() == "登録日"
+        assert panel.ui.toggleDate.text() == "登録日"
         # #1440 A1: 「登録日で絞り込む」checkbox はクイック選択チップ (すべて = 絞り込みなし) に置き換え
         labels = [button.text() for button in panel._date_preset_control._buttons.values()]
         assert labels == ["すべて", "今日", "昨日", "7日", "30日", "カスタム"]
-        assert "created_at" in panel._date_preset_control.toolTip()
+        assert "created_at" in panel.ui.datePresetHost.toolTip()
+
+    def test_histogram_shares_the_date_section_with_slider(self, panel):
+        """Issue #1681: 登録日のヒストグラムはスライダーと同じ「登録日」のまとまりにある。"""
+        histogram = panel._search_facets_sidebar._histogram
+        assert panel.ui.bodyDate.isAncestorOf(histogram)
+        assert panel.ui.bodyDate.isAncestorOf(panel.date_range_slider)
 
 
 class TestFavoriteConditionsRoundtrip:
@@ -523,15 +517,11 @@ class TestFavoriteConditionsRoundtrip:
         panel.ui.checkboxTags.setChecked(True)
         panel.ui.checkboxCaption.setChecked(True)
         panel.ui.radioOr.setChecked(True)
-        if panel.ui.comboResolution.count() > 1:
-            panel.ui.comboResolution.setCurrentIndex(1)
-        if panel.ui.comboAspectRatio.count() > 1:
-            panel.ui.comboAspectRatio.setCurrentIndex(1)
+        panel._restore_min_resolution(1024, "long")
         panel._on_date_preset_selected(PRESET_LAST_7_DAYS)
         panel.ui.checkboxOnlyUntagged.setChecked(True)
         panel.ui.checkboxOnlyUncaptioned.setChecked(True)
         panel.ui.checkboxExcludeDuplicates.setChecked(True)
-        panel.ui.checkboxIncludeUnrated.setChecked(True)
         panel._rating_chips.set_value("PG")
         panel._rating_chips.set_value("R")
         panel._ai_rating_chips.set_value("X")
@@ -587,9 +577,6 @@ class TestFavoriteConditionsRoundtrip:
         assert panel.ui.checkboxTags.isChecked() is True
         assert panel.ui.radioOr.isChecked() is True
         assert panel.ui.checkboxOnlyUntagged.isChecked() is True
-        # 旧スキーマは include_unrated を保存していない。歴史的既定 True を維持し
-        # 未評価画像が全件除外される回帰を防ぐ (Codex P2)
-        assert panel.ui.checkboxIncludeUnrated.isChecked() is True
 
     def test_migrate_legacy_converts_date_bounds(self, panel):
         """旧形式の date_range_start/end (epoch秒/ISO文字列) を date_range へ変換する (Codex P2)。"""

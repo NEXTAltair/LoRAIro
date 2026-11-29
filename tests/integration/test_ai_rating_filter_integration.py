@@ -55,7 +55,6 @@ class TestAIRatingFilterIntegration:
             keywords=["test"],
             tag_logic="and",
             ai_rating_filter="PG",
-            include_unrated=False,
         )
 
         # SearchCriteriaProcessor 経由で検索実行
@@ -69,7 +68,8 @@ class TestAIRatingFilterIntegration:
         criteria = call_kwargs.get("criteria")
         assert criteria is not None, "criteria should be passed"
         assert criteria.ai_rating_filter == "PG"
-        assert criteria.include_unrated is False
+        # Issue #1681: GUI の検索は未設定の画像を除外する切替を持たない
+        assert criteria.include_unrated is True
 
     def test_priority_based_filtering_flow(self, criteria_processor, mock_repository):
         """優先順位ベースフィルタリングの完全フロー"""
@@ -95,13 +95,16 @@ class TestAIRatingFilterIntegration:
         assert criteria.manual_rating_filter == "PG"
         assert criteria.ai_rating_filter == "R"
 
-    def test_include_unrated_parameter_flow(self, criteria_processor, mock_repository):
-        """include_unrated パラメータの完全フロー"""
+    def test_gui_search_always_includes_unrated_and_nsfw_flow(self, criteria_processor, mock_repository):
+        """Issue #1681: GUI の検索は「未設定を含める」/ NSFW 除外の切替を廃止し、常に含めて問い合わせる。
+
+        repository の include_unrated=False の処理は TestManagerLayerParameterForwarding と
+        repository の単体テストで引き続き確かめる。
+        """
         conditions = SearchConditions(
             search_type="tags",
             keywords=["test"],
             tag_logic="and",
-            include_unrated=False,  # 未評価画像を除外
         )
 
         criteria_processor.execute_search_with_filters(conditions)
@@ -111,7 +114,8 @@ class TestAIRatingFilterIntegration:
 
         criteria = call_kwargs.get("criteria")
         assert criteria is not None
-        assert criteria.include_unrated is False
+        assert criteria.include_unrated is True
+        assert criteria.include_nsfw is True
 
     def test_default_values_flow(self, criteria_processor, mock_repository):
         """デフォルト値の完全フロー"""
@@ -140,7 +144,6 @@ class TestAIRatingFilterIntegration:
             keywords=["test"],
             tag_logic="and",
             ai_rating_filter="R",  # NSFW値
-            include_nsfw=False,  # NSFW除外
         )
 
         criteria_processor.execute_search_with_filters(conditions)
@@ -151,7 +154,8 @@ class TestAIRatingFilterIntegration:
         criteria = call_kwargs.get("criteria")
         assert criteria is not None
         assert criteria.ai_rating_filter == "R"
-        assert criteria.include_nsfw is False
+        # Issue #1681: R / X / XXX を選んだ検索で NSFW 除外が掛かって 0 件にならない
+        assert criteria.include_nsfw is True
 
 
 class TestManagerLayerParameterForwarding:

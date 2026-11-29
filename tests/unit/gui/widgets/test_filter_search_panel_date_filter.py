@@ -105,7 +105,7 @@ class TestHistogramWritesSlider:
         assert panel.get_date_range_from_slider() == to_utc_bounds(LocalDayRange(start, end))
         assert panel._search_facets_sidebar._histogram.selected_index() == 0
         # ヒストグラムの選択は facet 値として持たず、再検索もしない (スライダーを書き換えるだけ)
-        assert "created_at_range" not in panel._facet_values
+        assert "created_at_range" not in panel._search_facets_sidebar.get_facet_values()
         panel._on_search_requested.assert_not_called()
 
     def test_moving_slider_off_bin_removes_highlight(self, qtbot, panel):

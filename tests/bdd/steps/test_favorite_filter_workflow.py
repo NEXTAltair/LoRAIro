@@ -70,7 +70,7 @@ def given_favorite_service_initialized(
 
 @given("DB フィルタが同一条件に対して常に同じ結果を返す")
 def given_db_returns_consistent_result(ctx: dict[str, Any], mock_db_manager: Mock) -> None:
-    # 1:1 フィルタ（保存条件の aspect_ratio_filter）で 2 件が残るよう width/height を設定
+    # DB 層の絞り込み (最低解像度) はモックの戻り値で表す。同一条件なら同じ結果になる
     images = [
         {"id": 1, "phash": "aaaa", "width": 1024, "height": 1024},  # 1:1
         {"id": 2, "phash": "bbbb", "width": 512, "height": 512},  # 1:1
@@ -93,7 +93,7 @@ def when_build_and_save_filter(ctx: dict[str, Any]) -> None:
         "keywords": ["1girl", "blue_eyes"],
         "excluded_keywords": ["1boy"],
         "tag_logic": "and",
-        "aspect_ratio_filter": "1:1 (正方形)",
+        "min_resolution": 1024,
         "exclude_duplicates": False,
         "only_untagged": False,
     }
@@ -143,7 +143,7 @@ def then_dicts_match(ctx: dict[str, Any]) -> None:
     assert after.keywords == before.keywords
     assert after.excluded_keywords == before.excluded_keywords
     assert after.tag_logic == before.tag_logic
-    assert after.aspect_ratio_filter == before.aspect_ratio_filter
+    assert after.min_resolution == before.min_resolution
 
 
 @then("復元後の検索結果が保存前の検索結果と一致する")

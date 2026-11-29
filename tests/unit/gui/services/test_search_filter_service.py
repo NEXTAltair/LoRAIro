@@ -19,8 +19,8 @@ class TestSearchConditions:
             keywords=["tag1", "tag2"],
             tag_logic="and",
             excluded_keywords=["tag3"],
-            resolution_filter="1024x1024",
-            aspect_ratio_filter="正方形 (1:1)",
+            min_resolution=1024,
+            min_resolution_side="long",
             date_filter_enabled=True,
             date_range_start=datetime(2023, 1, 1),
             date_range_end=datetime(2023, 12, 31),
@@ -32,8 +32,8 @@ class TestSearchConditions:
         assert conditions.search_type == "tags"
         assert conditions.keywords == ["tag1", "tag2"]
         assert conditions.tag_logic == "and"
-        assert conditions.resolution_filter == "1024x1024"
-        assert conditions.aspect_ratio_filter == "正方形 (1:1)"
+        assert conditions.min_resolution == 1024
+        assert conditions.min_resolution_side == "long"
         assert conditions.date_filter_enabled is True
         assert conditions.only_untagged is True
         assert conditions.only_uncaptioned is False
@@ -43,9 +43,10 @@ class TestSearchConditions:
         """SearchConditions のデフォルト値テスト"""
         conditions = SearchConditions(search_type="caption", keywords=["keyword"], tag_logic="or")
 
-        assert conditions.resolution_filter is None
-        # カスタム解像度機能削除済み
-        assert conditions.aspect_ratio_filter is None
+        assert conditions.min_resolution is None
+        assert conditions.min_resolution_side == "short"
+        assert conditions.dataset_name is None
+        assert conditions.dataset_version_name is None
         assert conditions.date_filter_enabled is False
         assert conditions.date_range_start is None
         assert conditions.date_range_end is None
@@ -53,9 +54,7 @@ class TestSearchConditions:
         assert conditions.only_uncaptioned is False
         assert conditions.exclude_duplicates is False
         # Rating filter defaults
-        assert conditions.include_nsfw is True  # 後方互換性のため True
         assert conditions.rating_filter is None
-        assert conditions.include_unrated is True
 
     def test_search_conditions_with_rating_filter(self):
         """SearchConditions のRatingフィルター付き作成テスト"""
@@ -63,14 +62,10 @@ class TestSearchConditions:
             search_type="tags",
             keywords=["tag1"],
             tag_logic="and",
-            include_nsfw=False,
             rating_filter="PG",
-            include_unrated=False,
         )
 
-        assert conditions.include_nsfw is False
         assert conditions.rating_filter == "PG"
-        assert conditions.include_unrated is False
 
     def test_to_filter_criteria_with_rating(self):
         """to_filter_criteria() のRatingフィルター変換テスト"""
@@ -79,13 +74,14 @@ class TestSearchConditions:
             keywords=["tag1", "tag2"],
             tag_logic="and",
             excluded_keywords=["tag3"],
-            include_nsfw=False,
             rating_filter="PG-13",
         )
 
         criteria = conditions.to_filter_criteria()
 
-        assert criteria.include_nsfw is False
+        # Issue #1681: GUI の検索は R / X / XXX も既定で表示し、未設定の画像も除外しない
+        assert criteria.include_nsfw is True
+        assert criteria.include_unrated is True
         assert criteria.manual_rating_filter == "PG-13"
         # #1093/#1094: タグ検索は keyword_groups に組まれる。excluded_tags は従来どおりフラット
         assert criteria.keyword_groups is not None
@@ -168,21 +164,24 @@ class TestSearchFilterService:
             keywords=keywords,
             excluded_keywords=excluded_keywords,
             tag_logic="and",
-            resolution_filter="1024x1024",
-            aspect_ratio_filter="1:1 (正方形)",
+            min_resolution=768,
             date_filter_enabled=False,
             date_range_start=None,
             date_range_end=None,
             only_untagged=False,
             only_uncaptioned=False,
             exclude_duplicates=False,
+            dataset_name="char_a",
+            dataset_version_name="v2",
         )
 
         assert conditions.search_type == "tags"
         assert conditions.keywords == ["tag1", "tag2"]
         assert conditions.tag_logic == "and"
-        assert conditions.resolution_filter == "1024x1024"
-        assert conditions.aspect_ratio_filter == "1:1 (正方形)"
+        assert conditions.min_resolution == 768
+        assert conditions.min_resolution_side == "short"
+        assert conditions.dataset_name == "char_a"
+        assert conditions.dataset_version_name == "v2"
         assert conditions.date_filter_enabled is False
         assert service.current_conditions == conditions
 
@@ -197,8 +196,6 @@ class TestSearchFilterService:
             keywords=keywords,
             excluded_keywords=excluded_keywords,
             tag_logic="or",
-            resolution_filter="1024x1024",
-            aspect_ratio_filter="正方形 (1:1)",
             date_filter_enabled=True,
             date_range_start=start_date,
             date_range_end=end_date,
@@ -221,8 +218,7 @@ class TestSearchFilterService:
             keywords=["1girl", "long hair"],
             excluded_keywords=["1boy"],
             tag_logic="and",
-            resolution_filter="1024x1024",
-            aspect_ratio_filter="1:1 (正方形)",
+            min_resolution=1024,
             date_filter_enabled=True,
             # ADR 0100: naive UTC の半開区間 (終了は翌日 00:00)。表示はローカル暦日に戻す
             date_range_start=to_utc_bounds(LocalDayRange(date(2023, 1, 1), date(2023, 12, 31)))[0],
@@ -234,13 +230,13 @@ class TestSearchFilterService:
 
         preview = service.create_search_preview(conditions)
 
-        assert "キーワード: 1girl AND long hair (tags)" in preview
+        # Issue #1681: 説明文は「効いている条件」の一覧と同じ対応表から作る
+        assert "キーワード: 1girl AND long hair (タグ)" in preview
         assert "除外キーワード: 1boy" in preview
-        assert "解像度: 1024x1024" in preview
-        assert "アスペクト比: 1:1 (正方形)" in preview
-        assert "日付範囲: 開始: 2023-01-01, 終了: 2023-12-31" in preview
-        assert "未タグ付きのみ" in preview
-        assert "重複除外" in preview
+        assert "解像度: 短辺 1024px 以上" in preview
+        assert "登録日: 2023-01-01 - 2023-12-31" in preview
+        assert "未タグのみ" in preview
+        assert "重複を除外" in preview
 
     def test_create_search_preview_with_rating_filter(self, service):
         """Ratingフィルター付き検索プレビュー作成テスト"""
@@ -249,15 +245,15 @@ class TestSearchFilterService:
             keywords=["1girl"],
             tag_logic="and",
             rating_filter="PG",
-            include_nsfw=False,
-            include_unrated=False,
+            ai_rating_filter=["UNRATED"],
         )
 
         preview = service.create_search_preview(conditions)
 
-        assert "レーティング: PG" in preview
-        assert "NSFW除外" in preview
-        assert "未評価除外" in preview
+        assert "手動レーティング: PG" in preview
+        # Issue #1681: レーティングが無い画像だけの条件は手動・AI とも「未設定のみ」と表示する
+        assert "AIレーティング: 未設定のみ" in preview
+        assert "NSFW" not in preview
 
     def test_create_search_preview_empty(self, service):
         """空の検索プレビュー作成テスト"""
@@ -281,20 +277,32 @@ class TestSearchFilterService:
 
         assert resolutions == expected
 
-    def test_get_available_aspect_ratios(self, service):
-        """利用可能アスペクト比取得テスト"""
-        ratios = service.get_available_aspect_ratios()
+    def test_list_dataset_versions_excludes_working_versions(self, service):
+        """Issue #1681: 絞り込みの選択肢には確定済みの版だけを返す。"""
+        from unittest.mock import patch
 
-        expected = [
-            "1:1 (正方形)",
-            "4:3 (標準)",
-            "16:9 (ワイド)",
-            "3:2 (一眼レフ)",
-            "2:3 (ポートレート)",
-            "9:16 (縦長ワイド)",
-        ]
+        from lorairo.database.repository.dataset import VersionSummary
 
-        assert ratios == expected
+        def _summary(version_id: int, *, working: bool) -> VersionSummary:
+            return VersionSummary(
+                version_id=version_id,
+                version_name=f"v{version_id}",
+                dataset_id=1,
+                dataset_name="char_a",
+                parent_version_id=None,
+                created_at=None,
+                folder_count=1,
+                image_count=3,
+                is_working=working,
+            )
+
+        versions = [_summary(1, working=False), _summary(2, working=True)]
+        with patch(
+            "lorairo.database.repository.dataset.DatasetRepository.list_versions", return_value=versions
+        ):
+            result = service.list_dataset_versions()
+
+        assert [v.version_name for v in result] == ["v1"]
 
     def test_clear_conditions(self, service):
         """検索条件クリアテスト"""
@@ -381,9 +389,9 @@ class TestSearchFilterServiceValidateUiInputs:
         assert result.is_valid is True
         assert result.warnings == []
 
-    def test_validate_ui_inputs_resolution_filter_suppresses_warning(self, service):
-        """キーワードが無くても resolution_filter 指定時は警告を出さない"""
-        result = service.validate_ui_inputs({"keywords": [], "resolution_filter": "1024x1024"})
+    def test_validate_ui_inputs_min_resolution_suppresses_warning(self, service):
+        """キーワードが無くても min_resolution 指定時は警告を出さない"""
+        result = service.validate_ui_inputs({"keywords": [], "min_resolution": 1024})
 
         assert result.is_valid is True
         assert result.warnings == []
