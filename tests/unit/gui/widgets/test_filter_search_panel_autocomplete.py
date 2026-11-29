@@ -1,5 +1,7 @@
 # tests/unit/gui/widgets/test_filter_search_panel_autocomplete.py
 # FilterSearchPanel のタグオートコンプリート機能テスト。
+# Issue #1681: パネルの旧 API 互換の委譲メソッドを削ったため、補完の処理は TagSuggestionWidget
+# (panel._tag_suggestion) を直接、または検索欄の Signal 経由で確かめる。
 
 from unittest.mock import MagicMock
 
@@ -7,6 +9,7 @@ import pytest
 from PySide6.QtWidgets import QCompleter
 
 from lorairo.gui.widgets.filter_search_panel import FilterSearchPanel
+from lorairo.gui.widgets.tag_suggestion import TagSuggestionWidget
 
 
 @pytest.fixture()
@@ -21,19 +24,19 @@ class TestExtractLastToken:
     """_extract_last_token の動作テスト。"""
 
     def test_single_token(self, panel):
-        assert panel._extract_last_token("1girl") == "1girl"
+        assert TagSuggestionWidget._extract_last_token("1girl") == "1girl"
 
     def test_comma_separated_returns_last(self, panel):
-        assert panel._extract_last_token("1girl, blue") == "blue"
+        assert TagSuggestionWidget._extract_last_token("1girl, blue") == "blue"
 
     def test_trailing_comma_returns_empty(self, panel):
-        assert panel._extract_last_token("1girl, ") == ""
+        assert TagSuggestionWidget._extract_last_token("1girl, ") == ""
 
     def test_empty_string(self, panel):
-        assert panel._extract_last_token("") == ""
+        assert TagSuggestionWidget._extract_last_token("") == ""
 
     def test_multiple_tokens(self, panel):
-        assert panel._extract_last_token("1girl, solo, bl") == "bl"
+        assert TagSuggestionWidget._extract_last_token("1girl, solo, bl") == "bl"
 
 
 class TestTagCompletionActivated:
@@ -42,14 +45,14 @@ class TestTagCompletionActivated:
     def test_single_token_replacement(self, panel):
         """単一トークンの置換。"""
         panel.ui.lineEditSearch.setText("bl")
-        panel._on_tag_completion_activated("blue_hair")
+        panel._tag_suggestion._on_tag_completion_activated("blue_hair")
 
         assert panel.ui.lineEditSearch.text() == "blue_hair, "
 
     def test_comma_separated_last_token_replacement(self, panel):
         """カンマ区切りの最後のトークンのみ置換される。"""
         panel.ui.lineEditSearch.setText("1girl, bl")
-        panel._on_tag_completion_activated("blue_hair")
+        panel._tag_suggestion._on_tag_completion_activated("blue_hair")
 
         result = panel.ui.lineEditSearch.text()
         assert result.startswith("1girl, blue_hair")
@@ -58,7 +61,7 @@ class TestTagCompletionActivated:
     def test_cursor_placed_at_end(self, panel):
         """カーソルがテキスト末尾に配置される。"""
         panel.ui.lineEditSearch.setText("1girl, bl")
-        panel._on_tag_completion_activated("blue_hair")
+        panel._tag_suggestion._on_tag_completion_activated("blue_hair")
 
         text = panel.ui.lineEditSearch.text()
         assert panel.ui.lineEditSearch.cursorPosition() == len(text)
@@ -107,7 +110,7 @@ class TestClearTagSuggestions:
     def test_clears_model_string_list(self, panel):
         """_clear_tag_suggestions 呼び出しでモデルのリストが空になる。"""
         panel._tag_suggestion._tag_completer_model.setStringList(["1girl", "solo"])
-        panel._clear_tag_suggestions()
+        panel._tag_suggestion._clear_tag_suggestions()
 
         assert panel._tag_suggestion._tag_completer_model.stringList() == []
 
@@ -116,13 +119,13 @@ class TestClearTagSuggestions:
         panel._tag_suggestion._tag_suggestion_timer.start(5000)
         assert panel._tag_suggestion._tag_suggestion_timer.isActive()
 
-        panel._clear_tag_suggestions()
+        panel._tag_suggestion._clear_tag_suggestions()
         assert not panel._tag_suggestion._tag_suggestion_timer.isActive()
 
     def test_clears_pending_token(self, panel):
         """_clear_tag_suggestions で保留中トークンがクリアされる。"""
         panel._tag_suggestion._pending_tag_token = "blue"
-        panel._clear_tag_suggestions()
+        panel._tag_suggestion._clear_tag_suggestions()
         assert panel._tag_suggestion._pending_tag_token is None
 
 
@@ -138,7 +141,7 @@ class TestCacheFirstAutocomplete:
         panel.ui.checkboxTags.setChecked(True)
         panel.ui.lineEditSearch.setEnabled(True)
 
-        panel._on_search_text_edited("bl")
+        panel.ui.lineEditSearch.textEdited.emit("bl")
 
         assert panel._tag_suggestion._tag_completer_model.stringList() == ["blue_hair", "blush"]
         assert not panel._tag_suggestion._tag_suggestion_timer.isActive()
@@ -152,7 +155,7 @@ class TestCacheFirstAutocomplete:
         panel.ui.checkboxTags.setChecked(True)
         panel.ui.lineEditSearch.setEnabled(True)
 
-        panel._on_search_text_edited("bl")
+        panel.ui.lineEditSearch.textEdited.emit("bl")
 
         assert panel._tag_suggestion._tag_suggestion_timer.isActive()
 
@@ -183,7 +186,7 @@ class TestAsyncTagLookup:
             _FakeAsyncSuggestionService(cached=None, async_result=["blue_hair"])
         )
 
-        panel._update_tag_completions()
+        panel._tag_suggestion._update_tag_completions()
         qtbot.waitUntil(
             lambda: panel._tag_suggestion._tag_completer_model.stringList() == ["blue_hair"], timeout=2000
         )
@@ -198,7 +201,7 @@ class TestAsyncTagLookup:
         panel._tag_suggestion._tag_lookup_in_flight = True
         panel.ui.lineEditSearch.setText("blue")
 
-        panel._update_tag_completions()
+        panel._tag_suggestion._update_tag_completions()
 
         assert panel._tag_suggestion._pending_tag_token == "blue"
 

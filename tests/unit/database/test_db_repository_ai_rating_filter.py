@@ -179,13 +179,13 @@ class TestSearchConditionsIntegration:
             keywords=["test"],
             tag_logic="and",
             ai_rating_filter="PG",
-            include_unrated=False,
         )
 
         criteria = conditions.to_filter_criteria()
 
         assert criteria.ai_rating_filter == "PG"
-        assert criteria.include_unrated is False
+        # Issue #1681: GUI の検索は未設定の画像を除外する切替を持たない
+        assert criteria.include_unrated is True
 
     def test_search_conditions_priority_based_mapping(self):
         """SearchConditions が優先順位ベースのフィルタをサポートすることを確認"""
@@ -228,11 +228,9 @@ class TestSearchFilterServiceIntegration:
             keywords=["test"],
             tag_logic="and",
             ai_rating_filter="PG",
-            include_unrated=False,
         )
 
         assert conditions.ai_rating_filter == "PG"
-        assert conditions.include_unrated is False
 
     def test_create_search_preview_shows_ai_rating(self):
         """create_search_preview() が AI レーティングフィルタを表示することを確認"""

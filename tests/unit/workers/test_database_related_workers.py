@@ -302,32 +302,24 @@ class TestSearchWorker:
             expected_criteria = conditions.to_filter_criteria()
             mock_search.assert_called_once_with(criteria=expected_criteria)
 
-    def test_search_applies_aspect_ratio_filter(self, real_db_manager):
-        """SearchWorker経由でアスペクト比フィルターが適用されることを確認"""
+    def test_search_passes_min_resolution_to_db_criteria(self, real_db_manager):
+        """SearchWorker 経由で最低解像度が DB 条件に渡る (Issue #1681: アスペクト比フィルタは廃止)。"""
         conditions = SearchConditions(
             search_type="tags",
             keywords=["test"],
             tag_logic="and",
-            aspect_ratio_filter="正方形 (1:1)",
+            min_resolution=1024,
         )
 
         with patch.object(real_db_manager, "get_images_by_filter") as mock_search:
-            mock_search.return_value = (
-                [
-                    {"id": 1, "width": 1024, "height": 1024},
-                    {"id": 2, "width": 1920, "height": 1080},
-                ],
-                2,
-            )
+            mock_search.return_value = ([{"id": 1, "width": 1024, "height": 1024}], 1)
 
             worker = SearchWorker(real_db_manager, conditions)
             result = worker.execute()
 
-            # 正方形画像のみ残ることを確認
             assert result.total_count == 1
-            assert len(result.image_metadata) == 1
-            assert result.image_metadata[0]["id"] == 1
             expected_criteria = conditions.to_filter_criteria()
+            assert expected_criteria.min_short_side == 1024
             mock_search.assert_called_once_with(criteria=expected_criteria)
 
     def test_cancellation_behavior(self, real_db_manager, search_conditions):

@@ -275,13 +275,14 @@ class TestSearchServiceAndFilterPanelIntegration:
         service = SearchFilterService(db_manager=mock_db, model_selection_service=Mock())
         panel.set_search_filter_service(service)
 
-        panel.combo_generation_status.setCurrentText("parsed")
-        panel.combo_generation_tool.setCurrentText("a1111")
-        panel.line_edit_generation_model.setText("animagine")
-        panel.line_edit_generation_lora.setText("lineart")
-        panel.line_edit_generation_prompt.setText("1girl")
+        ui = panel.ui
+        ui.comboGenerationStatus.setCurrentIndex(ui.comboGenerationStatus.findData("parsed"))
+        ui.comboGenerationTool.setCurrentIndex(ui.comboGenerationTool.findData("a1111"))
+        ui.lineEditGenerationModel.setText("animagine")
+        ui.lineEditGenerationLora.setText("lineart")
+        ui.lineEditGenerationPrompt.setText("1girl")
 
-        cond_dict = panel.get_filter_conditions()
+        cond_dict = panel.get_current_conditions()
         assert cond_dict["generation_status"] == "parsed"
         assert cond_dict["generation_tool"] == "a1111"
         assert cond_dict["generation_model"] == "animagine"
@@ -297,9 +298,9 @@ class TestSearchServiceAndFilterPanelIntegration:
         assert built.generation_lora == "lineart"
         assert built.generation_prompt == "1girl"
 
-        # clear_filters() で全項目が初期値に戻ること
-        panel.clear_filters()
-        cleared = panel.get_filter_conditions()
+        # クリアで全項目が初期値に戻ること
+        panel._clear_all_inputs()
+        cleared = panel.get_current_conditions()
         assert cleared["generation_status"] is None
         assert cleared["generation_tool"] is None
         assert cleared["generation_model"] is None

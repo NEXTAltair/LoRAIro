@@ -479,7 +479,7 @@
  <customwidgets>
   <customwidget>
    <class>FilterSearchPanel</class>
-   <extends>QScrollArea</extends>
+   <extends>QWidget</extends>
    <header>..widgets.filter_search_panel</header>
    <container>1</container>
   </customwidget>

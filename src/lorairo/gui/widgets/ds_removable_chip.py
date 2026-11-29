@@ -30,6 +30,9 @@ class RemovableChip(QFrame):
             文脈に応じた文言 (例: 「除外から外す」) を出したいときに渡す。
         monospace: True で本文を DS mono family にする (タグ名など)。
         font_size: 本文の font-size (px)。None (既定) は ``theme.FONT_SIZE_SMALL``。
+        max_text_width: 本文の最大表示幅 (px)。超える本文は末尾を「…」で省略し、全文を
+            ツールチップに出す。None (既定) は省略しない。長い本文でチップの最小幅が
+            親へ伝わり、親の幅を押し広げるのを防ぐ。
         parent: 親ウィジェット。
 
     Signals:
@@ -50,10 +53,13 @@ class RemovableChip(QFrame):
         remove_tooltip: str | None = None,
         monospace: bool = False,
         font_size: int | None = None,
+        max_text_width: int | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._remove_tooltip = remove_tooltip
+        self._full_text = text
+        self._max_text_width = max_text_width
         self._monospace = monospace
         self._font_size = theme.FONT_SIZE_SMALL if font_size is None else font_size
         self.setObjectName("dsRemovableChip")
@@ -70,6 +76,7 @@ class RemovableChip(QFrame):
 
         self._body = self._build_body(text, clickable)
         layout.addWidget(self._body)
+        self._apply_body_text(text)
 
         self._remove_btn = QPushButton(remove_glyph, self)
         self._remove_btn.setObjectName("dsRemovableChipRemove")
@@ -90,12 +97,25 @@ class RemovableChip(QFrame):
 
     def set_text(self, text: str) -> None:
         """チップ本文を更新する。"""
-        self._body.setText(text)
+        self._full_text = text
+        self._apply_body_text(text)
         self._remove_btn.setToolTip(self._remove_button_tooltip(text))
 
     def text(self) -> str:
-        """現在のチップ本文を返す。"""
-        return self._body.text()
+        """現在のチップ本文 (省略前の全文) を返す。"""
+        return self._full_text
+
+    def _apply_body_text(self, text: str) -> None:
+        """本文を表示する。max_text_width を超える場合は省略し、全文をツールチップに出す。"""
+        if self._max_text_width is None:
+            self._body.setText(text)
+            return
+        self._body.ensurePolished()
+        metrics = self._body.fontMetrics()
+        elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, self._max_text_width)
+        self._body.setText(elided)
+        self._body.setToolTip(text if elided != text else "")
+        self._body.setMaximumWidth(self._max_text_width + metrics.horizontalAdvance("…"))
 
     # ------------------------------------------------------------------
     # 内部ヘルパー
