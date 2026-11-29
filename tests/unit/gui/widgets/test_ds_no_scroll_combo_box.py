@@ -13,7 +13,7 @@ from lorairo.gui.widgets.ds_no_scroll_combo_box import (
     DsNoScrollSpinBox,
     install_no_scroll_wheel_guard,
 )
-from lorairo.gui.widgets.filter_search_panel import FilterSearchPanel, _ValueComboBox
+from lorairo.gui.widgets.filter_search_panel import FilterSearchPanel
 from lorairo.gui.widgets.rating_score_edit_widget import RatingScoreEditWidget
 from lorairo.gui.widgets.tag_panel_widget import TagPanelWidget
 
@@ -151,12 +151,22 @@ class TestDsNoScrollSpinAndSlider:
         assert combo.currentIndex() == 1
 
     def test_rollout_across_panels_and_dialogs(self, qtbot) -> None:
-        assert issubclass(_ValueComboBox, DsNoScrollComboBox)
-
         panel = FilterSearchPanel()
         qtbot.addWidget(panel)
-        assert panel.ui.comboResolution.focusPolicy() == Qt.FocusPolicy.StrongFocus
-        assert panel.ui.comboAspectRatio.focusPolicy() == Qt.FocusPolicy.StrongFocus
+        # Issue #1681: 検索パネルの選択欄 (解像度・データセット・版・生成メタデータ) はホイールガード付き
+        for guarded in (
+            panel.ui.comboMinResolution,
+            panel.ui.spinMinResolution,
+            panel.ui.comboDataset,
+            panel.ui.comboDatasetVersion,
+            panel.ui.comboGenerationStatus,
+            panel.ui.comboGenerationTool,
+        ):
+            assert guarded.focusPolicy() == Qt.FocusPolicy.StrongFocus
+        combo = panel.ui.comboMinResolution
+        QCoreApplication.sendEvent(combo, _wheel_event(combo))
+        assert combo.currentIndex() == 0
+        panel.shutdown()
 
         dlg = DatasetSelectDialog()
         qtbot.addWidget(dlg)

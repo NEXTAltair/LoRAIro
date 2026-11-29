@@ -1,5 +1,5 @@
 # src/lorairo/gui/workers/search_facets_worker.py
-"""検索ファセット (最近使ったモデル / 作成日ヒストグラム) を背景で取得する worker (#1438)。
+"""検索ファセット (最近使ったモデル / 作成日ヒストグラム / データセットの版) を背景で取得する worker (#1438)。
 
 従来は ``FilterSearchPanel.set_search_filter_service`` が GUI スレッドで DB を同期クエリし、
 キャッシュが冷えていると最長 35 秒ほど起動がブロックされていた。
@@ -7,9 +7,12 @@
 
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from .base import LoRAIroWorkerBase
+
+if TYPE_CHECKING:
+    from ...database.repository.dataset import VersionSummary
 
 
 class _FacetsSource(Protocol):
@@ -26,6 +29,8 @@ class SearchFacetsResult:
 
     model_ids: list[str] | None = None
     histogram_bins: list[tuple[date, date, int]] | None = field(default=None)
+    # Issue #1681: 検索の絞り込みに使える確定済みの版
+    dataset_versions: "list[VersionSummary] | None" = field(default=None)
 
 
 class SearchFacetsWorker(LoRAIroWorkerBase[SearchFacetsResult]):
@@ -50,4 +55,8 @@ class SearchFacetsWorker(LoRAIroWorkerBase[SearchFacetsResult]):
             self._check_cancellation()
         if hasattr(self._source, "get_created_at_histogram"):
             result.histogram_bins = self._source.get_created_at_histogram()
+            self._check_cancellation()
+        list_dataset_versions = getattr(self._source, "list_dataset_versions", None)
+        if callable(list_dataset_versions):
+            result.dataset_versions = list_dataset_versions()
         return result

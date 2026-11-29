@@ -196,7 +196,7 @@ class CrossProjectSearchDialog(QDialog):
         self.criteria_label.setWordWrap(True)
         criteria_card.add_widget(self.criteria_label)
         note = QLabel(
-            "縦横比・重複の除外・要確認の絞り込みは、他のプロジェクトの検索では使いません。"
+            "データセット・版・重複の除外・要確認の絞り込みは、他のプロジェクトの検索では使いません。"
             " 他のプロジェクトは読み取り専用で開き、変更しません。",
             criteria_card,
         )

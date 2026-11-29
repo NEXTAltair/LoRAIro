@@ -204,9 +204,10 @@ class FavoriteFilterPanel(QGroupBox):
         if keywords:
             joined = ",".join(str(k) for k in keywords[:2])
             parts.append(joined + ("…" if len(keywords) > 2 else ""))
-        resolution = conditions.get("resolution_filter")
-        if resolution:
-            parts.append(f"{resolution}px")
+        min_resolution = conditions.get("min_resolution")
+        if min_resolution:
+            side = "長辺" if conditions.get("min_resolution_side") == "long" else "短辺"
+            parts.append(f"{side}{min_resolution}px+")
         if conditions.get("date_filter_enabled"):
             parts.append("期間指定")
         if conditions.get("only_untagged"):

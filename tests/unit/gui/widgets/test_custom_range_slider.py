@@ -8,14 +8,7 @@ from PySide6.QtWidgets import QWidget
 
 from lorairo.domain.registration_date_range import PRESET_ALL, LocalDayRange
 from lorairo.gui.widgets.custom_range_slider import CustomRangeSlider
-from lorairo.gui.widgets.filter_search_panel import (
-    _AI_RATING_OPTIONS,
-    _MANUAL_RATING_OPTIONS,
-    _RATING_COMBINE_OPTIONS,
-    FilterSearchPanel,
-    PipelineState,
-    RatingChipToggleRow,
-)
+from lorairo.gui.widgets.filter_search_panel import FilterSearchPanel, PipelineState
 from lorairo.services.search_models import SearchConditions
 
 
@@ -251,134 +244,26 @@ class TestCustomRangeSlider:
         assert range_slider.is_date_mode is False
 
 
-class _TestableFilterSearchPanel(FilterSearchPanel):
-    """クラスレベル @patch を回避するためのテスト用サブクラス。
-
-    @patch で Shiboken クラスのメソッドをクラスレベルで置換すると vtable が壊れて
-    Segfault になるため、サブクラスでオーバーライドして回避する。
-    """
-
-    def setup_custom_widgets(self) -> None:
-        self.date_range_slider = Mock()
-        self.date_range_slider.get_day_range.return_value = LocalDayRange(
-            datetime.date(2022, 1, 1), datetime.date(2023, 12, 30)
-        )
-        self.date_range_slider.full_day_range.return_value = LocalDayRange(
-            datetime.date(2023, 1, 1), datetime.date(2026, 11, 8)
-        )
-        self.date_range_slider.slider = Mock()
-        # 登録日フィルタの状態 (ADR 0100)
-        self._date_filter_enabled = False
-        self._applying_date_state = False
-        self._date_preset_control = Mock()
-        self.score_range_slider = Mock()
-        self.score_range_slider.get_range.return_value = (0, 1000)
-        # _estimated_count_label / progress_bar / _status_label / progress_layout は
-        # CountEstimateWidget 経由でアクセスされるが、ここではテスト用に上書きする。
-        # CountEstimateWidget 自体の label を Mock に差し替える。
-        self._count_estimate._estimated_count_label = Mock()
-        self.progress_bar = Mock()
-        self._status_label = Mock()
-        self.progress_layout = Mock()
-        # Issue #811: レーティング chip 群は実 widget を生成して値取得/クリアを成立させる
-        self._rating_chips = RatingChipToggleRow(_MANUAL_RATING_OPTIONS, exclusive=False)
-        self._ai_rating_chips = RatingChipToggleRow(_AI_RATING_OPTIONS, exclusive=False)
-        self._rating_combine_toggle = RatingChipToggleRow(
-            _RATING_COMBINE_OPTIONS, exclusive=True, default="and"
-        )
-
-    def _setup_sub_components(self) -> None:
-        """テスト時は sub-component の依存設定をスキップする。"""
-
-    def connect_signals(self) -> None:
-        pass
-
-
 class TestFilterSearchPanel:
-    """FilterSearchPanel のユニットテスト"""
+    """FilterSearchPanel のユニットテスト (実 widget。Issue #1681 でモックの組み立てをやめた)"""
 
     @pytest.fixture
-    def parent_widget(self, qtbot):
-        """テスト用親ウィジェット (pytest-qt対応)"""
-        widget = QWidget()
-        qtbot.addWidget(widget)
-        yield widget
-
-    @pytest.fixture
-    def filter_panel(
-        self,
-        parent_widget,
-        qtbot,
-    ):
-        """テスト用FilterSearchPanel（_TestableFilterSearchPanel でサブクラス化して初期化副作用を排除）"""
-        panel = _TestableFilterSearchPanel(parent_widget)
+    def filter_panel(self, qtbot):
+        """SearchFilterService をモックにした実 FilterSearchPanel。"""
+        panel = FilterSearchPanel()
         qtbot.addWidget(panel)
-
-        # UI要素をモック（チェックボックス更新）
-        panel.lineEditSearch = Mock()
-        panel.checkboxTags = Mock()  # radioTags → checkboxTags
-        panel.checkboxCaption = Mock()  # radioCaption → checkboxCaption
-        panel.radioAnd = Mock()
-        panel.radioOr = Mock()
-        panel.comboResolution = Mock()
-        panel.comboAspectRatio = Mock()
-        panel.lineEditWidth = Mock()
-        panel.lineEditHeight = Mock()
-        panel.frameDateRange = Mock()
-        panel.checkboxOnlyUntagged = Mock()
-        panel.checkboxOnlyUncaptioned = Mock()
-        panel.checkboxExcludeDuplicates = Mock()
-        panel.checkboxIncludeNSFW = Mock()
-        panel.comboRating = Mock()
-        panel.comboAIRating = Mock()
-        panel.checkboxIncludeUnrated = Mock()
-        # textEditPreview は削除されたため除外
-        panel.buttonApply = Mock()
-        panel.buttonClear = Mock()
-        panel.dateRangeSliderPlaceholder = Mock()
-
-        # DateRangeSlider モックは _TestableFilterSearchPanel.setup_custom_widgets で設定済み
-
-        # QButtonGroup モック（新機能）
-        from PySide6.QtWidgets import QButtonGroup
-
-        panel.logic_button_group = Mock(spec=QButtonGroup)
-
-        # UI オブジェクトをモック（更新された実装と一致させる）
-        panel.ui = Mock()
-        panel.ui.lineEditSearch = panel.lineEditSearch
-        panel.ui.checkboxTags = panel.checkboxTags  # 更新
-        panel.ui.checkboxCaption = panel.checkboxCaption  # 更新
-        panel.ui.radioAnd = panel.radioAnd
-        panel.ui.radioOr = panel.radioOr
-        panel.ui.comboResolution = panel.comboResolution
-        panel.ui.comboAspectRatio = panel.comboAspectRatio
-        panel.ui.lineEditWidth = panel.lineEditWidth
-        panel.ui.lineEditHeight = panel.lineEditHeight
-        panel.ui.frameDateRange = panel.frameDateRange
-        panel.ui.checkboxOnlyUntagged = panel.checkboxOnlyUntagged
-        panel.ui.checkboxOnlyUncaptioned = panel.checkboxOnlyUncaptioned
-        panel.ui.checkboxExcludeDuplicates = panel.checkboxExcludeDuplicates
-        panel.ui.checkboxIncludeNSFW = panel.checkboxIncludeNSFW
-        panel.ui.comboRating = panel.comboRating
-        panel.ui.comboAIRating = panel.comboAIRating
-        panel.ui.checkboxIncludeUnrated = panel.checkboxIncludeUnrated
-        # textEditPreview は削除
-
-        panel.comboRating.currentText.return_value = "----"
-        panel.comboAIRating.currentText.return_value = "----"
-        panel.checkboxIncludeUnrated.isChecked.return_value = True
-
-        # SearchFilterService モック
         panel.search_filter_service = Mock()
-
-        return panel
+        panel.search_filter_service.parse_search_input.return_value = ([], [])
+        # 件数見積もりの表示はラベルのモックで確かめる
+        panel._count_estimate._estimated_count_label = Mock()
+        yield panel
+        panel.shutdown()
 
     def test_initialization(self, filter_panel):
-        """初期化テスト（リファクタリング後）"""
-        assert hasattr(filter_panel, "lineEditSearch")
-        assert hasattr(filter_panel, "date_range_slider")
-        assert hasattr(filter_panel, "logic_button_group")  # 新機能
+        """初期化テスト"""
+        assert hasattr(filter_panel.ui, "lineEditSearch")
+        assert isinstance(filter_panel.date_range_slider, CustomRangeSlider)
+        assert filter_panel.logic_button_group is not None
         assert hasattr(filter_panel, "search_requested")
 
     def test_on_search_canceled_terminates_pipeline_state(self, filter_panel):
@@ -392,19 +277,7 @@ class TestFilterSearchPanel:
 
     def test_get_filter_conditions_basic_search(self, filter_panel):
         """基本検索条件取得テスト"""
-        # UI状態設定（チェックボックス更新）
-        filter_panel.lineEditSearch.text.return_value = "test search"
-        filter_panel.checkboxTags.isChecked.return_value = True  # 更新
-        filter_panel.radioAnd.isChecked.return_value = True
-        filter_panel.comboResolution.currentText.return_value = "全て"
-        filter_panel.comboResolution.currentIndex.return_value = 0
-        filter_panel.comboAspectRatio.currentText.return_value = "全て"
-        filter_panel.comboAspectRatio.currentIndex.return_value = 0
-        filter_panel._date_filter_enabled = False
-        filter_panel.checkboxOnlyUntagged.isChecked.return_value = False
-        filter_panel.checkboxOnlyUncaptioned.isChecked.return_value = False
-        filter_panel.checkboxExcludeDuplicates.isChecked.return_value = False
-        filter_panel.checkboxIncludeNSFW.isChecked.return_value = False
+        filter_panel.ui.lineEditSearch.setText("test search")
 
         # #1060: get_current_conditions は service ではなく UI の現在状態を直列化する
         conditions = filter_panel.get_current_conditions()
@@ -413,30 +286,20 @@ class TestFilterSearchPanel:
         assert conditions["search_text"] == "test search"
         assert conditions["search_tags"] is True
         assert conditions["tag_logic"] == "and"
-        assert conditions["resolution"] == "全て"
-        assert conditions["aspect_ratio"] == "全て"
+        assert conditions["min_resolution"] is None
+        assert conditions["min_resolution_side"] == "short"
         assert conditions["date_filter_enabled"] is False
         assert conditions["only_untagged"] is False
         assert conditions["only_uncaptioned"] is False
         assert conditions["exclude_duplicates"] is False
+        assert conditions["dataset_name"] is None
 
     def test_get_filter_conditions_caption_search(self, filter_panel):
         """キャプション検索条件テスト"""
-        # UI状態設定（キャプション検索、チェックボックス更新）
-        filter_panel.lineEditSearch.text.return_value = "beautiful landscape"
-        filter_panel.checkboxTags.isChecked.return_value = False  # 更新
-        filter_panel.checkboxCaption.isChecked.return_value = True  # 更新
-        filter_panel.radioAnd.isChecked.return_value = False
-        filter_panel.radioOr.isChecked.return_value = True
-        filter_panel.comboResolution.currentText.return_value = "全て"
-        filter_panel.comboResolution.currentIndex.return_value = 0
-        filter_panel.comboAspectRatio.currentText.return_value = "全て"
-        filter_panel.comboAspectRatio.currentIndex.return_value = 0
-        filter_panel._date_filter_enabled = False
-        filter_panel.checkboxOnlyUntagged.isChecked.return_value = False
-        filter_panel.checkboxOnlyUncaptioned.isChecked.return_value = False
-        filter_panel.checkboxExcludeDuplicates.isChecked.return_value = False
-        filter_panel.checkboxIncludeNSFW.isChecked.return_value = False
+        filter_panel.ui.lineEditSearch.setText("beautiful landscape")
+        filter_panel.ui.checkboxTags.setChecked(False)
+        filter_panel.ui.checkboxCaption.setChecked(True)
+        filter_panel.ui.radioOr.setChecked(True)
 
         # #1060: UI の現在状態 (キャプション検索 + OR) が直列化される
         conditions = filter_panel.get_current_conditions()
@@ -448,19 +311,8 @@ class TestFilterSearchPanel:
 
     def test_get_filter_conditions_date_range(self, filter_panel):
         """日付範囲条件テスト"""
-        # UI状態設定（日付フィルター有効、チェックボックス更新）
-        filter_panel.lineEditSearch.text.return_value = ""
-        filter_panel.checkboxTags.isChecked.return_value = True  # 更新
-        filter_panel.radioAnd.isChecked.return_value = True
-        filter_panel.comboResolution.currentText.return_value = "全て"
-        filter_panel.comboResolution.currentIndex.return_value = 0
-        filter_panel.comboAspectRatio.currentText.return_value = "全て"
-        filter_panel.comboAspectRatio.currentIndex.return_value = 0
-        filter_panel._date_filter_enabled = True
-        filter_panel.checkboxOnlyUntagged.isChecked.return_value = False
-        filter_panel.checkboxOnlyUncaptioned.isChecked.return_value = False
-        filter_panel.checkboxExcludeDuplicates.isChecked.return_value = False
-        filter_panel.checkboxIncludeNSFW.isChecked.return_value = False
+        day_range = LocalDayRange(datetime.date(2022, 1, 1), datetime.date(2023, 12, 30))
+        filter_panel._set_date_filter_state(True, day_range)
 
         # #1060: 日付フィルター有効時、slider の範囲が date_range として直列化される
         conditions = filter_panel.get_current_conditions()
@@ -471,71 +323,66 @@ class TestFilterSearchPanel:
 
     def test_get_filter_conditions_all_options(self, filter_panel):
         """全オプション有効時の条件テスト"""
-        # UI状態設定（全オプション有効、チェックボックス更新）
-        filter_panel.lineEditSearch.text.return_value = "test"
-        filter_panel.checkboxTags.isChecked.return_value = True  # 更新
-        filter_panel.radioAnd.isChecked.return_value = True
-        filter_panel.comboResolution.currentText.return_value = "1024x1024"
-        filter_panel.comboResolution.currentIndex.return_value = 2
-        filter_panel.comboAspectRatio.currentText.return_value = "正方形 (1:1)"
-        filter_panel.comboAspectRatio.currentIndex.return_value = 1
-        filter_panel._date_filter_enabled = True
-        filter_panel.checkboxOnlyUntagged.isChecked.return_value = True
-        filter_panel.checkboxOnlyUncaptioned.isChecked.return_value = True
-        filter_panel.checkboxExcludeDuplicates.isChecked.return_value = True
-        filter_panel.checkboxIncludeNSFW.isChecked.return_value = True
+        ui = filter_panel.ui
+        ui.lineEditSearch.setText("test")
+        ui.comboMinResolution.setCurrentIndex(ui.comboMinResolution.findData(1024))
+        filter_panel._set_date_filter_state(True)
+        ui.checkboxOnlyUntagged.setChecked(True)
+        ui.checkboxOnlyUncaptioned.setChecked(True)
+        ui.checkboxExcludeDuplicates.setChecked(True)
 
         # #1060: 全オプションが UI 状態から直列化される
         conditions = filter_panel.get_current_conditions()
 
         assert conditions["search_text"] == "test"
-        assert conditions["resolution"] == "1024x1024"
-        assert conditions["aspect_ratio"] == "正方形 (1:1)"
+        assert conditions["min_resolution"] == 1024
         assert conditions["date_filter_enabled"] is True
         assert conditions["only_untagged"] is True
         assert conditions["only_uncaptioned"] is True
         assert conditions["exclude_duplicates"] is True
-        assert conditions["include_unrated"] is True
         assert conditions["score_range"] == [0, 1000]
+        # Issue #1681: 「未設定を含める」は廃止したので保存しない
+        assert "include_unrated" not in conditions
 
     def test_on_clear_filter(self, filter_panel):
-        """フィルタークリアテスト（実際の清理動作に合わせたテスト）"""
+        """フィルタークリアで全入力が既定値に戻る"""
+        ui = filter_panel.ui
+        ui.lineEditSearch.setText("x")
+        ui.checkboxTags.setChecked(False)
+        ui.checkboxCaption.setChecked(True)
+        ui.radioOr.setChecked(True)
+        ui.comboMinResolution.setCurrentIndex(2)
+        filter_panel._on_date_preset_selected("today")
+        ui.checkboxOnlyUntagged.setChecked(True)
+        ui.checkboxOnlyUncaptioned.setChecked(True)
+        ui.checkboxExcludeDuplicates.setChecked(True)
+
         filter_panel._on_clear_clicked()
 
-        # 実際のui要素を通じてクリアされることを確認（チェックボックス更新）
-        filter_panel.ui.lineEditSearch.clear.assert_called_once()
-        filter_panel.ui.checkboxTags.setChecked.assert_called_with(True)  # 更新
-        filter_panel.ui.checkboxCaption.setChecked.assert_called_with(False)  # 更新
-        filter_panel.ui.radioAnd.setChecked.assert_called_with(True)
-        filter_panel.ui.comboResolution.setCurrentIndex.assert_called_with(0)
-        filter_panel.ui.comboAspectRatio.setCurrentIndex.assert_called_with(0)
+        assert ui.lineEditSearch.text() == ""
+        assert ui.checkboxTags.isChecked() is True
+        assert ui.checkboxCaption.isChecked() is False
+        assert ui.radioAnd.isChecked() is True
+        assert ui.comboMinResolution.currentIndex() == 0
         assert filter_panel._date_filter_enabled is False
-        filter_panel._date_preset_control.set_value.assert_called_with(PRESET_ALL)
-        filter_panel.ui.checkboxOnlyUntagged.setChecked.assert_called_with(False)
-        filter_panel.ui.checkboxOnlyUncaptioned.setChecked.assert_called_with(False)
-        filter_panel.ui.checkboxExcludeDuplicates.setChecked.assert_called_with(False)
-        # textEditPreview は削除されたため、関連アサートを削除
+        assert filter_panel._date_preset_control.value() == PRESET_ALL
+        assert ui.checkboxOnlyUntagged.isChecked() is False
+        assert ui.checkboxOnlyUncaptioned.isChecked() is False
+        assert ui.checkboxExcludeDuplicates.isChecked() is False
 
     def test_dropdown_items_preserved_after_clear(self, filter_panel):
-        """ドロップダウンアイテムが保持されるテスト（バグ修正確認）"""
-        # ドロップダウンのアイテムが初期状態で存在することを確認
-        filter_panel.ui.comboResolution.count.return_value = 7  # 解像度の選択肢数
-        filter_panel.ui.comboAspectRatio.count.return_value = 6  # アスペクト比の選択肢数
+        """クリアしても選択肢そのものは消えない (バグ修正確認)"""
+        combo = filter_panel.ui.comboMinResolution
+        before = [combo.itemText(i) for i in range(combo.count())]
+        combo.setCurrentIndex(3)
 
-        # クリアボタンを押す
         filter_panel._on_clear_clicked()
 
-        # setCurrentIndex(0)が呼ばれることを確認（アイテムをクリアしていない）
-        filter_panel.ui.comboResolution.setCurrentIndex.assert_called_with(0)
-        filter_panel.ui.comboAspectRatio.setCurrentIndex.assert_called_with(0)
+        assert [combo.itemText(i) for i in range(combo.count())] == before
+        assert combo.currentIndex() == 0
 
-        # clear()は呼ばれないことを確認（これがバグ修正のポイント）
-        filter_panel.ui.comboResolution.clear.assert_not_called()
-        filter_panel.ui.comboAspectRatio.clear.assert_not_called()
-
-    def test_on_apply_filter_signal(self, filter_panel, qtbot):
-        """フィルター適用シグナルテスト"""
-        # MockSearchFilterServiceを設定
+    def test_on_apply_filter_signal(self, filter_panel):
+        """WorkerService が無いときは同期検索し、結果を search_requested で知らせる"""
         mock_search_service = Mock()
         mock_search_service.parse_search_input.return_value = (["test"], [])
         mock_search_service.create_search_conditions.return_value = SearchConditions(
@@ -543,144 +390,57 @@ class TestFilterSearchPanel:
         )
         mock_search_service.criteria_processor.execute_search_with_filters.return_value = ([], 0)
         filter_panel.search_filter_service = mock_search_service
-
-        # UI状態をセットアップ（直接モックされた要素を使用、チェックボックス更新）
-        filter_panel.lineEditSearch.text.return_value = "test"
-        filter_panel.checkboxTags.isChecked.return_value = True  # 更新
-        filter_panel.radioAnd.isChecked.return_value = True
-        filter_panel.comboResolution.currentText.return_value = "全て"
-        filter_panel.comboAspectRatio.currentText.return_value = "全て"
-        filter_panel._date_filter_enabled = False
-        filter_panel.checkboxOnlyUntagged.isChecked.return_value = False
-        filter_panel.checkboxOnlyUncaptioned.isChecked.return_value = False
-        filter_panel.checkboxExcludeDuplicates.isChecked.return_value = False
-        filter_panel.lineEditWidth.text.return_value = ""
-        filter_panel.lineEditHeight.text.return_value = ""
-
-        # UI オブジェクトをモックして実装と一致させる
-        filter_panel.ui = Mock()
-        filter_panel.ui.lineEditSearch = filter_panel.lineEditSearch
-        filter_panel.ui.checkboxTags = filter_panel.checkboxTags  # 更新
-        filter_panel.ui.radioAnd = filter_panel.radioAnd
-        filter_panel.ui.comboResolution = filter_panel.comboResolution
-        filter_panel.ui.comboAspectRatio = filter_panel.comboAspectRatio
-        filter_panel.ui.checkboxOnlyUntagged = filter_panel.checkboxOnlyUntagged
-        filter_panel.ui.checkboxOnlyUncaptioned = filter_panel.checkboxOnlyUncaptioned
-        filter_panel.ui.checkboxExcludeDuplicates = filter_panel.checkboxExcludeDuplicates
-        filter_panel.ui.comboRating = filter_panel.comboRating
-        filter_panel.ui.comboAIRating = filter_panel.comboAIRating
-        filter_panel.ui.checkboxIncludeUnrated = filter_panel.checkboxIncludeUnrated
-        filter_panel.ui.lineEditWidth = filter_panel.lineEditWidth
-        filter_panel.ui.lineEditHeight = filter_panel.lineEditHeight
-        filter_panel.ui.comboRating.currentText.return_value = "----"
-        filter_panel.ui.comboAIRating.currentText.return_value = "----"
-        filter_panel.ui.checkboxIncludeUnrated.isChecked.return_value = True
-        # textEditPreview は削除されたため除外
-
-        # search_requestedシグナルをモック
-        signal_mock = Mock()
-        filter_panel.search_requested = signal_mock
+        filter_panel.ui.lineEditSearch.setText("test")
+        emitted: list[dict] = []
+        filter_panel.search_requested.connect(emitted.append)
 
         filter_panel._on_apply_clicked()
 
-        # シグナルが発行されたことを確認
-        signal_mock.emit.assert_called_once()
-        emitted_data = signal_mock.emit.call_args[0][0]
-        assert "results" in emitted_data
-        assert "count" in emitted_data
-        assert "conditions" in emitted_data
+        assert len(emitted) == 1
+        assert {"results", "count", "conditions"} <= set(emitted[0])
 
-    def test_checkbox_search_types_new_functionality(self, filter_panel):
-        """チェックボックス式検索タイプ選択テスト（新機能）"""
-        # タグのみ選択
-        filter_panel.ui.checkboxTags.isChecked.return_value = True
-        filter_panel.ui.checkboxCaption.isChecked.return_value = False
+    @pytest.mark.parametrize(
+        ("tags", "caption", "selected", "primary"),
+        [
+            (True, False, ["tags"], "tags"),
+            (True, True, ["tags", "caption"], "tags"),
+            (False, True, ["caption"], "caption"),
+            (False, False, [], "tags"),
+        ],
+    )
+    def test_checkbox_search_types(self, filter_panel, tags, caption, selected, primary):
+        """チェックボックス式検索タイプ選択 (両方選択時はタグ優先、未選択時の既定はタグ)"""
+        filter_panel.ui.checkboxTags.setChecked(tags)
+        filter_panel.ui.checkboxCaption.setChecked(caption)
 
-        selected_types = filter_panel._get_selected_search_types()
-        assert selected_types == ["tags"]
+        assert filter_panel._get_selected_search_types() == selected
+        assert filter_panel._get_primary_search_type() == primary
 
-        primary_type = filter_panel._get_primary_search_type()
-        assert primary_type == "tags"
-
-    def test_checkbox_both_search_types_new_functionality(self, filter_panel):
-        """両方のチェックボックス選択テスト（新機能）"""
-        # 両方選択
-        filter_panel.ui.checkboxTags.isChecked.return_value = True
-        filter_panel.ui.checkboxCaption.isChecked.return_value = True
-
-        selected_types = filter_panel._get_selected_search_types()
-        assert "tags" in selected_types
-        assert "caption" in selected_types
-        assert len(selected_types) == 2
-
-        # プライマリタイプはタグが優先
-        primary_type = filter_panel._get_primary_search_type()
-        assert primary_type == "tags"
-
-    def test_checkbox_caption_only_new_functionality(self, filter_panel):
-        """キャプションのみ選択テスト（新機能）"""
-        # キャプションのみ選択
-        filter_panel.ui.checkboxTags.isChecked.return_value = False
-        filter_panel.ui.checkboxCaption.isChecked.return_value = True
-
-        selected_types = filter_panel._get_selected_search_types()
-        assert selected_types == ["caption"]
-
-        primary_type = filter_panel._get_primary_search_type()
-        assert primary_type == "caption"
-
-    def test_checkbox_none_selected_new_functionality(self, filter_panel):
-        """何も選択されていない場合のテスト（新機能）"""
-        # 何も選択されていない
-        filter_panel.ui.checkboxTags.isChecked.return_value = False
-        filter_panel.ui.checkboxCaption.isChecked.return_value = False
-
-        selected_types = filter_panel._get_selected_search_types()
-        assert selected_types == []
-
-        # デフォルトはタグ
-        primary_type = filter_panel._get_primary_search_type()
-        assert primary_type == "tags"
-
-    def test_qbuttongroup_logic_operators_new_functionality(self, filter_panel):
-        """QButtonGroup論理演算子テスト（新機能）"""
-        # QButtonGroupが正しく設定されているかテスト
-        assert hasattr(filter_panel, "logic_button_group")
+    def test_qbuttongroup_logic_operators(self, filter_panel):
+        """AND / OR のラジオは排他"""
         assert filter_panel.logic_button_group is not None
+        filter_panel.ui.radioOr.setChecked(True)
+        assert filter_panel.ui.radioAnd.isChecked() is False
+        filter_panel.ui.radioAnd.setChecked(True)
+        assert filter_panel.ui.radioOr.isChecked() is False
 
-        # AND選択
-        filter_panel.ui.radioAnd.isChecked.return_value = True
-        filter_panel.ui.radioOr.isChecked.return_value = False
-
-        # OR選択
-        filter_panel.ui.radioAnd.isChecked.return_value = False
-        filter_panel.ui.radioOr.isChecked.return_value = True
-
-    def test_search_type_input_state_update_new_functionality(self, filter_panel):
-        """検索タイプ変更時の入力状態更新テスト（新機能）"""
-        # 未タグ検索有効時
-        filter_panel.ui.checkboxTags.isChecked.return_value = True
-        filter_panel.ui.checkboxOnlyUntagged.isChecked.return_value = True
-        filter_panel.ui.checkboxCaption.isChecked.return_value = False
-        filter_panel.ui.checkboxOnlyUncaptioned.isChecked.return_value = False
+    def test_search_type_input_state_update(self, filter_panel):
+        """未タグ検索有効時は検索入力が無効になる"""
+        filter_panel.ui.checkboxTags.setChecked(True)
+        filter_panel.ui.checkboxOnlyUntagged.setChecked(True)
 
         filter_panel._update_search_input_state()
 
-        # 入力が無効化されることを確認
-        filter_panel.ui.lineEditSearch.setEnabled.assert_called_with(False)
+        assert filter_panel.ui.lineEditSearch.isEnabled() is False
 
-    def test_search_type_input_state_normal_new_functionality(self, filter_panel):
-        """検索タイプ通常時の入力状態テスト（新機能）"""
-        # 通常の検索時
-        filter_panel.ui.checkboxTags.isChecked.return_value = True
-        filter_panel.ui.checkboxOnlyUntagged.isChecked.return_value = False
-        filter_panel.ui.checkboxCaption.isChecked.return_value = False
-        filter_panel.ui.checkboxOnlyUncaptioned.isChecked.return_value = False
+    def test_search_type_input_state_normal(self, filter_panel):
+        """通常の検索時は検索入力が有効のまま"""
+        filter_panel.ui.checkboxTags.setChecked(True)
+        filter_panel.ui.checkboxOnlyUntagged.setChecked(False)
 
         filter_panel._update_search_input_state()
 
-        # 入力が有効のままであることを確認
-        filter_panel.ui.lineEditSearch.setEnabled.assert_called_with(True)
+        assert filter_panel.ui.lineEditSearch.isEnabled() is True
 
     def test_realtime_count_update_requests_async_estimate(self, filter_panel):
         """リアルタイム件数更新は同期DB集計を直接呼ばず、非同期見積もりを予約する。

@@ -128,6 +128,15 @@ class ImageFilterCriteria:
     format_name: str | None = None  # Image.format 完全一致 (大小無視)。例: "jpeg" / "png"
     phash: str | None = None  # Image.phash 完全一致または前方一致 (大小無視、Issue #1506)
     phash_prefix: str | None = None  # Image.phash 前方一致 (大小無視、Issue #1506)
+    # Issue #1681: 元画像の最低解像度 (低解像度の除外)。短辺 = min(width, height) >= N、
+    # 長辺 = max(width, height) >= N。None は無指定。
+    min_short_side: int | None = None
+    min_long_side: int | None = None
+    # Issue #1681: 取り込んだデータセット / 版での絞り込み (名前で指定)。dataset_version_name は
+    # dataset_name と組で使い、未指定ならそのデータセットの確定済みのどの版かに含まれる画像を対象にする。
+    # 作業中の版 (is_working=True) は対象にしない。
+    dataset_name: str | None = None
+    dataset_version_name: str | None = None
     # ADR 0055: 指定時は他フィルタを bypass する exact-set selector
     image_ids: list[int] | None = None
     # Issue #697: images search で使用するソート条件

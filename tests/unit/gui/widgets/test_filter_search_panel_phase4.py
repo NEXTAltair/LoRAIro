@@ -2,7 +2,8 @@
 """FilterSearchPanel x SearchFacetsSidebar の統合テスト (Phase 4)。
 
 FilterSearchPanel が SearchFacetsSidebar を組み込み、
-facets_changed シグナルを受け取って検索条件に反映することを検証する。
+ファセットの値を検索条件に反映することを検証する。Issue #1681 以降、ファセットの変化は
+検索をやり直さず、「検索実行」を押したときに反映する。
 """
 
 from unittest.mock import MagicMock
@@ -53,7 +54,7 @@ class TestSearchFacetsSidebarComposition:
         assert panel.get_current_conditions()["annotation_review_warnings_only"] is False
         panel.apply_conditions(saved)
         assert panel.get_current_conditions()["annotation_review_warnings_only"] is True
-        assert panel._facet_values["annotation_review_warnings_only"] is True
+        assert panel._condition_kwargs()["annotation_review_warnings_only"] is True
         panel.apply_conditions({"search_type": "tags", "keywords": ["dog"]})
         assert panel.get_current_conditions()["annotation_review_warnings_only"] is False
 
@@ -63,9 +64,14 @@ class TestSearchFacetsSidebarComposition:
         """_search_facets_sidebar が SearchFacetsSidebar インスタンスである。"""
         assert isinstance(panel._search_facets_sidebar, SearchFacetsSidebar)
 
-    def test_facet_values_initialized_empty(self, panel):
-        """_facet_values が空辞書で初期化されている。"""
-        assert panel._facet_values == {}
+    def test_facet_values_initialized_to_all(self, panel):
+        """ファセットは初期状態で「全て」(絞り込みなし) になっている。"""
+        kwargs = panel._condition_kwargs()
+        assert kwargs["manual_edit_filter"] is None
+        assert kwargs["reviewed_at_filter"] is None
+        assert kwargs["error_state_filter"] is None
+        assert kwargs["model_filter"] is None
+        assert kwargs["annotation_review_warnings_only"] is False
 
     def test_search_facets_sidebar_has_parent(self, panel):
         """_search_facets_sidebar が panel の子孫に含まれる。"""
@@ -83,61 +89,59 @@ class TestSearchFacetsSidebarComposition:
             current = parent
         assert found, "_search_facets_sidebar の ancestor に FilterSearchPanel が含まれない"
 
-    def test_expanding_spacer_remains_last(self, panel):
-        """末尾の Expanding spacer がレイアウト最後尾に留まる (Issue #1095)。
+    def test_facet_sections_are_placed_in_their_groups(self, panel):
+        """Issue #1681: ファセットの区画は「画像の状態」「使用モデル」「登録日」の各まとまりに入る。"""
+        sidebar = panel._search_facets_sidebar
+        assert panel.ui.bodyImageState.isAncestorOf(sidebar.status_section)
+        assert panel.ui.bodyModel.isAncestorOf(sidebar.model_section)
+        assert panel.ui.bodyDate.isAncestorOf(sidebar.date_section)
+        # 区画を取り出した後のサイドバー本体は表示しない
+        assert sidebar.isHidden()
 
-        favorite_filter / search_facets_sidebar は spacer の手前に挿入され、
-        spacer が両ウィジェットの間に挟まって余分な空白を生じさせないことを検証する。
-        """
+    def test_expanding_spacer_remains_last(self, panel):
+        """まとまりの末尾の Expanding spacer がレイアウト最後尾に留まる (Issue #1095)。"""
         contents_layout = panel.ui.scrollAreaWidgetContents.layout()
         last_index = contents_layout.count() - 1
         assert contents_layout.itemAt(last_index).spacerItem() is not None, (
             "レイアウト最後尾が spacer ではない"
         )
-        favorite_index = contents_layout.indexOf(panel._favorite_filter)
-        sidebar_index = contents_layout.indexOf(panel._search_facets_sidebar)
-        assert favorite_index < last_index
-        assert sidebar_index < last_index
-        # favorite_filter の直後に sidebar が並び、両者の間に spacer が挟まらない
-        assert sidebar_index == favorite_index + 1
+        assert contents_layout.indexOf(panel.ui.bodyGeneration) == last_index - 1
 
 
 @pytest.mark.unit
 @pytest.mark.gui
 class TestFacetsChangedSignal:
-    """facets_changed シグナルのハンドリングを検証する。"""
+    """ファセットの変化の扱いを検証する (Issue #1681: 変えただけでは検索しない)。"""
 
-    def test_facets_changed_stores_values(self, panel):
-        """facets_changed シグナルで _facet_values が更新される。"""
-        test_facets: dict[str, object] = {
-            "manual_edit_filter": None,
-            "reviewed_at_filter": "unreviewed",
-            "error_state_filter": None,
-            "model_filter": None,
-            "created_at_range": None,
-        }
-        panel._search_facets_sidebar.facets_changed.emit(test_facets)
-        assert panel._facet_values == test_facets
+    def test_facet_change_updates_conditions(self, panel):
+        """レビューのファセットを変えると、検索条件の値が変わる。"""
+        panel._search_facets_sidebar._reviewed_buttons[1].click()
+        assert panel._condition_kwargs()["reviewed_at_filter"] == "unreviewed"
 
-    def test_facets_changed_triggers_search(self, panel, monkeypatch):
-        """facets_changed シグナルで _on_search_requested が呼ばれる。"""
+    def test_facet_change_does_not_trigger_search(self, panel, monkeypatch):
+        """ファセットを変えても _on_search_requested は呼ばれない (「検索実行」まで反映しない)。"""
         called: list[int] = []
         monkeypatch.setattr(panel, "_on_search_requested", lambda: called.append(1))
 
-        test_facets: dict[str, object] = {"error_state_filter": "has_error"}
-        panel._search_facets_sidebar.facets_changed.emit(test_facets)
-        assert len(called) == 1
+        panel._search_facets_sidebar._error_buttons[1].click()
 
-    def test_facet_error_filter_stored(self, panel):
-        """error_state_filter='has_error' が _facet_values に正しく保存される。"""
-        panel._search_facets_sidebar.facets_changed.emit({"error_state_filter": "has_error"})
-        assert panel._facet_values.get("error_state_filter") == "has_error"
+        assert called == []
+        assert panel._condition_kwargs()["error_state_filter"] == "has_error"
+
+    def test_facet_change_schedules_count_update(self, panel, monkeypatch):
+        """ファセットを変えると件数の見積もりは更新する。"""
+        scheduled: list[int] = []
+        monkeypatch.setattr(panel._count_estimate, "schedule_update", lambda: scheduled.append(1))
+        panel._search_facets_sidebar._error_buttons[2].click()
+        assert scheduled
 
     def test_facet_model_filter_stored(self, panel):
-        """model_filter がリストとして _facet_values に保存される。"""
+        """選んだモデルが model_filter としてリストで渡る。"""
         model_ids = ["openai/gpt-4o", "anthropic/claude-3-5"]
-        panel._search_facets_sidebar.facets_changed.emit({"model_filter": model_ids})
-        assert panel._facet_values.get("model_filter") == model_ids
+        panel._search_facets_sidebar.update_models(model_ids)
+        for i in range(2):
+            panel._search_facets_sidebar._model_list.item(i).setSelected(True)
+        assert panel._condition_kwargs()["model_filter"] == model_ids
 
 
 @pytest.mark.unit

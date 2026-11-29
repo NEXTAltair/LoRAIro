@@ -193,7 +193,8 @@ class TestSearchFacetsSidebar:
         assert sidebar.findChildren(QScrollArea) == []
         label_texts = {lbl.text() for lbl in sidebar.findChildren(QLabel)}
         assert "アノテーション状態" in label_texts
-        assert "使用モデル" in label_texts
+        # 使用モデル / 登録日の見出しは、検索パネルのまとまりの見出しが持つ (Issue #1681)
+        assert sidebar._model_search.placeholderText() == "モデル名で検索…"
         for internal_name in (
             "is_edited_manually",
             "reviewed_at",
