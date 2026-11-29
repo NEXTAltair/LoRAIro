@@ -1,5 +1,6 @@
-"""`KohyaVersionExportDialog` の GUI テスト (Issue #1456)。
+"""`KohyaVersionPanel` の GUI テスト (Issue #1456, #1683, #1676)。
 
+データセットタブに置く版の一覧・操作パネル (旧 `KohyaVersionPanel`)。
 一時 DB に版を作り、版の一覧 → 選択 → 詳細表示 → 書き出しを worker 経由で通す。
 QMessageBox / message_box は tests/unit/gui/conftest.py の autouse で抑止される。
 """
@@ -12,7 +13,8 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import QThread
+from PySide6.QtWidgets import QApplication, QMessageBox
 from pytestqt.qtbot import QtBot
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -33,8 +35,8 @@ from lorairo.database.schema import (
     Model,
     Tag,
 )
-from lorairo.gui.widgets import kohya_version_export_dialog as dialog_module
-from lorairo.gui.widgets.kohya_version_export_dialog import KohyaVersionExportDialog
+from lorairo.gui.widgets import kohya_version_panel as dialog_module
+from lorairo.gui.widgets.kohya_version_panel import KohyaVersionPanel
 
 pytestmark = [pytest.mark.unit, pytest.mark.gui]
 
@@ -134,14 +136,14 @@ def version_id(repo: DatasetRepository, session_factory: Callable[[], Session], 
     return vid
 
 
-def _open(qtbot: QtBot, repo: DatasetRepository) -> KohyaVersionExportDialog:
-    dialog = KohyaVersionExportDialog(repo)
+def _open(qtbot: QtBot, repo: DatasetRepository) -> KohyaVersionPanel:
+    dialog = KohyaVersionPanel(repo)
     qtbot.addWidget(dialog)
     qtbot.waitUntil(lambda: dialog.version_table.rowCount() > 0, timeout=_TIMEOUT_MS)
     return dialog
 
 
-def _select_first_version(qtbot: QtBot, dialog: KohyaVersionExportDialog) -> None:
+def _select_first_version(qtbot: QtBot, dialog: KohyaVersionPanel) -> None:
     dialog.version_table.selectRow(0)
     qtbot.waitUntil(lambda: dialog.folder_table.rowCount() > 0, timeout=_TIMEOUT_MS)
 
@@ -198,7 +200,7 @@ def test_export_writes_kohya_layout_and_reports(
     assert (out_dir / "dataset_config.toml").is_file()
     assert not (out_dir / "training_config.toml").exists()
     assert "画像数: 1" in infos[0]
-    assert dialog.close_button.isEnabled()
+    assert not dialog.is_busy
 
 
 def test_export_with_unmapped_config_asks_and_can_be_declined(
@@ -291,11 +293,11 @@ def test_export_error_is_reported(
     qtbot.waitUntil(lambda: bool(warnings), timeout=_TIMEOUT_MS)
 
     assert dialog.export_button.isEnabled()
-    assert dialog.close_button.isEnabled()
+    assert not dialog.is_busy
 
 
 def test_empty_database_shows_message(qtbot: QtBot, repo: DatasetRepository) -> None:
-    dialog = KohyaVersionExportDialog(repo)
+    dialog = KohyaVersionPanel(repo)
     qtbot.addWidget(dialog)
 
     qtbot.waitUntil(lambda: "ありません" in dialog.status_label.text(), timeout=_TIMEOUT_MS)
@@ -476,15 +478,99 @@ def test_working_version_status_and_commit_discard_buttons(
     )
     dialog.discard_working_button.click()
     qtbot.waitUntil(lambda: dialog.version_table.rowCount() == 2, timeout=_TIMEOUT_MS)
+    # 破棄で選択が移ると詳細の読み直しが始まる。終わってから破棄する (teardown 中に結果が届かない)
+    qtbot.waitUntil(lambda: dialog._worker_manager.get_active_worker_count() == 0, timeout=_TIMEOUT_MS)
 
 
 def test_dialog_buttons_have_tooltips(qtbot: QtBot, repo: DatasetRepository) -> None:
     """Issue #1571: 主要アクションボタンにツールチップが設定されている。"""
-    dialog = KohyaVersionExportDialog(repo)
+    dialog = KohyaVersionPanel(repo)
     qtbot.addWidget(dialog)
     assert dialog.browse_button.toolTip() != ""
     assert dialog.copy_tags_button.toolTip() != ""
     assert dialog.export_button.toolTip() != ""
-    assert dialog.close_button.toolTip() != ""
+    assert dialog.revoke_tags_button.toolTip() != ""
     assert dialog.commit_working_button.toolTip() != ""
     assert dialog.discard_working_button.toolTip() != ""
+
+
+def _is_gui_thread() -> bool:
+    app = QApplication.instance()
+    return app is not None and QThread.currentThread() is app.thread()
+
+
+def test_worker_results_are_handled_on_gui_thread(
+    qtbot: QtBot,
+    repo: DatasetRepository,
+    version_id: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1676: worker の結果 (成功・失敗) を受ける処理は GUI スレッドで実行される。"""
+    warnings: list[str] = []
+    monkeypatch.setattr(dialog_module, "show_warning", lambda _p, _t, text, *a: warnings.append(text))
+    dialog = _open(qtbot, repo)
+    threads: dict[str, bool] = {}
+
+    original_detail = dialog._on_detail_loaded
+    original_failed = dialog._on_task_failed
+
+    def _record_detail(generation: int, detail: object) -> None:
+        threads["detail"] = _is_gui_thread()
+        original_detail(generation, detail)
+
+    def _record_failed(task: str, message: str) -> None:
+        threads[f"failed:{task}"] = _is_gui_thread()
+        original_failed(task, message)
+
+    monkeypatch.setattr(dialog, "_on_detail_loaded", _record_detail)
+    monkeypatch.setattr(dialog, "_on_task_failed", _record_failed)
+
+    _select_first_version(qtbot, dialog)
+    assert threads["detail"] is True
+
+    # 保存済み画像を消して書き出しを失敗させ、失敗の受け口も GUI スレッドで走ることを見る
+    for stored in (tmp_path / "stored").iterdir():
+        stored.unlink()
+    dialog.output_dir_edit.setText(str(tmp_path / "out"))
+    dialog.export_button.click()
+    qtbot.waitUntil(lambda: bool(warnings), timeout=_TIMEOUT_MS)
+    assert threads["failed:export"] is True
+
+
+def test_reload_keeps_selected_version(qtbot: QtBot, repo: DatasetRepository, version_id: int) -> None:
+    """#1683: タブ表示時の読み直しでも、選択中の版が残っていれば選択を保つ。"""
+    dialog = _open(qtbot, repo)
+    _select_first_version(qtbot, dialog)
+    dataset_id = repo.ensure_dataset("other")
+    repo.create_version(dataset_id, "v02")
+
+    dialog.load_versions()
+    qtbot.waitUntil(lambda: dialog.version_table.rowCount() == 2, timeout=_TIMEOUT_MS)
+
+    selected = dialog.selected_version()
+    assert selected is not None and selected.version_id == version_id
+    qtbot.waitUntil(lambda: dialog.folder_table.rowCount() == 1, timeout=_TIMEOUT_MS)
+
+
+def test_shutdown_cancels_running_workers(qtbot: QtBot, repo: DatasetRepository) -> None:
+    """メインウィンドウを閉じるときの shutdown で、実行中の worker の受け口を捨てる。"""
+    dialog = KohyaVersionPanel(repo)
+    qtbot.addWidget(dialog)
+
+    dialog.shutdown()
+
+    assert dialog._worker_routes == {}
+    assert dialog._worker_manager.get_active_worker_count() == 0
+
+
+def test_close_cancels_running_workers(qtbot: QtBot, repo: DatasetRepository) -> None:
+    """単独で閉じたときも worker を止め、破棄後に結果が届かないようにする。"""
+    dialog = KohyaVersionPanel(repo)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    dialog.close()
+
+    assert dialog._worker_routes == {}
+    assert dialog._worker_manager.get_active_worker_count() == 0

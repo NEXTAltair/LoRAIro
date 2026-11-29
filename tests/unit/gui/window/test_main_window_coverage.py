@@ -546,6 +546,26 @@ class TestTabChangedHandler:
         mock_window._refresh_batch_tag_staging.assert_not_called()
         mock_window._refresh_export_tab.assert_not_called()
 
+    def test_on_main_tab_changed_dataset_tab_reloads_versions(self):
+        """#1683: データセットタブ表示時は版の一覧を読み直す (他タブの再計算は走らない)。"""
+        from lorairo.gui.window.main_window import MainWindow
+
+        mock_window = Mock()
+        dataset_tab = Mock()
+        mock_window.dataset_tab = dataset_tab
+        mock_window.tabWidgetMainMode.widget.return_value = dataset_tab
+        MainWindow._on_main_tab_changed(mock_window, 2)
+        mock_window._refresh_dataset_tab.assert_called_once()
+        mock_window._refresh_export_tab.assert_not_called()
+
+    def test_refresh_dataset_tab_delegates_to_tab(self):
+        """#1683: _refresh_dataset_tab は DatasetTabWidget.refresh へ委譲する。"""
+        from lorairo.gui.window.main_window import MainWindow
+
+        mock_window = Mock()
+        MainWindow._refresh_dataset_tab(mock_window)
+        mock_window.dataset_tab.refresh.assert_called_once()
+
     def test_on_main_tab_changed_export_tab_syncs_staging(self):
         """Phase 5: エクスポートタブ表示時はステージング集合を再読込する。"""
         from lorairo.gui.window.main_window import MainWindow

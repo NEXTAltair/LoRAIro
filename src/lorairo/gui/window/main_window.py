@@ -60,6 +60,7 @@ from ..state.model_selection_state import ModelSelectionStateManager
 from ..state.staging_state import StagingStateManager
 from ..tab.annotate_tab import AnnotateTabWidget
 from ..tab.cli_tab import CliTabWidget
+from ..tab.dataset_tab import DatasetTabWidget
 from ..tab.export_tab import ExportTabWidget
 from ..tab.map_tab import MapTabWidget
 from ..tab.search_tab import SearchTabWidget
@@ -109,7 +110,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     # 3: Wireframes v11 Phase 5 · エクスポートタブ追加（7 タブ化）
     # 4: #863 アノテタブ1カラム化（splitterBatchTagMain 縦）· 旧 (横) 保存状態を破棄
     # 5: #869 検索タブ SearchTabWidget 化（tabWorkspace 空化）· splitter キー構成変更
-    # (#1682 でジョブ/結果/エラータブを廃止。タブ復元は objectName 優先のため版は据え置き)
+    # (#1682 でジョブ/結果/エラータブを廃止、#1683 でデータセットタブを追加。
+    #  タブ復元は objectName 優先のため版は据え置き)
     SETTINGS_VERSION = 5
 
     # サービス属性の型定義（初期化で設定）
@@ -127,6 +129,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     annotation_workflow_controller: AnnotationWorkflowController | None
     settings_controller: SettingsController | None
     export_tab: ExportTabWidget | None
+    dataset_tab: DatasetTabWidget | None
     annotate_tab: AnnotateTabWidget | None
     search_tab: SearchTabWidget | None
     result_handler_service: ResultHandlerService | None
@@ -565,6 +568,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._setup_annotation_review_dialog()
         self._setup_error_list_dialog()
         self._setup_export_tab()
+        self._setup_dataset_tab()
         self._setup_cli_tab()
         self._setup_tab_shortcuts()
         self._setup_registration_summary_panel()
@@ -778,9 +782,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         操作プロトタイプ (wireframes.html の NUM2KEY) の固定ショートカット契約に
         合わせ、Ctrl+N を視覚 index ではなく **タブ識別子** で割り当てる。
         restructureNav でナビの視覚順が変わっても番号はタブに固定されるため、
-        Ctrl+1=検索 / 2=アノテーション / 3=エクスポート / 4=マップ / 5=CLI を保つ
-        (#1682 でジョブ / 結果 / エラータブを廃止)。DS AppShell ヘッダー (_top_nav_buttons) が
-        存在する場合は _TOP_NAV_ITEMS 順で _switch_top_nav を呼び、通常の QTabWidget
+        Ctrl+1=検索 / 2=アノテーション / 3=データセット / 4=エクスポート / 5=マップ / 6=CLI を保つ
+        (#1682 でジョブ / 結果 / エラータブを廃止、#1683 でデータセットタブを追加)。
+        DS AppShell ヘッダー (_top_nav_buttons) が存在する場合は _TOP_NAV_ITEMS 順で _switch_top_nav を呼び、通常の QTabWidget
         構成では各アクションに Ctrl+N を割り当てる。
         """
         if not hasattr(self, "tabWidgetMainMode") or not self.tabWidgetMainMode:
@@ -790,6 +794,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         shortcut_tabs: list[QWidget | None] = [
             getattr(self, "tabWorkspace", None),
             getattr(self, "tabBatchTag", None),
+            getattr(self, "dataset_tab", None),
             getattr(self, "tabExport", None),
             getattr(self, "tabMap", None),
             getattr(self, "cli_tab", None),
@@ -821,7 +826,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._shortcut_escape = QShortcut(QKeySequence("Esc"), self)
         self._shortcut_escape.activated.connect(partial(MainWindow._handle_escape_shortcut, self))
 
-        logger.debug("移動メニュー・キーボードショートカット登録: Ctrl+1..5, Ctrl+F, F5, Esc")
+        logger.debug("移動メニュー・キーボードショートカット登録: Ctrl+1..6, Ctrl+F, F5, Esc")
 
     def _setup_keyboard_shortcuts(self) -> None:
         """キーボードショートカットを設定する (#1552 互換エイリアス)。"""
@@ -904,6 +909,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         for tab_container, tab_obj in (
             (getattr(self, "tabExport", None), getattr(self, "export_tab", None)),
+            (None, getattr(self, "dataset_tab", None)),
         ):
             if current in (tab_container, tab_obj) and tab_obj is not None and hasattr(tab_obj, "refresh"):
                 tab_obj.refresh()
@@ -1084,7 +1090,62 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.export_tab = widget
         # アノテーション点検 (旧結果タブから移設, #1682) はエクスポートタブのボタンから開く
         widget.annotation_review_requested.connect(self._open_annotation_review_dialog)
+        # 版の管理はデータセットタブへ移した (#1683)。エクスポートタブのボタンは切り替えの導線
+        widget.dataset_tab_requested.connect(self._show_dataset_tab)
         logger.info("✅ エクスポートタブ (ExportTabWidget) initialized")
+
+    def _setup_dataset_tab(self) -> None:
+        """データセットタブ (DatasetTabWidget) をエクスポートタブの前へ追加する (#1683)。
+
+        データセットのバージョン管理 (版の一覧・詳細・作成・確定・破棄・タグ反映/取消・書き出し)
+        をメインタブとして置く。メインタブは 検索 / アノテーション / データセット / エクスポート /
+        マップ / CLI の 6 枚。MainWindow はタブを差し込み、配線するだけ (glue)。
+        """
+        tab_widget = getattr(self, "tabWidgetMainMode", None)
+        if tab_widget is None:
+            logger.warning("tabWidgetMainMode not found - データセットタブ skipped")
+            self.dataset_tab = None
+            return
+        widget = DatasetTabWidget(db_manager=self.db_manager, parent=tab_widget)
+        export_container = getattr(self, "tabExport", None)
+        export_index = tab_widget.indexOf(export_container) if export_container is not None else -1
+        if export_index >= 0:
+            tab_widget.insertTab(export_index, widget, "データセット")
+        else:
+            tab_widget.addTab(widget, "データセット")
+        self.dataset_tab = widget
+        widget.version_build_requested.connect(self._open_version_build_from_dataset_tab)
+        export_tab = getattr(self, "export_tab", None)
+        if export_tab is not None:
+            # 版のタグ反映・取り消しでステージング画像のタグが変わるので、エクスポートタブを読み直す
+            widget.tags_mutated.connect(export_tab.refresh_after_dataset_tags_mutated)
+        logger.info("✅ データセットタブ (DatasetTabWidget) initialized")
+
+    @Slot()
+    def _show_dataset_tab(self) -> None:
+        """データセットタブへ切り替える (エクスポートタブの「データセットの版を管理…」, #1683)。"""
+        dataset_tab = getattr(self, "dataset_tab", None)
+        if dataset_tab is not None:
+            self.tabWidgetMainMode.setCurrentWidget(dataset_tab)
+
+    @Slot()
+    def _open_version_build_from_dataset_tab(self) -> None:
+        """データセットタブの「+ 新しい版を作成…」: 検索タブの選択画像で版の作成ダイアログを開く。
+
+        選択中の画像は検索タブが持つため、ダイアログの生成は検索タブへ委譲する (#1661)。
+        作った版はデータセットタブの一覧へ読み直す。
+        """
+        search_tab = getattr(self, "search_tab", None)
+        dataset_tab = getattr(self, "dataset_tab", None)
+        if search_tab is None:
+            return
+        dialog = search_tab.create_version_build_dialog()
+        if dialog is None:
+            self.statusBar().showMessage("版に入れる画像を検索タブで選んでください", 5000)
+            return
+        if dataset_tab is not None:
+            dialog.version_built.connect(dataset_tab.refresh)
+        dialog.exec()
 
     def _setup_cli_tab(self) -> None:
         """CLI タブ (CliTabWidget) をナビ末尾に追加する。
@@ -2611,6 +2672,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         dispatch: list[tuple[QWidget | None, str, Callable[[], None]]] = [
             (getattr(self, "tabWorkspace", None), "Search", self._refresh_search_tab),
             (getattr(self, "tabBatchTag", None), "Annotate", self._refresh_batch_tag_staging),
+            (getattr(self, "dataset_tab", None), "Dataset", self._refresh_dataset_tab),
             (getattr(self, "tabExport", None), "Export", self._refresh_export_tab),
         ]
         for widget, label, handler in dispatch:
@@ -2623,6 +2685,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """検索タブ表示時の再計算をタブへ委譲する (#869)。"""
         if self.search_tab is not None:
             self.search_tab.refresh()
+
+    def _refresh_dataset_tab(self) -> None:
+        """データセットタブ表示時に版の一覧を読み直す (検索タブで作った版を反映する, #1683)。"""
+        dataset_tab = getattr(self, "dataset_tab", None)
+        if dataset_tab is not None:
+            dataset_tab.refresh()
 
     def _refresh_export_tab(self) -> None:
         """エクスポートタブ表示時の再読込をタブへ委譲する (ADR 0055 安全網, #896)。"""
@@ -2805,7 +2873,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # 実行中のエクスポート thread と検索/結果/アノテーションタブの worker を1回ずつ停止する
         # (埋め込み widget の closeEvent は親ウィンドウ閉鎖で発火しないため明示的に呼ぶ、
         # #931 / #949 / #961 / #1355 / #1399)。
-        for tab_name in ("export_tab", "search_tab", "annotation_review_dialog", "annotate_tab"):
+        for tab_name in (
+            "export_tab",
+            "dataset_tab",
+            "search_tab",
+            "annotation_review_dialog",
+            "annotate_tab",
+        ):
             tab = getattr(self, tab_name, None)
             if tab is not None:
                 tab.shutdown()

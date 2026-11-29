@@ -479,6 +479,7 @@ class TestMainWindowSelectDeselectScoping:
             _refresh_search_tab=Mock(),
             _refresh_batch_tag_staging=Mock(),
             _refresh_export_tab=Mock(),
+            _refresh_dataset_tab=Mock(),
         )
         return window
 

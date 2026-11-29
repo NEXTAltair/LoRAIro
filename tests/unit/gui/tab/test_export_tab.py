@@ -890,45 +890,23 @@ def test_populate_updates_available_resolutions_from_service(
 
 
 @pytest.mark.gui
-def test_kohya_version_export_button_disabled_without_db_manager(qtbot, export_tab_with_staging) -> None:
-    """db_manager が無いと Kohya 版の書き出し (#1456) の入口は押せない。"""
+def test_dataset_tab_button_requests_dataset_tab(qtbot, export_tab_with_staging) -> None:
+    """版の管理はデータセットタブへ移した (#1683)。旧 Kohya 版ボタンは切り替えの導線になる。"""
     tab, _ = export_tab_with_staging
 
-    assert tab._kohya_export_button.objectName() == "kohyaVersionExportButton"
-    assert tab._kohya_export_button.isEnabled() is False
+    assert tab._kohya_export_button.objectName() == "openDatasetTabButton"
+    assert tab._kohya_export_button.isEnabled()
+    with qtbot.waitSignal(tab.dataset_tab_requested, timeout=1000):
+        tab._kohya_export_button.click()
 
 
 @pytest.mark.gui
-def test_kohya_version_export_button_opens_dialog_with_db_session(
-    qtbot, service_container: Mock, staging_manager: StagingStateManager, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """入口ボタンは、db_manager の session_factory を使う Repository でダイアログを開く (#1456)。"""
+def test_export_tab_no_longer_opens_kohya_version_dialog() -> None:
+    """エクスポートタブは版管理ダイアログを持たない (入口はデータセットタブ, #1683)。"""
     import lorairo.gui.tab.export_tab as export_tab_module
 
-    opened: list[object] = []
-
-    class _FakeDialog:
-        def __init__(self, repository: object, parent: object) -> None:
-            opened.append(repository)
-
-        def exec(self) -> int:
-            return 0
-
-        def deleteLater(self) -> None:
-            return None
-
-    monkeypatch.setattr(export_tab_module, "KohyaVersionExportDialog", _FakeDialog)
-    db_manager = Mock()
-    widget = ExportTabWidget(
-        service_container=service_container, db_manager=db_manager, staging_state_manager=staging_manager
-    )
-    qtbot.addWidget(widget)
-
-    assert widget._kohya_export_button.isEnabled()
-    widget._kohya_export_button.click()
-
-    assert len(opened) == 1
-    assert opened[0].session_factory is db_manager.image_repo.session_factory
+    assert not hasattr(export_tab_module, "KohyaVersionExportDialog")
+    assert not hasattr(ExportTabWidget, "open_kohya_version_export_dialog")
 
 
 @pytest.mark.gui
@@ -1066,7 +1044,7 @@ def test_staged_metadata_cache_invalidated_on_db_reject_and_kohya_mutation(
     tab._on_db_reject_everywhere("smile")
     assert db_manager.get_images_metadata_batch.call_count == 2
 
-    tab._on_kohya_tags_mutated()
+    tab.refresh_after_dataset_tags_mutated()
     assert db_manager.get_images_metadata_batch.call_count == 3
 
 
