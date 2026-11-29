@@ -1,0 +1,1277 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LoRAIro GUI 抜本見直し 変更後イメージ (Epic #1684)</title>
+<style>
+  :root {
+    --paper: #fbfaf6;
+    --paper-shade: #f1efe6;
+    --card: #ffffff;
+    --terminal: #23211d;
+    --ink: #1a1a1a;
+    --ink-soft: #4a4a4a;
+    --ink-muted: #6b6b6b;
+    --ink-faint: #9a9a9a;
+    --line: #dcd8cc;
+    --line-strong: #b9b4a5;
+    --accent: #c25e3f;
+    --accent-hover: #a94e33;
+    --accent-soft: #f6e3dc;
+    --accent-border: #ecc9bd;
+    --text-on-accent: #ffffff;
+    --ok: #3c8a55;
+    --ok-soft: #e2f0e6;
+    --ok-border: #bedfc8;
+    --warn: #b87f1f;
+    --warn-soft: #f7ecd8;
+    --warn-border: #e7d3a8;
+    --err: #b8402c;
+    --err-soft: #f7e1dc;
+    --err-border: #e8c2ba;
+    --info: #3d6f9e;
+    --info-soft: #e1ebf4;
+    --info-border: #bcd2e5;
+    --udb: #2f8079;
+    --udb-soft: #dcebe8;
+    --udb-border: #b6d8d2;
+    --font-sans: 'Noto Sans JP', 'Segoe UI', 'Hiragino Sans', sans-serif;
+    --font-mono: 'JetBrains Mono', 'Cascadia Mono', monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans);
+    font-size: 13px;
+    color: var(--ink);
+    background: #e7e4da;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* ガイド帯 */
+  .demo-banner {
+    background: var(--terminal);
+    color: #d8d4c8;
+    padding: 6px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .demo-banner strong { color: #ffffff; }
+  .demo-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+  .demo-btn {
+    background: #35322c;
+    color: #e8e4d9;
+    border: 1px solid #524d43;
+    border-radius: 4px;
+    padding: 3px 9px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .demo-btn:hover { background: #46423a; border-color: var(--accent); }
+  .demo-btn.accent { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+  /* アプリウィンドウ本体 */
+  .app-shell {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    background: var(--paper);
+    margin: 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    overflow: hidden;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.12);
+    position: relative;
+  }
+
+  /* メニューバー */
+  .menubar {
+    background: var(--paper-shade);
+    border-bottom: 1px solid var(--line);
+    padding: 4px 10px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .menu-item {
+    position: relative;
+    padding: 3px 9px;
+    border-radius: 4px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .menu-item:hover { background: var(--card); }
+  .menu-dropdown {
+    display: none;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    min-width: 230px;
+    background: var(--card);
+    border: 1px solid var(--line-strong);
+    border-radius: 6px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.14);
+    padding: 4px;
+    z-index: 50;
+  }
+  .menu-item:hover .menu-dropdown { display: block; }
+  .menu-action {
+    padding: 6px 10px;
+    border-radius: 4px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    cursor: pointer;
+  }
+  .menu-action:hover { background: var(--accent-soft); color: var(--accent); }
+  .menu-sep { height: 1px; background: var(--line); margin: 4px 0; }
+  .menu-tag { font-size: 10px; color: var(--ink-muted); font-family: var(--font-mono); }
+
+  .project-pill {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--ink-soft);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 2px 8px;
+  }
+
+  /* メインタブバー (6枚) */
+  .tabbar {
+    background: var(--paper-shade);
+    border-bottom: 1px solid var(--line);
+    padding: 0 12px;
+    display: flex;
+    align-items: flex-end;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .tab {
+    padding: 9px 16px 8px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink-soft);
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    user-select: none;
+  }
+  .tab:hover { color: var(--ink); background: rgba(255,255,255,0.5); }
+  .tab.active {
+    color: var(--accent);
+    font-weight: 600;
+    border-bottom-color: var(--accent);
+    background: var(--paper);
+    border-radius: 6px 6px 0 0;
+  }
+  .tab-badge {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    font-weight: 600;
+  }
+  .tab-badge.new { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
+  .tab-badge.count { background: var(--info-soft); color: var(--info); border: 1px solid var(--info-border); }
+  .tab-note {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--ink-muted);
+    padding-bottom: 8px;
+  }
+
+  /* タブコンテンツ */
+  .tab-content { flex: 1; display: none; overflow: hidden; }
+  .tab-content.active { display: flex; flex-direction: column; }
+
+  /* 汎用レイアウト */
+  .three-pane { flex: 1; display: grid; grid-template-columns: 280px 1fr 340px; overflow: hidden; }
+  .two-pane { flex: 1; display: grid; grid-template-columns: 380px 1fr; overflow: hidden; }
+  .pane {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-right: 1px solid var(--line);
+    background: var(--paper);
+  }
+  .pane:last-child { border-right: none; }
+  .pane-scroll { flex: 1; overflow-y: auto; padding: 10px; }
+  .pane-header {
+    padding: 8px 12px;
+    background: var(--paper-shade);
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .pane-title { font-size: 13px; font-weight: 600; }
+
+  /* ボタン・入力 */
+  .btn {
+    padding: 5px 11px;
+    border-radius: 5px;
+    border: 1px solid var(--line-strong);
+    background: var(--card);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .btn:hover { background: var(--paper-shade); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); }
+  .btn.info { background: var(--info-soft); border-color: var(--info-border); color: var(--info); }
+  .btn.warn { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn); }
+  .btn.err { background: var(--err-soft); border-color: var(--err-border); color: var(--err); }
+  .btn.ok { background: var(--ok-soft); border-color: var(--ok-border); color: var(--ok); }
+  .btn.sm { padding: 3px 8px; font-size: 11px; }
+
+  input[type="text"], select, textarea {
+    font-family: var(--font-sans);
+    font-size: 12px;
+    padding: 5px 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: 5px;
+    background: var(--card);
+    color: var(--ink);
+  }
+  input[type="text"]:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  /* チップ */
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 99px;
+    font-size: 11px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+  }
+  .chip.info { background: var(--info-soft); border-color: var(--info-border); color: var(--info); }
+  .chip.neutral { background: var(--paper-shade); border-color: var(--line); color: var(--ink-soft); }
+  .chip.err { background: var(--err-soft); border-color: var(--err-border); color: var(--err); }
+  .chip.ok { background: var(--ok-soft); border-color: var(--ok-border); color: var(--ok); }
+  .chip .x { cursor: pointer; font-weight: 700; opacity: 0.7; }
+  .chip .x:hover { opacity: 1; }
+
+  /* 折りたたみアコーディオン (Phase 2) */
+  details.acc {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    margin-bottom: 8px;
+  }
+  details.acc summary {
+    padding: 7px 10px;
+    font-weight: 600;
+    font-size: 12px;
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  details.acc summary::after { content: '▸'; color: var(--ink-muted); }
+  details.acc[open] summary::after { content: '▾'; }
+  .acc-body { padding: 8px 10px 10px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 7px; }
+
+  .sticky-footer {
+    padding: 8px 10px;
+    background: var(--paper-shade);
+    border-top: 1px solid var(--line);
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .sticky-footer .btn { flex: 1; justify-content: center; }
+
+  /* サムネグリッド */
+  .thumb-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+    gap: 10px;
+  }
+  .thumb-card {
+    background: var(--card);
+    border: 2px solid var(--line);
+    border-radius: 6px;
+    overflow: hidden;
+    cursor: pointer;
+    transition: border-color 0.12s;
+  }
+  .thumb-card:hover { border-color: var(--line-strong); }
+  .thumb-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .thumb-img {
+    height: 86px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    color: var(--ink-muted);
+    position: relative;
+  }
+  .thumb-meta {
+    padding: 4px 6px;
+    font-size: 10px;
+    font-family: var(--font-mono);
+    display: flex;
+    justify-content: space-between;
+    background: var(--card);
+    border-top: 1px solid var(--line);
+  }
+
+  /* カード・テーブル */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+  }
+  .card-title { font-size: 12px; font-weight: 600; color: var(--ink-soft); margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+  table.tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.tbl th, table.tbl td {
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--line);
+    text-align: left;
+  }
+  table.tbl th { background: var(--paper-shade); font-size: 11px; color: var(--ink-soft); font-weight: 600; }
+  table.tbl tr:hover td { background: var(--paper-shade); }
+  table.tbl tr.active-row td { background: var(--accent-soft); }
+
+  /* タグ集計行 (Phase 5) */
+  .tag-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 6px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    cursor: pointer;
+  }
+  .tag-row:hover { background: var(--paper-shade); border-color: var(--line); }
+  .tag-row.active { background: var(--accent-soft); border-color: var(--accent-border); }
+  .tag-row .name { flex: 1; font-size: 12px; font-family: var(--font-mono); }
+  .tag-row .cnt { font-size: 11px; color: var(--ink-muted); font-family: var(--font-mono); }
+  .tag-mini-btn {
+    border: 1px solid var(--line);
+    background: var(--card);
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-size: 10px;
+    cursor: pointer;
+  }
+  .tag-mini-btn.ov { color: var(--accent); border-color: var(--accent-border); background: var(--accent-soft); }
+  .tag-mini-btn.db { color: var(--info); border-color: var(--info-border); background: var(--info-soft); }
+
+  /* エクスポート下部バー */
+  .export-bar {
+    background: var(--paper-shade);
+    border-top: 1px solid var(--line-strong);
+    padding: 8px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .export-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .preview-box {
+    background: var(--terminal);
+    color: #d8d4c8;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 7px 10px;
+    border-radius: 5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+  }
+  .preview-box .hl-ov { color: #f5a67e; }
+  .preview-box .hl-cap { color: #a8c890; }
+
+  /* ステータスバー (Phase 3) */
+  .statusbar {
+    background: var(--paper-shade);
+    border-top: 1px solid var(--line-strong);
+    padding: 5px 12px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    flex-shrink: 0;
+    position: relative;
+  }
+  .progress-track {
+    width: 150px;
+    height: 10px;
+    background: var(--line);
+    border-radius: 99px;
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    background: var(--info);
+    transition: width 0.25s;
+  }
+  .progress-fill.done { background: var(--ok); }
+  .progress-fill.warn { background: var(--warn); }
+
+  /* 「内訳」ポップアップパネル (Phase 3) */
+  .details-popover {
+    display: none;
+    position: absolute;
+    bottom: 38px;
+    right: 12px;
+    width: 460px;
+    background: var(--card);
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.18);
+    z-index: 60;
+    overflow: hidden;
+  }
+  .details-popover.open { display: block; }
+
+  /* モーダル共通 */
+  .modal-backdrop {
+    display: none;
+    position: absolute;
+    inset: 0;
+    background: rgba(26,26,26,0.42);
+    z-index: 80;
+    align-items: center;
+    justify-content: center;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--paper);
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    width: 680px;
+    max-width: 92%;
+    max-height: 86%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 14px 40px rgba(0,0,0,0.25);
+  }
+  .modal-header {
+    padding: 10px 14px;
+    background: var(--paper-shade);
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-weight: 600;
+  }
+  .modal-body { padding: 14px; overflow-y: auto; flex: 1; }
+  .modal-footer {
+    padding: 10px 14px;
+    background: var(--paper-shade);
+    border-top: 1px solid var(--line);
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  /* セグメント切替 (Phase 1) */
+  .segmented {
+    display: inline-flex;
+    background: var(--paper-shade);
+    border: 1px solid var(--line-strong);
+    border-radius: 6px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg-btn {
+    padding: 5px 12px;
+    border: none;
+    background: transparent;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    color: var(--ink-soft);
+  }
+  .seg-btn.active {
+    background: var(--card);
+    color: var(--accent);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+  }
+
+  .muted { color: var(--ink-muted); font-size: 11px; }
+  .mono { font-family: var(--font-mono); }
+  .row { display: flex; align-items: center; gap: 6px; }
+  .col { display: flex; flex-direction: column; gap: 6px; }
+  .space-between { justify-content: space-between; }
+</style>
+</head>
+<body>
+
+<!-- デモ操作ガイドバー -->
+<div class="demo-banner">
+  <div>
+    <strong>LoRAIro GUI 変更後イメージ (Epic #1684)</strong>
+    — 6 タブ構成・ステータスバー集約・データセット版管理昇格・エクスポート編集強化
+  </div>
+  <div class="demo-pills">
+    <button class="demo-btn accent" onclick="openModal('importModal')">📥 取り込みダイアログ (Phase 1)</button>
+    <button class="demo-btn" onclick="switchTab('search')">🔍 検索 (Phase 2)</button>
+    <button class="demo-btn" onclick="simulateAnnotation()">⚡ アノテーション実行デモ (Phase 3)</button>
+    <button class="demo-btn" onclick="switchTab('dataset')">📦 データセット (Phase 4)</button>
+    <button class="demo-btn" onclick="switchTab('export')">✨ エクスポート編集 (Phase 5)</button>
+  </div>
+</div>
+
+<!-- アプリシェル -->
+<div class="app-shell">
+  <!-- メニューバー -->
+  <div class="menubar">
+    <div class="menu-item">ファイル
+      <div class="menu-dropdown">
+        <div class="menu-action" onclick="openModal('importModal')"><span>画像を登録…</span><span class="menu-tag">Ctrl+I</span></div>
+        <div class="menu-sep"></div>
+        <div class="menu-action"><span>プロジェクトを開く…</span></div>
+        <div class="menu-action"><span>プロジェクトを統合…</span></div>
+      </div>
+    </div>
+    <div class="menu-item">編集
+      <div class="menu-dropdown">
+        <div class="menu-action"><span>すべて選択</span><span class="menu-tag">Ctrl+A</span></div>
+        <div class="menu-action"><span>選択を解除</span></div>
+      </div>
+    </div>
+    <div class="menu-item">ツール
+      <div class="menu-dropdown">
+        <div class="menu-action" onclick="openModal('errorsModal')"><span>エラー一覧…</span><span class="menu-tag">旧: エラータブ</span></div>
+        <div class="menu-sep"></div>
+        <div class="menu-action"><span>未分類タグ整理…</span></div>
+        <div class="menu-action"><span>プロジェクト横断検索…</span></div>
+        <div class="menu-action"><span>画像比較…</span></div>
+        <div class="menu-action"><span>クロップ…</span></div>
+      </div>
+    </div>
+    <div class="project-pill">プロジェクト: <strong>anime_lora_2026</strong> (1,248 枚 / ステージング 24 枚)</div>
+  </div>
+
+  <!-- メインタブバー (8枚 → 6枚) -->
+  <div class="tabbar">
+    <div class="tab active" data-tab="search" onclick="switchTab('search')">検索</div>
+    <div class="tab" data-tab="annotate" onclick="switchTab('annotate')">アノテーション <span class="tab-badge count">24</span></div>
+    <div class="tab" data-tab="dataset" onclick="switchTab('dataset')">データセット <span class="tab-badge new">新設</span></div>
+    <div class="tab" data-tab="export" onclick="switchTab('export')">エクスポート <span class="tab-badge count">24</span></div>
+    <div class="tab" data-tab="map" onclick="switchTab('map')">マップ</div>
+    <div class="tab" data-tab="cli" onclick="switchTab('cli')">CLI</div>
+    <div class="tab-note">※ 旧「ジョブ」「結果」「エラー」タブは廃止 → ステータスバー＆メニューへ</div>
+  </div>
+
+  <!-- ================= TAB 1: 検索 (Phase 2) ================= -->
+  <div class="tab-content active" id="tab-search">
+    <div class="three-pane">
+      <!-- 左: 絞り込みパネル -->
+      <div class="pane">
+        <div class="pane-header">
+          <span class="pane-title">絞り込み</span>
+          <span class="muted">該当 128 / 1,248 件</span>
+        </div>
+        <!-- 常設: キーワード・タグ検索（折りたたまない） -->
+        <div style="padding: 8px 10px; background: var(--card); border-bottom: 1px solid var(--line); display:flex; flex-direction:column; gap:6px;">
+          <input type="text" value="1girl" placeholder="タグ / キャプションを検索…" />
+          <div class="row space-between muted">
+            <div class="row">
+              <label><input type="checkbox" checked /> タグ</label>
+              <label><input type="checkbox" /> キャプション</label>
+            </div>
+            <div class="row">
+              <label><input type="radio" name="tagOp" checked /> すべて</label>
+              <label><input type="radio" name="tagOp" /> いずれか</label>
+            </div>
+          </div>
+        </div>
+        <!-- 適用中の条件一覧 -->
+        <div style="padding: 8px 10px; background: var(--paper-shade); border-bottom: 1px solid var(--line);">
+          <div class="muted" style="margin-bottom: 5px;">適用中の条件（クリックで解除）</div>
+          <div class="chips" id="activeFilterChips">
+            <span class="chip">データセット: char_a / v2 <span class="x" onclick="removeChip(this)">×</span></span>
+            <span class="chip">タグ: 1girl <span class="x" onclick="removeChip(this)">×</span></span>
+            <span class="chip" id="resActiveChip">解像度: 短辺 1024px 以上 <span class="x" onclick="setMinResolution(0)">×</span></span>
+            <span class="chip info">レーティング: すべて表示（R/X含む）</span>
+          </div>
+        </div>
+        <div class="pane-scroll">
+          <details class="acc" open>
+            <summary>データセット・版 <span class="tab-badge new">新規</span></summary>
+            <div class="acc-body">
+              <select>
+                <option>char_a</option>
+                <option>style_watercolor</option>
+                <option>（指定なし）</option>
+              </select>
+              <select>
+                <option>v2 (確定・128 枚)</option>
+                <option>v1 (確定・96 枚)</option>
+                <option>（すべての版）</option>
+              </select>
+            </div>
+          </details>
+          <details class="acc" open>
+            <summary>レーティング（整理済み）</summary>
+            <div class="acc-body">
+              <div class="muted">未選択時は R / X / XXX も既定で表示</div>
+              <div class="chips">
+                <span class="chip neutral">PG</span>
+                <span class="chip neutral">PG-13</span>
+                <span class="chip neutral">R</span>
+                <span class="chip neutral">X</span>
+                <span class="chip neutral">XXX</span>
+                <span class="chip neutral">未設定のみ</span>
+              </div>
+            </div>
+          </details>
+          <details class="acc" open>
+            <summary>解像度（低解像度を除外） <span class="tab-badge new">刷新</span></summary>
+            <div class="acc-body">
+              <div class="row space-between">
+                <span class="muted">基準:</span>
+                <div class="row muted">
+                  <label><input type="radio" name="resBasis" value="短辺" checked onchange="setMinResolution(currentMinRes)" /> 短辺</label>
+                  <label><input type="radio" name="resBasis" value="長辺" onchange="setMinResolution(currentMinRes)" /> 長辺</label>
+                </div>
+              </div>
+              <div class="chips" id="resPresetChips">
+                <span class="chip neutral" style="cursor:pointer;" onclick="setMinResolution(0)">指定なし</span>
+                <span class="chip neutral" style="cursor:pointer;" onclick="setMinResolution(512)">512px 以上</span>
+                <span class="chip neutral" style="cursor:pointer;" onclick="setMinResolution(768)">768px 以上</span>
+                <span class="chip" style="cursor:pointer;" onclick="setMinResolution(1024)">1024px 以上</span>
+                <span class="chip neutral" style="cursor:pointer;" onclick="setMinResolution(1536)">1536px 以上</span>
+              </div>
+              <div class="muted">※ アスペクト比コンボは廃止。元画像のサイズで低解像度を弾きます。</div>
+            </div>
+          </details>
+          <details class="acc">
+            <summary>スコア・登録日・生成メタデータ・状態</summary>
+            <div class="acc-body"><span class="muted">登録日スライダーとヒストグラムを 1 箇所に統合</span></div>
+          </details>
+        </div>
+        <!-- 常設フッター -->
+        <div class="sticky-footer">
+          <button class="btn primary">検索実行</button>
+          <button class="btn">クリア</button>
+        </div>
+      </div>
+
+      <!-- 中: サムネ一覧 -->
+      <div class="pane">
+        <div class="pane-header">
+          <div class="row">
+            <button class="btn primary sm" onclick="openModal('importModal')">＋ 画像を登録…</button>
+            <button class="btn sm">ステージングへ追加 (3 枚)</button>
+          </div>
+          <span class="muted">並び順: 登録日（新しい順）</span>
+        </div>
+        <div class="pane-scroll">
+          <div class="thumb-grid">
+            <div class="thumb-card selected">
+              <div class="thumb-img" style="background:#efe6dc;">IMG_0104.png</div>
+              <div class="thumb-meta"><span>1024×1024</span><span>PG</span></div>
+            </div>
+            <div class="thumb-card">
+              <div class="thumb-img" style="background:#e3ece6;">IMG_0105.png</div>
+              <div class="thumb-meta"><span>832×1216</span><span>PG-13</span></div>
+            </div>
+            <div class="thumb-card">
+              <div class="thumb-img" style="background:#e2e8f0;">IMG_0106.png</div>
+              <div class="thumb-meta"><span>1024×1024</span><span>未設定</span></div>
+            </div>
+            <div class="thumb-card">
+              <div class="thumb-img" style="background:#f3e4e4;">IMG_0107.png</div>
+              <div class="thumb-meta"><span>1024×1024</span><span>R</span></div>
+            </div>
+            <div class="thumb-card">
+              <div class="thumb-img" style="background:#eae6f3;">IMG_0108.png</div>
+              <div class="thumb-meta"><span>768×1024</span><span>PG</span></div>
+            </div>
+            <div class="thumb-card">
+              <div class="thumb-img" style="background:#f0ece0;">IMG_0109.png</div>
+              <div class="thumb-meta"><span>1024×1024</span><span>PG</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右: プレビュー＆詳細 -->
+      <div class="pane">
+        <div class="pane-header"><span class="pane-title">IMG_0104.png</span><span class="muted">1024×1024</span></div>
+        <div class="pane-scroll">
+          <div style="height:170px; background:#efe6dc; border-radius:6px; border:1px solid var(--line); display:flex; align-items:center; justify-content:center; color:var(--ink-muted); margin-bottom:10px;">画像プレビュー</div>
+          <div class="card">
+            <div class="card-title">タグ</div>
+            <div class="chips">
+              <span class="chip neutral">char_a_trigger</span>
+              <span class="chip neutral">1girl</span>
+              <span class="chip neutral">solo</span>
+              <span class="chip neutral">smile</span>
+              <span class="chip neutral">school uniform</span>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-title">学習に使ったデータセット</div>
+            <div class="muted">char_a / v2 (10_char_a, 繰り返し 10)</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= TAB 2: アノテーション (Phase 3) ================= -->
+  <div class="tab-content" id="tab-annotate">
+    <div class="two-pane">
+      <div class="pane">
+        <div class="pane-header"><span class="pane-title">実行対象（ステージング 24 枚）</span><button class="btn sm">クリア</button></div>
+        <div class="pane-scroll">
+          <div class="muted" style="margin-bottom:8px;">実行を押してもタブ移動しません。進捗は下のステータスバーに 1 行で表示されます。</div>
+          <div class="thumb-grid">
+            <div class="thumb-card"><div class="thumb-img" style="background:#efe6dc;">IMG_0104</div><div class="thumb-meta"><span>待機</span><span>#104</span></div></div>
+            <div class="thumb-card"><div class="thumb-img" style="background:#e3ece6;">IMG_0105</div><div class="thumb-meta"><span>待機</span><span>#105</span></div></div>
+            <div class="thumb-card"><div class="thumb-img" style="background:#e2e8f0;">IMG_0106</div><div class="thumb-meta"><span>待機</span><span>#106</span></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="pane">
+        <div class="pane-header"><span class="pane-title">モデル選択と実行</span></div>
+        <div class="pane-scroll">
+          <div class="card">
+            <div class="card-title">選択中のモデル（5 件）</div>
+            <div class="col">
+              <label><input type="checkbox" checked /> wd-eva02-large-tagger-v3（タグ）</label>
+              <label><input type="checkbox" checked /> wd-swinv2-tagger-v3（タグ）</label>
+              <label><input type="checkbox" checked /> aesthetic-shadow-v2（スコア）</label>
+              <label><input type="checkbox" checked /> gemini-2.5-flash（キャプション・WebAPI）</label>
+              <label><input type="checkbox" checked /> claude-sonnet-4（レーティング・Batch API）</label>
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn primary" onclick="simulateAnnotation()">▶ アノテーション実行（タブ移動なし）</button>
+            <button class="btn" onclick="togglePopover()">Batch API ジョブ確認（内訳パネル）</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= TAB 3: データセット (Phase 4 新設!) ================= -->
+  <div class="tab-content" id="tab-dataset">
+    <div class="two-pane">
+      <div class="pane">
+        <div class="pane-header">
+          <span class="pane-title">データセットと版の一覧</span>
+          <button class="btn primary sm">＋ 新しい版を作成…</button>
+        </div>
+        <div class="pane-scroll" style="padding:0;">
+          <table class="tbl">
+            <thead>
+              <tr><th>データセット</th><th>版</th><th>画像</th><th>状態</th></tr>
+            </thead>
+            <tbody>
+              <tr class="active-row">
+                <td><strong>char_a</strong></td>
+                <td class="mono">v2 <span class="muted">(親: v1)</span></td>
+                <td class="mono">128</td>
+                <td><span class="chip ok">確定</span></td>
+              </tr>
+              <tr>
+                <td>char_a</td>
+                <td class="mono">v3-wip <span class="muted">(親: v2)</span></td>
+                <td class="mono">142</td>
+                <td><span class="chip warn" style="background:var(--warn-soft);color:var(--warn);border-color:var(--warn-border);">作業中</span></td>
+              </tr>
+              <tr>
+                <td>char_a</td>
+                <td class="mono">v1</td>
+                <td class="mono">96</td>
+                <td><span class="chip ok">確定</span></td>
+              </tr>
+              <tr>
+                <td>style_watercolor</td>
+                <td class="mono">v1</td>
+                <td class="mono">310</td>
+                <td><span class="chip ok">確定</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="pane">
+        <div class="pane-header">
+          <span class="pane-title">char_a / v2 の詳細</span>
+          <div class="row">
+            <button class="btn sm" onclick="switchTab('search')">🔍 この版を検索タブで開く</button>
+            <button class="btn primary sm">📤 Kohya-ss 形式で書き出す…</button>
+          </div>
+        </div>
+        <div class="pane-scroll">
+          <div class="card">
+            <div class="card-title">フォルダ構成とトリガーワード</div>
+            <table class="tbl">
+              <thead><tr><th>フォルダ</th><th>繰り返し</th><th>画像</th><th>トリガーワード</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">10_char_a_regular</td><td class="mono">10</td><td class="mono">96</td><td class="mono">char_a_trigger</td></tr>
+                <tr><td class="mono">5_char_a_casual</td><td class="mono">5</td><td class="mono">32</td><td class="mono">char_a_trigger, casual</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="card">
+            <div class="card-title">ライブラリタグとの同期・版操作</div>
+            <div class="row" style="flex-wrap:wrap;">
+              <button class="btn info sm">学習テキストをライブラリタグへ反映</button>
+              <button class="btn sm">反映を取り消す</button>
+              <button class="btn ok sm">作業中の版を確定（コミット）</button>
+              <button class="btn err sm">作業中の版を破棄</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-title">紐づく学習設定 JSON</div>
+            <div class="muted mono">sdxl_lora_char_a_v2.json — resolution: 1024, network_dim: 32, lr: 1e-4</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= TAB 4: エクスポート (Phase 5 強化!) ================= -->
+  <div class="tab-content" id="tab-export">
+    <div class="three-pane">
+      <!-- 左: タグ集計 ＋ 一括タグ追加・削除 (Phase 5) -->
+      <div class="pane">
+        <div class="pane-header">
+          <span class="pane-title">タグ集計・一括編集</span>
+          <select id="exportTagLangSelect" onchange="renderExportTags()" style="font-size:11px; padding:2px 6px;" title="タグの表示言語を切替">
+            <option value="ja" selected>翻訳: 日本語 (ja)</option>
+            <option value="both">翻訳: 日英併記</option>
+            <option value="en">翻訳: 原文 (en)</option>
+          </select>
+        </div>
+        <!-- 一括タグ追加バー (Phase 5 新規 + 翻訳補完) -->
+        <div style="padding:8px 10px; background:var(--info-soft); border-bottom:1px solid var(--info-border);">
+          <div style="font-size:11px; font-weight:600; color:var(--info); margin-bottom:4px;">一括タグ追加（DB 保存・日本語補完対応）</div>
+          <div class="row" style="position:relative;">
+            <input type="text" id="batchTagInput" placeholder="日本語または英語で入力（例: 笑顔, 制服）" style="flex:1;" oninput="showTagSuggest(this.value)" />
+            <button class="btn info sm" onclick="addBatchTag()">追加</button>
+          </div>
+          <div id="batchTagSuggest" style="display:none; margin-top:4px; background:var(--card); border:1px solid var(--info-border); border-radius:4px; padding:3px; font-size:11px;"></div>
+          <div class="muted" style="margin-top:4px;">適用先: <label><input type="radio" name="tagScope" checked /> 選択中(3枚)</label> <label><input type="radio" name="tagScope" /> 絞込(24枚)</label></div>
+        </div>
+        <div class="pane-scroll" id="stagingTagList"></div>
+      </div>
+
+      <!-- 中: サムネ ＋ キャプション一括編集バー (Phase 5) -->
+      <div class="pane">
+        <div class="pane-header">
+          <span class="pane-title">エクスポート対象（24 枚中 3 枚選択）</span>
+          <div class="row">
+            <button class="btn info sm" onclick="openModal('clefModal')">🔍 Clef 点検…</button>
+            <button class="btn sm" onclick="toggleBatchCaption()">✎ キャプション一括編集…</button>
+          </div>
+        </div>
+        <!-- キャプション一括編集パネル (開閉式) -->
+        <div id="batchCaptionBar" style="display:none; padding:8px 10px; background:var(--ok-soft); border-bottom:1px solid var(--ok-border);">
+          <div class="row space-between" style="margin-bottom:5px;">
+            <strong style="font-size:11px; color:var(--ok);">キャプション一括編集（選択中 3 枚）</strong>
+            <select style="font-size:11px; padding:2px 6px;">
+              <option>先頭に追記</option>
+              <option>末尾に追記</option>
+              <option>文字列を置換</option>
+              <option>未設定の画像にのみ設定</option>
+            </select>
+          </div>
+          <div class="row">
+            <input type="text" placeholder="追記・設定するキャプション文…" style="flex:1;" />
+            <button class="btn ok sm" onclick="toggleBatchCaption()">一括適用</button>
+          </div>
+        </div>
+        <div class="pane-scroll">
+          <div class="thumb-grid">
+            <div class="thumb-card selected"><div class="thumb-img" style="background:#efe6dc;">IMG_0104.png</div><div class="thumb-meta"><span>タグ 12</span><span>Cap あり</span></div></div>
+            <div class="thumb-card selected"><div class="thumb-img" style="background:#e3ece6;">IMG_0105.png</div><div class="thumb-meta"><span>タグ 9</span><span>Cap あり</span></div></div>
+            <div class="thumb-card selected"><div class="thumb-img" style="background:#e2e8f0;">IMG_0106.png</div><div class="thumb-meta"><span>タグ 11</span><span style="color:var(--warn);">Cap 未設定</span></div></div>
+            <div class="thumb-card"><div class="thumb-img" style="background:#f3e4e4;">IMG_0107.png</div><div class="thumb-meta"><span>タグ 14</span><span>Cap あり</span></div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右: プレビュー ＋ その場で直接編集できるタグ・キャプション (Phase 5) -->
+      <div class="pane">
+        <div class="pane-header"><span class="pane-title">IMG_0104.png の直接編集</span><span class="chip ok">自動保存</span></div>
+        <div class="pane-scroll">
+          <div style="height:120px; background:#efe6dc; border-radius:6px; border:1px solid var(--line); display:flex; align-items:center; justify-content:center; color:var(--ink-muted); margin-bottom:10px;">プレビュー</div>
+          <div class="card">
+            <div class="card-title">タグ（クリックで除外 / 入力で追加）</div>
+            <div class="chips" style="margin-bottom:6px;">
+              <span class="chip neutral">1girl <span class="x">×</span></span>
+              <span class="chip neutral">solo <span class="x">×</span></span>
+              <span class="chip neutral">school uniform <span class="x">×</span></span>
+              <span class="chip neutral">smile <span class="x">×</span></span>
+            </div>
+            <input type="text" placeholder="＋ タグを追加して Enter…" style="width:100%;" />
+          </div>
+          <div class="card">
+            <div class="card-title">
+              <span>キャプション（ダイアログ不要で直接編集・新規追加）</span>
+              <button class="btn ok sm">保存</button>
+            </div>
+            <textarea id="directCaptionInput" rows="4" style="width:100%; resize:vertical;">A smiling anime girl wearing a navy school uniform standing by a sunlit window.</textarea>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 下部 ExportOverlayBar (常設プレビュー領域を廃止しスッキリ1行化) -->
+    <div class="export-bar">
+      <div class="export-row">
+        <span class="muted">Trigger:</span>
+        <span class="chip">char_a_trigger <span class="x">×</span></span>
+        <span class="chip">⊘ watermark <span class="x">×</span></span>
+        <select id="exportFormatSelect" style="margin-left:auto;">
+          <option value="txt_merged">TXT（キャプション統合）</option>
+          <option value="txt_separate">TXT（タグ分離 + .caption）</option>
+          <option value="json">JSON</option>
+        </select>
+        <select><option>1024 px</option><option>768 px</option></select>
+        <button class="btn primary">📤 24 枚をエクスポート</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= TAB 5: マップ ================= -->
+  <div class="tab-content" id="tab-map">
+    <div class="pane-scroll" style="display:flex;align-items:center;justify-content:center;color:var(--ink-muted);">
+      タグ共起マップ（既存 `TagCloudWidget` をそのまま維持）
+    </div>
+  </div>
+
+  <!-- ================= TAB 6: CLI ================= -->
+  <div class="tab-content" id="tab-cli">
+    <div class="pane-scroll" style="display:flex;align-items:center;justify-content:center;color:var(--ink-muted);">
+      CLI リファレンス（既存 `CliReferenceWidget` をそのまま維持）
+    </div>
+  </div>
+
+  <!-- ================= ステータスバー (Phase 3) ================= -->
+  <div class="statusbar">
+    <span id="statusText" style="font-weight:600; color:var(--info);">アノテーション実行中: モデル 3 / 5 (aesthetic-shadow-v2)</span>
+    <div class="progress-track">
+      <div class="progress-fill" id="statusBarFill" style="width: 60%;"></div>
+    </div>
+    <button class="btn sm" id="cancelRunBtn" onclick="cancelAnnotation()">中止</button>
+    <button class="btn info sm" onclick="togglePopover()">▾ 内訳 / Batch API</button>
+
+    <div style="margin-left:auto;" class="row">
+      <button class="btn err sm" onclick="openModal('errorsModal')">⚠ エラー 2 件</button>
+    </div>
+
+    <!-- 「内訳」ポップオーバー (Phase 3) -->
+    <div class="details-popover" id="detailsPopover">
+      <div class="pane-header">
+        <span class="pane-title">実行の内訳・Batch API ジョブ</span>
+        <button class="btn sm" onclick="togglePopover()">閉じる</button>
+      </div>
+      <div style="padding:10px; max-height:320px; overflow-y:auto;">
+        <div class="card">
+          <div class="card-title">
+            <span>今回の実行（24 枚・5 モデル）</span>
+            <button class="btn warn sm">↻ 失敗分をやり直す (2 枚)</button>
+          </div>
+          <table class="tbl">
+            <tbody>
+              <tr><td>1. wd-eva02-large-tagger-v3</td><td><span class="chip ok">完了 24/24</span></td></tr>
+              <tr><td>2. wd-swinv2-tagger-v3</td><td><span class="chip ok">完了 24/24</span></td></tr>
+              <tr><td>3. aesthetic-shadow-v2</td><td><span class="chip info">実行中</span></td></tr>
+              <tr><td>4. gemini-2.5-flash</td><td><span class="chip err">2 枚失敗</span></td></tr>
+              <tr><td>5. claude-sonnet-4</td><td><span class="chip neutral">待機中</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-title">
+            <span>Batch API ジョブ</span>
+            <button class="btn sm">状態を更新</button>
+          </div>
+          <div class="row space-between">
+            <span class="mono" style="font-size:11px;">msgbatch_019x… (24 枚)</span>
+            <button class="btn ok sm">結果を取り込む</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODAL 1: 取り込みダイアログ (Phase 1 案A) ================= -->
+  <div class="modal-backdrop" id="importModal">
+    <div class="modal">
+      <div class="modal-header">
+        <span>画像を登録（取り込み）</span>
+        <button class="btn sm" onclick="closeModal('importModal')">×</button>
+      </div>
+      <div class="modal-body">
+        <div style="margin-bottom:12px;">
+          <div class="muted" style="margin-bottom:5px;">取り込みの種類を選択</div>
+          <div class="segmented">
+            <button class="seg-btn active" id="segPair" onclick="switchImportMode('pair')">画像とテキストのペア</button>
+            <button class="seg-btn" id="segKohya" onclick="switchImportMode('kohya')">学習に使ったデータセット (Kohya)</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">フォルダ</div>
+          <div class="row">
+            <input type="text" value="D:\datasets\char_a_v3" style="flex:1;" />
+            <button class="btn sm">参照…</button>
+          </div>
+        </div>
+
+        <!-- ペア側 -->
+        <div id="importPairPane">
+          <div class="card">
+            <div class="card-title">全画像に共通で付けるタグ・トリガーワード（常に表示）</div>
+            <input type="text" placeholder="例: char_a_trigger, original_style" style="width:100%;" />
+            <div class="muted" style="margin-top:4px;">フォルダ直下に画像がある場合でも、ここから共通タグを指定できます。</div>
+          </div>
+        </div>
+
+        <!-- Kohya 側 -->
+        <div id="importKohyaPane" style="display:none;">
+          <div class="card">
+            <div class="card-title">データセットと版</div>
+            <div class="row" style="margin-bottom:6px;">
+              <input type="text" placeholder="データセット名 (例: char_a)" style="flex:1;" />
+              <input type="text" placeholder="版名 (例: v3)" style="width:120px;" />
+              <select style="width:140px;"><option>親の版: v2</option><option>親なし</option></select>
+            </div>
+            <table class="tbl">
+              <thead><tr><th>フォルダ</th><th>繰り返し</th><th>画像</th><th>トリガーワード</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">10_char_a</td><td class="mono">10</td><td class="mono">96</td><td><input type="text" value="char_a_trigger" style="width:100%;" /></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span class="muted" style="margin-right:auto;">完了後は検索一覧を自動で再読込します</span>
+        <button class="btn" onclick="closeModal('importModal')">キャンセル</button>
+        <button class="btn primary" onclick="closeModal('importModal')">取り込みを開始</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODAL 2: エラー一覧ダイアログ (Phase 3) ================= -->
+  <div class="modal-backdrop" id="errorsModal">
+    <div class="modal">
+      <div class="modal-header">
+        <span>エラー一覧（旧: エラータブ）</span>
+        <button class="btn sm" onclick="closeModal('errorsModal')">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="card">
+          <div class="card-title"><span>API レート制限 (429) — 2 件</span><button class="btn warn sm">影響画像を再ステージング</button></div>
+          <div class="muted mono">IMG_0106.png, IMG_0112.png — gemini-2.5-flash</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('errorsModal')">閉じる</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODAL 3: アノテーション点検 (Phase 3) ================= -->
+  <div class="modal-backdrop" id="clefModal">
+    <div class="modal">
+      <div class="modal-header">
+        <span>アノテーション点検 (Clef)（エクスポートのタグ編集補助）</span>
+        <button class="btn sm" onclick="closeModal('clefModal')">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="muted">エクスポートタブからステージング対象を Clef で点検し、結果を見ながらタグ編集の補助として使えます。</div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('clefModal')">閉じる</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  function switchTab(id) {
+    document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === id));
+    document.querySelectorAll('.tab-content').forEach(c => c.classList.toggle('active', c.id === 'tab-' + id));
+  }
+  function openModal(id) { document.getElementById(id).classList.add('open'); }
+  function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+  function togglePopover() { document.getElementById('detailsPopover').classList.toggle('open'); }
+  function removeChip(el) { el.parentElement.remove(); }
+  let currentMinRes = 1024;
+  function setMinResolution(px) {
+    currentMinRes = px;
+    const basis = document.querySelector('input[name="resBasis"]:checked')?.value || '短辺';
+    document.querySelectorAll('#resPresetChips .chip').forEach(c => {
+      const match = (px === 0 && c.textContent === '指定なし') || c.textContent === `${px}px 以上`;
+      c.className = match ? 'chip' : 'chip neutral';
+    });
+    const existing = document.getElementById('resActiveChip');
+    if (px === 0) {
+      if (existing) existing.remove();
+    } else {
+      const label = `解像度: ${basis} ${px}px 以上 <span class="x" onclick="setMinResolution(0)">×</span>`;
+      if (existing) {
+        existing.innerHTML = label;
+      } else {
+        const span = document.createElement('span');
+        span.className = 'chip';
+        span.id = 'resActiveChip';
+        span.innerHTML = label;
+        document.getElementById('activeFilterChips').prepend(span);
+      }
+    }
+  }
+  function switchImportMode(mode) {
+    document.getElementById('segPair').classList.toggle('active', mode === 'pair');
+    document.getElementById('segKohya').classList.toggle('active', mode === 'kohya');
+    document.getElementById('importPairPane').style.display = mode === 'pair' ? 'block' : 'none';
+    document.getElementById('importKohyaPane').style.display = mode === 'kohya' ? 'block' : 'none';
+  }
+  function toggleBatchCaption() {
+    const el = document.getElementById('batchCaptionBar');
+    el.style.display = el.style.display === 'none' ? 'block' : 'none';
+  }
+  const exportTagsData = [
+    { en: '1girl', ja: '女の子1人', cnt: 24, active: true },
+    { en: 'solo', ja: '単独', cnt: 22, active: false },
+    { en: 'school uniform', ja: '学生服', cnt: 18, active: false },
+    { en: 'smile', ja: '笑顔', cnt: 15, active: false },
+    { en: 'watermark', ja: '透かし', cnt: 4, active: false },
+  ];
+  const suggestDict = [
+    { ja: '笑顔', en: 'smile' },
+    { ja: '学生服 / 制服', en: 'school uniform' },
+    { ja: '傑作', en: 'masterpiece' },
+    { ja: '青空', en: 'blue sky' },
+    { ja: '透かし', en: 'watermark' },
+  ];
+  function renderExportTags() {
+    const lang = document.getElementById('exportTagLangSelect').value;
+    const list = document.getElementById('stagingTagList');
+    list.innerHTML = '';
+    exportTagsData.forEach(item => {
+      const label = lang === 'ja' ? item.ja : lang === 'both' ? `${item.ja} (${item.en})` : item.en;
+      const row = document.createElement('div');
+      row.className = 'tag-row' + (item.active ? ' active' : '');
+      row.title = `${item.en} / ${item.ja}`;
+      row.innerHTML = `<span class="name">${label}</span><span class="cnt">${item.cnt}</span>
+        <button class="tag-mini-btn ov" title="出力除外(一時)">⊘</button>
+        <button class="tag-mini-btn ov" title="置換(一時)">⇄</button>
+        <button class="tag-mini-btn db" title="DBから一括削除">✎削除</button>`;
+      list.appendChild(row);
+    });
+  }
+  function showTagSuggest(val) {
+    const box = document.getElementById('batchTagSuggest');
+    const q = val.split(',').pop().trim().toLowerCase();
+    if (!q) { box.style.display = 'none'; return; }
+    const hits = suggestDict.filter(d => d.ja.includes(q) || d.en.includes(q));
+    if (!hits.length) { box.style.display = 'none'; return; }
+    box.innerHTML = hits.map(h =>
+      `<div style="padding:3px 6px; cursor:pointer; border-radius:3px;" onmouseover="this.style.background='var(--accent-soft)'" onmouseout="this.style.background=''" onclick="pickSuggest('${h.en}', '${h.ja}')"><strong>${h.ja}</strong> <span class="muted mono">→ ${h.en}</span></div>`
+    ).join('');
+    box.style.display = 'block';
+  }
+  function pickSuggest(en, ja) {
+    exportTagsData.unshift({ en, ja, cnt: 3, active: false });
+    renderExportTags();
+    document.getElementById('batchTagInput').value = '';
+    document.getElementById('batchTagSuggest').style.display = 'none';
+  }
+  function addBatchTag() {
+    const inp = document.getElementById('batchTagInput');
+    const val = inp.value.trim();
+    if (!val) return;
+    val.split(',').map(s => s.trim()).filter(Boolean).forEach(tag => {
+      const found = suggestDict.find(d => d.en === tag || d.ja.includes(tag));
+      exportTagsData.unshift({ en: found ? found.en : tag, ja: found ? found.ja : tag, cnt: 3, active: false });
+    });
+    renderExportTags();
+    inp.value = '';
+    document.getElementById('batchTagSuggest').style.display = 'none';
+  }
+  renderExportTags();
+  function updateExportPreview() {
+    const fmt = document.getElementById('exportFormatSelect').value;
+    const cap = document.getElementById('directCaptionInput').value.trim();
+    const box = document.getElementById('exportLivePreview');
+    if (fmt === 'txt_merged') {
+      box.innerHTML = `[IMG_0104.txt 出力プレビュー (キャプション統合)]\n<span class="hl-ov">char_a_trigger</span>, 1girl, solo, school uniform, smile. <span class="hl-cap">${cap}</span>`;
+    } else if (fmt === 'txt_separate') {
+      box.innerHTML = `[IMG_0104.txt]     <span class="hl-ov">char_a_trigger</span>, 1girl, solo, school uniform, smile\n[IMG_0104.caption] <span class="hl-cap">${cap}</span>`;
+    } else {
+      box.innerHTML = `{"tags": ["char_a_trigger", "1girl", "solo", "school uniform", "smile"], "caption": "${cap}"}`;
+    }
+  }
+  let simTimer = null;
+  function simulateAnnotation() {
+    if (simTimer) clearInterval(simTimer);
+    let step = 1;
+    const names = ['wd-eva02-large-tagger-v3', 'wd-swinv2-tagger-v3', 'aesthetic-shadow-v2', 'gemini-2.5-flash', 'claude-sonnet-4'];
+    const txt = document.getElementById('statusText');
+    const fill = document.getElementById('statusBarFill');
+    const cancelBtn = document.getElementById('cancelRunBtn');
+    cancelBtn.style.display = 'inline-flex';
+    fill.className = 'progress-fill';
+    const render = () => {
+      if (step <= 5) {
+        txt.style.color = 'var(--info)';
+        txt.textContent = `アノテーション実行中: モデル ${step} / 5 (${names[step-1]})`;
+        fill.style.width = (step * 20) + '%';
+        step++;
+      } else {
+        clearInterval(simTimer);
+        txt.style.color = 'var(--ok)';
+        txt.textContent = '完了: 4 / 5 モデル成功・1 モデル一部失敗（モーダルなし）';
+        fill.className = 'progress-fill warn';
+        fill.style.width = '100%';
+        cancelBtn.style.display = 'none';
+      }
+    };
+    render();
+    simTimer = setInterval(render, 900);
+  }
+  function cancelAnnotation() {
+    if (simTimer) clearInterval(simTimer);
+    document.getElementById('statusText').textContent = 'アノテーションを中止しました';
+    document.getElementById('statusText').style.color = 'var(--ink-muted)';
+    document.getElementById('statusBarFill').style.width = '0%';
+  }
+</script>
+</body>
+</html>
