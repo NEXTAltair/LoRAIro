@@ -28,6 +28,7 @@ class _FakePanel(QWidget):
     def __init__(self, repository: object, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.repository = repository
+        self.is_busy = False
         self.load_versions = Mock()
         self.shutdown = Mock()
 
@@ -90,6 +91,17 @@ def test_busy_disables_build_and_reload(tab: DatasetTabWidget) -> None:
     assert tab.reload_button.isEnabled()
 
 
+def test_is_busy_follows_panel(tab: DatasetTabWidget) -> None:
+    """is_busy はパネルの実行中状態を返す (メインウィンドウの終了確認で数える, #1693)。"""
+    panel = tab.version_panel
+    assert isinstance(panel, _FakePanel)
+
+    panel.is_busy = False
+    assert tab.is_busy is False
+    panel.is_busy = True
+    assert tab.is_busy is True
+
+
 def test_tags_mutated_is_forwarded(qtbot: QtBot, tab: DatasetTabWidget) -> None:
     """パネルのタグ反映・取り消しはタブの tags_mutated として MainWindow へ伝わる。"""
     panel = tab.version_panel
@@ -115,6 +127,7 @@ def test_without_db_manager_entry_is_disabled(qtbot: QtBot) -> None:
     qtbot.addWidget(widget)
 
     assert widget.version_panel is None
+    assert widget.is_busy is False
     assert not widget.build_version_button.isEnabled()
     assert not widget.reload_button.isEnabled()
     widget.refresh()

@@ -95,6 +95,11 @@ class DatasetTabWidget(QWidget):
         """版の一覧・操作パネル (DB 未接続なら None)。"""
         return self._version_panel
 
+    @property
+    def is_busy(self) -> bool:
+        """版操作・書き出しの実行中か (メインウィンドウの終了確認で実行中ジョブに数える)。"""
+        return self._version_panel is not None and self._version_panel.is_busy
+
     @Slot(bool)
     def _on_busy_changed(self, busy: bool) -> None:
         # 版操作・書き出しの実行中は、版の一覧を入れ替える操作を止める

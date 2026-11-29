@@ -2849,6 +2849,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             export_thread = getattr(export_tab, "_export_thread", None)
             if export_thread is not None and export_thread.isRunning() is True:
                 running_count += 1
+        # データセットタブの版操作・書き出し (#1683)。パネル独自の WorkerManager で動くため
+        # worker_service には数えられない。書き出しは途中で止めると不完全なディレクトリが残る
+        dataset_tab = getattr(self, "dataset_tab", None)
+        if dataset_tab is not None and getattr(dataset_tab, "is_busy", False) is True:
+            running_count += 1
         if MainWindow._is_async_dispatch_running(getattr(self, "annotation_workflow_controller", None)):
             running_count += 1
         running_count += MainWindow._count_active_collect_runners(getattr(self, "batch_jobs_panel", None))
