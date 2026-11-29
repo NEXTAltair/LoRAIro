@@ -1,29 +1,30 @@
-"""エラータブの専用ウィジェット (Epic #867 / #871)。
+"""エラー一覧ダイアログ (#1682、旧エラータブ #871)。
 
-同一原因グルーピング + クロスフィルタ + resolve アクションを持つ
-`ErrorsTriageWidget` をホストし、固有の振る舞い (再計算・resolve) を所有する。
-statusBar の通知バッジ (`ErrorNotificationWidget`) は MainWindow が所有する横断
-コンポーネントのため、resolve 時は `errors_resolved` シグナルを上へ emit して
-MainWindow 側でバッジ更新する (glue)。
+同一原因グルーピング + クロスフィルタ + resolve アクション + 影響画像の再ステージングを持つ
+`ErrorsTriageWidget` をホストする。#1682 でメインタブの「エラー」を廃止し、ステータスバーの
+エラー通知バッジ (`ErrorNotificationWidget`) と「内訳」パネルから本ダイアログを開く。
+バッジは MainWindow が所有する横断コンポーネントのため、resolve 時は `errors_resolved`
+シグナルを上へ emit して MainWindow 側でバッジ更新する (glue)。
 """
 
 from typing import Any
 
 from PySide6.QtCore import Signal, Slot
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtGui import QShowEvent
+from PySide6.QtWidgets import QDialog, QDialogButtonBox, QVBoxLayout, QWidget
 
 from ...database.db_manager import ImageDatabaseManager
 from ...database.schema import ErrorRecord
 from ...services.error_triage_service import ErrorRow, ErrorTriageService
 from ...utils.log import logger
 from ..state.staging_state import StagingStateManager
-from ..widgets.errors_triage_widget import ErrorsTriageWidget
+from .errors_triage_widget import ErrorsTriageWidget
 
 _ERROR_RECORDS_LIMIT = 500
 
 
-class ErrorsTabWidget(QWidget):
-    """エラータブのルートウィジェット (Wireframes v11 Frame 4 · Errors)。
+class ErrorListPanel(QWidget):
+    """エラー一覧の本体 (Wireframes v11 Frame 4 · Errors、旧エラータブ)。
 
     DB のエラーレコードをトリアージ表示し、resolve 操作で resolved 状態を更新する。
 
@@ -45,7 +46,7 @@ class ErrorsTabWidget(QWidget):
         staging_state_manager: Any = None,
         parent: QWidget | None = None,
     ) -> None:
-        """エラータブを初期化する。
+        """エラー一覧の本体を初期化する。
 
         Args:
             db_manager: エラーレコードの取得と resolve 更新に使う。
@@ -70,11 +71,11 @@ class ErrorsTabWidget(QWidget):
 
     @property
     def triage_widget(self) -> ErrorsTriageWidget:
-        """内包する `ErrorsTriageWidget` を返す (タブ内配線・テスト用)。"""
+        """内包する `ErrorsTriageWidget` を返す (配線・テスト用)。"""
         return self._triage_widget
 
     def refresh(self) -> None:
-        """タブ表示時 / フィルタ変更時にトリアージを再計算して描画する。"""
+        """表示時 / フィルタ変更時にトリアージを再計算して描画する。"""
         if not self._db_manager:
             self._triage_widget.display(
                 self._triage_service.summarize([]),
@@ -125,11 +126,17 @@ class ErrorsTabWidget(QWidget):
             stack_trace=str(raw_stack) if isinstance(raw_stack, str) and raw_stack else None,
         )
 
+    def _host_window(self) -> QWidget:
+        """ダイアログに載っている場合は、ダイアログの親 (MainWindow) を返す (#1682)。"""
+        window = self.window()
+        parent = window.parentWidget() if isinstance(window, QDialog) else None
+        return parent.window() if parent is not None else window
+
     @Slot(int)
     def _on_image_link_clicked(self, image_id: int) -> None:
         """影響画像リンク押下時に Search/Review ビューへ遷移する (#1563)。"""
         self.image_link_clicked.emit(image_id)
-        window = self.window()
+        window = self._host_window()
         if hasattr(window, "_open_annotation_review_image"):
             window._open_annotation_review_image(image_id)
 
@@ -162,7 +169,7 @@ class ErrorsTabWidget(QWidget):
     def _resolve_and_cache_missing_images(self, manager: Any, image_ids: list[int]) -> None:
         """ステージング未登録の画像を DB から解決して dataset_state の補助キャッシュへ追加する (#1563, Codex P2)。"""
         dataset_state = getattr(manager, "_dataset_state_manager", None)
-        db_mgr = self._db_manager or getattr(self.window(), "db_manager", None)
+        db_mgr = self._db_manager or getattr(self._host_window(), "db_manager", None)
         if db_mgr is None and dataset_state is not None:
             db_mgr = getattr(dataset_state, "_db_manager", None)
 
@@ -190,7 +197,7 @@ class ErrorsTabWidget(QWidget):
         if not image_ids:
             return
         self.restage_images_requested.emit(list(image_ids))
-        manager = self._staging_state_manager or getattr(self.window(), "staging_state_manager", None)
+        manager = self._staging_state_manager or getattr(self._host_window(), "staging_state_manager", None)
         if manager is None:
             return
 
@@ -219,3 +226,56 @@ class ErrorsTabWidget(QWidget):
             logger.info(f"一括 resolve 完了: {resolved} 件")
             self.errors_resolved.emit()
         self.refresh()
+
+
+class ErrorListDialog(QDialog):
+    """エラー一覧ダイアログ (#1682)。モードレスで開き、表示のたびに最新へ再計算する。
+
+    Signals:
+        errors_resolved: エラーを resolve したとき (MainWindow がバッジ件数を更新する)。
+    """
+
+    errors_resolved = Signal()
+
+    def __init__(
+        self,
+        *,
+        db_manager: ImageDatabaseManager | None,
+        staging_state_manager: Any = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        """ダイアログを初期化する。
+
+        Args:
+            db_manager: エラーレコードの取得と resolve 更新に使う。
+            staging_state_manager: 影響画像の再ステージング先 (任意)。
+            parent: 親ウィジェット (MainWindow)。
+        """
+        super().__init__(parent)
+        self.setObjectName("errorListDialog")
+        self.setWindowTitle("エラー一覧")
+        self.setModal(False)
+        self.resize(980, 640)
+        self._panel = ErrorListPanel(
+            db_manager=db_manager, staging_state_manager=staging_state_manager, parent=self
+        )
+        self._panel.errors_resolved.connect(self.errors_resolved)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        buttons.rejected.connect(self.close)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._panel, 1)
+        layout.addWidget(buttons)
+
+    @property
+    def panel(self) -> ErrorListPanel:
+        """内包するエラー一覧の本体を返す (配線・テスト用)。"""
+        return self._panel
+
+    def refresh(self) -> None:
+        """エラー一覧を再計算する。"""
+        self._panel.refresh()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        """表示のたびに最新のエラーへ更新する。"""
+        self._panel.refresh()
+        super().showEvent(event)

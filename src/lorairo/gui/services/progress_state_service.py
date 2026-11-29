@@ -4,7 +4,7 @@ Worker進捗表示とステータスバー更新の統一管理を担当。
 MainWindowから分離し、進捗管理ロジックを集約。
 
 進捗は ``QStatusBar.addPermanentWidget`` で載せた常設部品 (``StatusProgressWidget`` /
-``AnnotationProgressWidget``) へ表示し、``showMessage`` は操作結果の通知だけに使う (ADR 0108)。
+``AnnotationRunStatusWidget``) へ表示し、``showMessage`` は操作結果の通知だけに使う (ADR 0108)。
 本クラスは QObject ではないため worker の signal を直接受けない。呼び出し元は GUI スレッドの
 QObject (MainWindow のスロット) で、cross-thread の signal は queued 接続で GUI スレッドへ届く。
 """
@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QStatusBar
 
 from lorairo.services.annotation_progress import AnnotationProgress
 
-from ..widgets.annotation_progress_widget import AnnotationProgressWidget
+from ..widgets.annotation_run_status_widget import AnnotationRunStatusWidget
 from ..widgets.status_progress_widget import StatusProgressWidget
 
 # 旧 batch annotation API (worker_id を持たない) 用の進捗キー
@@ -35,7 +35,7 @@ class ProgressStateService:
             status_bar: ステータスバー（進捗部品の配置先と結果通知に使用）
         """
         self.status_bar = status_bar
-        self._annotation_widget: AnnotationProgressWidget | None = None
+        self._annotation_widget: AnnotationRunStatusWidget | None = None
         self._annotation_worker_id: str | None = None
         self._active_annotation_progress: dict[str, AnnotationProgress] = {}
         self._terminal_annotation_jobs: set[str] = set()
@@ -50,6 +50,11 @@ class ProgressStateService:
             status_bar.addPermanentWidget(self._progress_widget)
             # addPermanentWidget 後も進捗が無い間は隠しておく
             self._progress_widget.setVisible(False)
+            # #1682: アノテーション実行の 1 行 (中止・内訳付き)。MainWindow がボタンを配線できるよう
+            # 先に生成する。「内訳」(Batch API ジョブ一覧の入口) は実行前から常に表示し、
+            # 進捗の 1 行と「中止」は部品側が最初の進捗まで隠す (Codex P1)。
+            self._annotation_widget = AnnotationRunStatusWidget(status_bar)
+            status_bar.addPermanentWidget(self._annotation_widget, 1)
 
     # ============================================================
     # バッチ登録進捗管理
@@ -123,6 +128,11 @@ class ProgressStateService:
     # ============================================================
     # 汎用進捗 (常設部品)
     # ============================================================
+
+    @property
+    def annotation_status_widget(self) -> AnnotationRunStatusWidget | None:
+        """アノテーション実行 1 行の常設部品 (QStatusBar が無い場合は None)。"""
+        return self._annotation_widget
 
     @property
     def progress_widget(self) -> StatusProgressWidget | None:
@@ -230,14 +240,10 @@ class ProgressStateService:
                 self._active_annotation_progress.items(), key=lambda item: item[1].started_at
             )
         self._annotation_worker_id = worker_id
-        if not isinstance(self.status_bar, QStatusBar):
-            return
         if self._annotation_widget is None:
-            self._annotation_widget = AnnotationProgressWidget(self.status_bar)
-            self.status_bar.addPermanentWidget(self._annotation_widget, 1)
-        self._annotation_widget.set_progress(progress)
-        # 進行中のアノテーションが無くなったら部品を隠す (結果はサマリー / 通知側が出す)
-        self._annotation_widget.setVisible(not progress.phase.is_terminal)
+            return
+        # #1682: 終端後もモーダルを出さず、同じ 1 行を完了表示 (完了: 5 / 5 モデル 等) として残す。
+        self._annotation_widget.set_progress(worker_id, progress)
 
     def on_worker_batch_progress(self, worker_id: str, current: int, total: int, filename: str) -> None:
         """Workerバッチ進捗を常設部品へ表示する。

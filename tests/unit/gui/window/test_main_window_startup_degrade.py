@@ -185,15 +185,16 @@ def test_existing_component_failure_uses_feature_name(captured_warnings, monkeyp
     def _raise(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError(_SECRET_ERROR)
 
-    monkeypatch.setattr("lorairo.gui.window.main_window.JobsTabWidget", _raise)
+    monkeypatch.setattr("lorairo.gui.window.main_window.BatchJobsPanel", _raise)
+    monkeypatch.setattr("lorairo.gui.window.main_window.AnnotationRunDetailsDialog", Mock())
     window = _degradable_window()
 
-    MainWindow._setup_jobs_tab(window)
+    MainWindow._setup_run_details_panel(window)
 
-    assert window.jobs_tab is None
+    assert window.batch_jobs_panel is None
     assert MainWindow.show_startup_notice(window) is True
-    _assert_notice(captured_warnings, "ジョブタブ", _SECRET_ERROR)
-    assert "JobsTabWidget" in captured_warnings[0][1]["detail"]
+    _assert_notice(captured_warnings, "Batch API ジョブの一覧", _SECRET_ERROR)
+    assert "BatchJobsPanel" in captured_warnings[0][1]["detail"]
 
 
 @pytest.mark.gui
@@ -360,8 +361,10 @@ def _case_map_tab(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Any, Any]:
     return _patched_component_case(monkeypatch, "MapTabWidget", "_setup_map_tab", tabMap=container)
 
 
-def _case_jobs_tab(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Any, Any]:
-    return _patched_component_case(monkeypatch, "JobsTabWidget", "_setup_jobs_tab")
+def _case_batch_jobs_panel(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Any, Any]:
+    # #1682: 旧ジョブタブは「内訳」パネル内の BatchJobsPanel。失敗しても内訳パネル自体は作る
+    monkeypatch.setattr("lorairo.gui.window.main_window.AnnotationRunDetailsDialog", Mock())
+    return _patched_component_case(monkeypatch, "BatchJobsPanel", "_setup_run_details_panel")
 
 
 def _case_error_notification(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Any, Any]:
@@ -433,7 +436,7 @@ _NOTIFIED_CASES = [
         _case_controllers, "アノテーション実行・データセット登録・設定", _QT_WIRING, id="controllers"
     ),
     pytest.param(_case_map_tab, "マップタブ", _QT_WIRING, id="map_tab"),
-    pytest.param(_case_jobs_tab, "ジョブタブ", _SERVICE_WIRING, id="jobs_tab"),
+    pytest.param(_case_batch_jobs_panel, "Batch API ジョブの一覧", _SERVICE_WIRING, id="batch_jobs_panel"),
     pytest.param(
         _case_error_notification, "ステータスバーのエラー件数表示", _QT_WIRING, id="error_notification"
     ),
@@ -509,7 +512,7 @@ class TestNarrowedLazyHandlers:
     """
 
     @pytest.mark.parametrize("exception_type", _SERVICE_WIRING_PARAMS)
-    def test_results_review_reload_failure_shows_reason_and_continues(
+    def test_annotation_review_reload_failure_shows_reason_and_continues(
         self, exception_type: type[Exception], monkeypatch
     ) -> None:
         monkeypatch.setattr(
@@ -519,12 +522,12 @@ class TestNarrowedLazyHandlers:
         monkeypatch.setattr("lorairo.gui.window.main_window.get_service_container", Mock())
         window = _degradable_window()
 
-        MainWindow._reload_results_annotation_review_service(window)
+        MainWindow._reload_annotation_review_dialog_service(window)
 
-        window.results_tab.set_annotation_review_unavailable_reason.assert_called_once()
-        window.results_tab.set_annotation_review_services.assert_not_called()
+        window.annotation_review_dialog.set_annotation_review_unavailable_reason.assert_called_once()
+        window.annotation_review_dialog.set_annotation_review_services.assert_not_called()
 
-    def test_results_review_reload_unexpected_exception_propagates(self, monkeypatch) -> None:
+    def test_annotation_review_reload_unexpected_exception_propagates(self, monkeypatch) -> None:
         monkeypatch.setattr(
             "lorairo.services.annotation_review_service.AnnotationReviewService",
             Mock(side_effect=_UnexpectedStartupError(_SECRET_ERROR)),
@@ -533,9 +536,9 @@ class TestNarrowedLazyHandlers:
         window = _degradable_window()
 
         with pytest.raises(_UnexpectedStartupError):
-            MainWindow._reload_results_annotation_review_service(window)
+            MainWindow._reload_annotation_review_dialog_service(window)
 
-        window.results_tab.set_annotation_review_unavailable_reason.assert_not_called()
+        window.annotation_review_dialog.set_annotation_review_unavailable_reason.assert_not_called()
 
     @pytest.mark.parametrize("exception_type", _SERVICE_WIRING_PARAMS)
     def test_model_widget_reload_failure_continues(

@@ -50,7 +50,7 @@ class TestMainWindowAnnotationCompletion:
         )
 
     def test_on_annotation_finished_schedules_annotation_refresh(self, mock_window_with_annotation):
-        """完了ハンドラはpHashを渡し、GUI上でDB再取得しない。"""
+        """完了ハンドラはモーダルを出さず内訳パネルへ結果を渡し、pHash で再取得を予約する (#1682)。"""
         from lorairo.gui.window.main_window import MainWindow
 
         result = self._make_execution_result(
@@ -59,40 +59,56 @@ class TestMainWindowAnnotationCompletion:
                 "xyz789ghi012": {"model1": Mock()},
             }
         )
+        result.execution_notes = ["model1: CPU で実行しました"]
 
-        with patch(
-            "lorairo.gui.widgets.annotation_summary_dialog.AnnotationSummaryDialog"
-        ) as mock_dialog_class:
-            MainWindow._on_annotation_finished(mock_window_with_annotation, result)
+        MainWindow._on_annotation_finished(mock_window_with_annotation, result)
 
-        # サマリーダイアログが実行結果とともに表示される
-        mock_dialog_class.assert_called_once_with(result, parent=mock_window_with_annotation)
-        mock_dialog_class.return_value.exec.assert_called_once()
-
+        # 完了サマリーダイアログは廃止。失敗画像 (無し) と補足を「内訳」パネルへ渡すだけ
+        mock_window_with_annotation.run_details_dialog.set_run_result.assert_called_once_with(
+            [], ["model1: CPU で実行しました"], []
+        )
         mock_window_with_annotation.dataset_state_manager.refresh_annotations_after_execution.assert_called_once_with(
             {"abc123def456", "xyz789ghi012"}
         )
         mock_window_with_annotation.db_manager.image_repo.find_image_ids_by_phashes_multi.assert_not_called()
         mock_window_with_annotation.dataset_state_manager.refresh_images.assert_not_called()
 
+    def test_on_annotation_finished_passes_failed_images_to_details_panel(
+        self, mock_window_with_annotation
+    ):
+        """失敗画像は「内訳」パネルのやり直し対象として渡す (#1682)。"""
+        from lorairo.gui.window.main_window import MainWindow
+        from lorairo.gui.workers.annotation_worker import ModelErrorDetail
+
+        result = self._make_execution_result({"abc": {"model1": Mock()}})
+        result.model_errors = [
+            ModelErrorDetail(
+                model_name="model1", image_path="a.png", error_message="x", raw_image_path="/d/a.png"
+            )
+        ]
+
+        MainWindow._on_annotation_finished(mock_window_with_annotation, result)
+
+        # 失敗画像に加え、DB に残らない L1 エラーの詳細 (model_errors) も内訳パネルへ渡す (Codex P2)
+        mock_window_with_annotation.run_details_dialog.set_run_result.assert_called_once_with(
+            ["/d/a.png"], [], result.model_errors
+        )
+
     def test_on_annotation_finished_handles_empty_result(self, mock_window_with_annotation):
-        """空の結果でもダイアログ表示のみでエラーが発生しない"""
+        """空の結果でもエラーが発生しない"""
         from lorairo.gui.window.main_window import MainWindow
 
         result = self._make_execution_result({})
 
-        with patch(
-            "lorairo.gui.widgets.annotation_summary_dialog.AnnotationSummaryDialog"
-        ) as mock_dialog_class:
-            MainWindow._on_annotation_finished(mock_window_with_annotation, result)
+        MainWindow._on_annotation_finished(mock_window_with_annotation, result)
 
-        mock_dialog_class.return_value.exec.assert_called_once()
+        mock_window_with_annotation.run_details_dialog.set_run_result.assert_called_once()
         # 結果が空なら pHash 検索は行わない
         assert not mock_window_with_annotation.db_manager.image_repo.find_image_ids_by_phashes_multi.called
         mock_window_with_annotation.dataset_state_manager.refresh_annotations_after_execution.assert_not_called()
 
     def test_on_annotation_finished_handles_missing_dependencies(self):
-        """依存関係なし時はダイアログ表示後に早期リターン"""
+        """依存関係なし時は内訳パネル更新後に早期リターン"""
         from lorairo.gui.window.main_window import MainWindow
 
         mock_window = Mock()
@@ -102,12 +118,9 @@ class TestMainWindowAnnotationCompletion:
 
         result = self._make_execution_result({"abc": {"model1": Mock()}})
 
-        with patch(
-            "lorairo.gui.widgets.annotation_summary_dialog.AnnotationSummaryDialog"
-        ) as mock_dialog_class:
-            MainWindow._on_annotation_finished(mock_window, result)
+        MainWindow._on_annotation_finished(mock_window, result)
 
-        mock_dialog_class.return_value.exec.assert_called_once()
+        mock_window.run_details_dialog.set_run_result.assert_called_once()
         # find_image_ids_by_phashes_multi は呼ばれない
         assert not mock_window.db_manager.image_repo.find_image_ids_by_phashes_multi.called
 
@@ -120,10 +133,7 @@ class TestMainWindowAnnotationCompletion:
             "DB error"
         )
 
-        with (
-            patch("lorairo.gui.widgets.annotation_summary_dialog.AnnotationSummaryDialog"),
-            patch("lorairo.gui.window.main_window.logger") as mock_logger,
-        ):
+        with patch("lorairo.gui.window.main_window.logger") as mock_logger:
             mock_logger.opt.return_value = mock_logger  # opt(exception=True).error 経路を捕捉 (#1153)
             MainWindow._on_annotation_finished(mock_window_with_annotation, result)
 
@@ -139,57 +149,94 @@ class TestMainWindowAnnotationCompletion:
         mock_window_with_annotation._closing = True
         result = self._make_execution_result({"abc": {"model1": Mock()}})
 
-        with patch("lorairo.gui.widgets.annotation_summary_dialog.AnnotationSummaryDialog") as dialog:
-            MainWindow._on_annotation_finished(mock_window_with_annotation, result)
+        MainWindow._on_annotation_finished(mock_window_with_annotation, result)
 
-        dialog.assert_not_called()
+        mock_window_with_annotation.run_details_dialog.set_run_result.assert_not_called()
         mock_window_with_annotation.dataset_state_manager.refresh_annotations_after_execution.assert_not_called()
 
-    def test_on_annotation_finished_ignores_close_during_summary(self, mock_window_with_annotation):
-        """サマリーのネストしたイベントループで閉じても新しい取得を開始しない。"""
-        from lorairo.gui.window.main_window import MainWindow
-
-        result = self._make_execution_result({"abc": {"model1": Mock()}})
-
-        def close_during_dialog():
-            mock_window_with_annotation._closing = True
-
-        with patch("lorairo.gui.widgets.annotation_summary_dialog.AnnotationSummaryDialog") as dialog:
-            dialog.return_value.exec.side_effect = close_during_dialog
-            MainWindow._on_annotation_finished(mock_window_with_annotation, result)
-
-        mock_window_with_annotation.dataset_state_manager.refresh_annotations_after_execution.assert_not_called()
-
-    def test_summary_dialog_navigation_and_restage_handlers(self, mock_window_with_annotation):
-        """サマリーダイアログの各ハンドラがタブ遷移および再ステージングを行う (#1557)。"""
+    def test_restage_failed_paths_does_not_switch_tab(self, mock_window_with_annotation):
+        """失敗画像の再ステージングはタブを移動しない (#1557, #1682)。"""
         from lorairo.gui.window.main_window import MainWindow
 
         mock_window_with_annotation.tabWidgetMainMode = Mock()
-        mock_window_with_annotation.tabResults = Mock()
-        mock_window_with_annotation.tabErrors = Mock()
-        mock_window_with_annotation.tabBatchTag = Mock()
         mock_window_with_annotation.statusBar = Mock(return_value=Mock())
-
-        MainWindow._on_summary_open_results(mock_window_with_annotation)
-        mock_window_with_annotation.tabWidgetMainMode.setCurrentWidget.assert_called_with(
-            mock_window_with_annotation.tabResults
-        )
-
-        MainWindow._on_summary_open_errors(mock_window_with_annotation)
-        mock_window_with_annotation.tabWidgetMainMode.setCurrentWidget.assert_called_with(
-            mock_window_with_annotation.tabErrors
-        )
-
         mock_window_with_annotation.staging_state_manager = Mock()
         mock_window_with_annotation.db_manager.get_image_id_by_filepath.return_value = 42
         mock_window_with_annotation.dataset_state_manager.get_image_by_id.return_value = None
         mock_window_with_annotation.db_manager.get_image_metadata.return_value = {"id": 42}
 
-        MainWindow._restage_failed_annotation_paths(mock_window_with_annotation, ["/path/failed.jpg"])
-        mock_window_with_annotation.staging_state_manager.add_image_ids.assert_called_once_with([42])
-        mock_window_with_annotation.tabWidgetMainMode.setCurrentWidget.assert_called_with(
-            mock_window_with_annotation.tabBatchTag
+        image_ids = MainWindow._restage_failed_annotation_paths(
+            mock_window_with_annotation, ["/path/failed.jpg"]
         )
+
+        assert image_ids == [42]
+        mock_window_with_annotation.staging_state_manager.add_image_ids.assert_called_once_with([42])
+        mock_window_with_annotation.tabWidgetMainMode.setCurrentWidget.assert_not_called()
+
+    def test_retry_failed_annotation_runs_sync_with_explicit_failed_paths(
+        self, mock_window_with_annotation
+    ):
+        """「失敗分をやり直す」は再ステージングし、失敗画像のパスだけを明示して同期実行する。
+
+        #1682 Codex P2: アノテーションタブが非表示でも、検索の選択やステージング全体を
+        対象にしない。
+        """
+        from lorairo.gui.window.main_window import MainWindow
+
+        mock_window_with_annotation.annotate_tab.staged_id_path_map.return_value = {
+            7: "/data/a.png",
+            8: "/data/b.png",
+            99: "/data/other_staged.png",
+        }
+        with (
+            patch.object(MainWindow, "_restage_failed_annotation_paths", return_value=[7, 8]) as restage,
+            patch.object(MainWindow, "_start_annotation_guarded") as start,
+        ):
+            MainWindow._retry_failed_annotation(mock_window_with_annotation, ["/a.png", "/b.png"])
+
+        restage.assert_called_once_with(mock_window_with_annotation, ["/a.png", "/b.png"])
+        start.assert_called_once_with(mock_window_with_annotation, "sync", ["/data/a.png", "/data/b.png"])
+
+    def test_retry_failed_annotation_passes_paths_to_controller(self, mock_window_with_annotation):
+        """やり直しは controller.start_annotation へ image_paths を渡す (#1682 Codex P2)。"""
+        from lorairo.gui.window.main_window import MainWindow
+
+        mock_window_with_annotation.annotate_tab.staged_id_path_map.return_value = {7: "/data/a.png"}
+        mock_window_with_annotation.annotation_workflow_controller.start_annotation.return_value = True
+        with patch.object(MainWindow, "_restage_failed_annotation_paths", return_value=[7]):
+            MainWindow._retry_failed_annotation(mock_window_with_annotation, ["/a.png"])
+
+        mock_window_with_annotation.annotation_workflow_controller.start_annotation.assert_called_once_with(
+            "sync", image_paths=["/data/a.png"]
+        )
+        mock_window_with_annotation.annotate_tab.set_execution_running.assert_called_once_with(True)
+        mock_window_with_annotation.run_details_dialog.start_new_run.assert_called_once_with()
+
+    def test_retry_failed_annotation_does_not_run_when_nothing_restaged(self, mock_window_with_annotation):
+        from lorairo.gui.window.main_window import MainWindow
+
+        with (
+            patch.object(MainWindow, "_restage_failed_annotation_paths", return_value=[]),
+            patch.object(MainWindow, "_start_annotation_guarded") as start,
+        ):
+            MainWindow._retry_failed_annotation(mock_window_with_annotation, ["/missing.png"])
+
+        start.assert_not_called()
+        mock_window_with_annotation.statusBar.return_value.showMessage.assert_called_once()
+
+    def test_retry_failed_annotation_does_not_run_when_files_missing(self, mock_window_with_annotation):
+        """再ステージングできてもファイルが解決できなければ実行しない (検索選択へ補完しない)。"""
+        from lorairo.gui.window.main_window import MainWindow
+
+        mock_window_with_annotation.annotate_tab.staged_id_path_map.return_value = {}
+        with (
+            patch.object(MainWindow, "_restage_failed_annotation_paths", return_value=[7]),
+            patch.object(MainWindow, "_start_annotation_guarded") as start,
+        ):
+            MainWindow._retry_failed_annotation(mock_window_with_annotation, ["/a.png"])
+
+        start.assert_not_called()
+        mock_window_with_annotation.statusBar.return_value.showMessage.assert_called_once()
 
     def test_close_stops_annotation_refresh_before_other_shutdown(self, qtbot):
         """実際のQt closeイベントで、終了フラグを立ててから取得を停止する。"""
@@ -205,9 +252,9 @@ class TestMainWindowAnnotationCompletion:
         window.dataset_state_manager = Mock()
         window.export_tab = None
         window.search_tab = None
-        window.results_tab = None
+        window.annotation_review_dialog = None
         window.annotate_tab = None
-        window.jobs_tab = None
+        window.batch_jobs_panel = None
 
         def check_closing():
             assert window._closing is True
@@ -226,7 +273,7 @@ class TestMainWindowAnnotationCompletion:
 
         mock_window = Mock()
         mock_window.worker_service = Mock()
-        # required_signalsを全て持つようにモック (batch_import_* は JobsTabWidget が
+        # required_signalsを全て持つようにモック (batch_import_* は BatchJobsPanel が
         # self-wire するため、ここでの接続対象には含めない、#874)
         for signal_name in [
             "batch_registration_started",
@@ -417,26 +464,20 @@ class TestMainWindowSelectDeselectScoping:
         tab_workspace = Mock(name="tabWorkspace")
         tab_export = Mock(name="tabExport")
         tab_annotate = Mock(name="tabBatchTag")
-        tab_results = Mock(name="tabResults")
-        tab_errors = Mock(name="tabErrors")
+        tab_map = Mock(name="tabMap")
         tab_widget = Mock()
         window = SimpleNamespace(
             tabWidgetMainMode=tab_widget,
             tabWorkspace=tab_workspace,
             tabExport=tab_export,
             tabBatchTag=tab_annotate,
-            tabResults=tab_results,
-            tabErrors=tab_errors,
+            tabMap=tab_map,
             search_tab=search_tab,
             export_tab=export_tab,
-            jobs_tab=Mock(name="jobs_tab"),
             actionSelectAll=Mock(),
             actionDeselectAll=Mock(),
             _refresh_search_tab=Mock(),
             _refresh_batch_tag_staging=Mock(),
-            _refresh_jobs_tab=Mock(),
-            _refresh_results_tab=Mock(),
-            _refresh_errors_tab=Mock(),
             _refresh_export_tab=Mock(),
         )
         return window
@@ -472,11 +513,11 @@ class TestMainWindowSelectDeselectScoping:
         window.search_tab.thumbnail_selector._deselect_all_items.assert_not_called()
 
     def test_select_and_deselect_all_noop_on_non_selector_tabs(self):
-        """Annotate / Results / Errors / Jobs 等の別タブ表示中はどのセレクタも操作しない。"""
+        """Annotate / Map 等の別タブ表示中はどのセレクタも操作しない。"""
         from lorairo.gui.window.main_window import MainWindow
 
         window = self._make_window_stub()
-        for other_tab in (window.tabBatchTag, window.tabResults, window.tabErrors, window.jobs_tab):
+        for other_tab in (window.tabBatchTag, window.tabMap):
             window.tabWidgetMainMode.currentWidget.return_value = other_tab
             MainWindow._on_select_all_triggered(window)
             MainWindow._on_deselect_all_triggered(window)
@@ -543,9 +584,9 @@ class TestMainWindowCloseConfirmationAndCancel:
         window.worker_service.get_active_worker_count.return_value = 0
         window.export_tab = None
         window.search_tab = None
-        window.results_tab = None
+        window.annotation_review_dialog = None
         window.annotate_tab = None
-        window.jobs_tab = None
+        window.batch_jobs_panel = None
         window.annotation_workflow_controller = None
         return window
 
@@ -670,7 +711,7 @@ class TestMainWindowCloseConfirmationAndCancel:
             },
             shutdown=Mock(),
         )
-        window.jobs_tab = SimpleNamespace(provider_batch_job_widget=batch_widget)
+        window.batch_jobs_panel = SimpleNamespace(provider_batch_job_widget=batch_widget)
         question_mock = Mock(return_value=QMessageBox.StandardButton.No)
         monkeypatch.setattr(QMessageBox, "question", question_mock)
 
@@ -1071,7 +1112,7 @@ class TestMainWindowWave5Features:
             window.worker_service.get_active_worker_count.return_value = 0
             window.export_tab = None
             window.annotation_workflow_controller = None
-            window.jobs_tab = None
+            window.batch_jobs_panel = None
             window.annotate_tab = SimpleNamespace(has_pending_batch_tag_writes=lambda: False)
             assert MainWindow._project_switch_block_reason(window) is None
 
@@ -1103,7 +1144,7 @@ class TestMainWindowWave5Features:
         window.worker_service = None
         window.export_tab = None
         window.annotation_workflow_controller = None
-        window.jobs_tab = None
+        window.batch_jobs_panel = None
         window.annotate_tab = None
         thread = _BlockingThread(window)
         thread.start()

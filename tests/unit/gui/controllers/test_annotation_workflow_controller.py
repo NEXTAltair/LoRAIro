@@ -1361,6 +1361,61 @@ class TestStartAnnotationEntry:
 
         ctrl.start_annotation_workflow.assert_not_called()
 
+    def test_explicit_image_paths_override_search_selection_when_annotate_tab_inactive(self) -> None:
+        """#1682 Codex P2: 失敗分やり直しは明示パスだけを対象にし、検索の選択へ落ちない。"""
+        from lorairo.gui.controllers.annotation_workflow_controller import AnnotationWorkflowController
+        from lorairo.gui.widgets.run_settings_dialog import RunOptions
+
+        ctrl = Mock()
+        ctrl._annotate_tab.run_options.return_value = RunOptions(dispatch_mode="sync")
+        ctrl._annotate_tab.selected_litellm_model_ids.return_value = ["openai/gpt-4o"]
+        # 「内訳」から押すとき、アノテーションタブは表示されていないことがある
+        ctrl._is_annotate_tab_active.return_value = False
+
+        AnnotationWorkflowController.start_annotation(
+            ctrl, "sync", image_paths=["/data/a.png", "/data/b.png"]
+        )
+
+        ctrl.start_annotation_workflow.assert_called_once()
+        assert ctrl.start_annotation_workflow.call_args.kwargs["image_paths"] == [
+            "/data/a.png",
+            "/data/b.png",
+        ]
+        ctrl._annotate_tab.staged_image_paths.assert_not_called()
+        ctrl.dispatch_async_batch.assert_not_called()
+
+    def test_explicit_image_paths_take_precedence_over_staging_when_tab_active(self) -> None:
+        """#1682: アノテーションタブ表示中でも、明示パスはステージング全体より優先する。"""
+        from lorairo.gui.controllers.annotation_workflow_controller import AnnotationWorkflowController
+        from lorairo.gui.widgets.run_settings_dialog import RunOptions
+
+        ctrl = Mock()
+        ctrl._annotate_tab.run_options.return_value = RunOptions(dispatch_mode="sync")
+        ctrl._annotate_tab.selected_litellm_model_ids.return_value = ["openai/gpt-4o"]
+        ctrl._is_annotate_tab_active.return_value = True
+        ctrl._annotate_tab.staged_image_paths.return_value = ["/data/a.png", "/data/other.png"]
+
+        AnnotationWorkflowController.start_annotation(ctrl, "sync", image_paths=["/data/a.png"])
+
+        assert ctrl.start_annotation_workflow.call_args.kwargs["image_paths"] == ["/data/a.png"]
+
+    def test_empty_explicit_image_paths_abort_without_fallback(self) -> None:
+        """#1682: 明示パスが空なら検索の選択へ補完せず中止する。"""
+        from lorairo.gui.controllers.annotation_workflow_controller import AnnotationWorkflowController
+        from lorairo.gui.widgets.run_settings_dialog import RunOptions
+
+        ctrl = Mock()
+        ctrl._annotate_tab.run_options.return_value = RunOptions(dispatch_mode="sync")
+        ctrl._annotate_tab.selected_litellm_model_ids.return_value = ["openai/gpt-4o"]
+        ctrl._is_annotate_tab_active.return_value = False
+
+        with patch("lorairo.gui.controllers.annotation_workflow_controller.show_information") as mock_info:
+            started = AnnotationWorkflowController.start_annotation(ctrl, "sync", image_paths=[])
+            mock_info.assert_called_once()
+
+        assert started is False
+        ctrl.start_annotation_workflow.assert_not_called()
+
     def test_start_annotation_refreshes_model_selection_only_once(
         self,
         controller: AnnotationWorkflowController,

@@ -13,7 +13,6 @@ from PySide6.QtCore import QCoreApplication, QEvent, QObject
 from PySide6.QtWidgets import QTabWidget, QWidget
 
 from lorairo.gui.widgets.errors_triage_widget import ErrorsTriageWidget
-from lorairo.gui.widgets.results_widget import ResultsWidget
 from lorairo.gui.window.main_window import MainWindow
 
 
@@ -89,50 +88,52 @@ class TestMainWindowTabInitialization:
         assert main_window_with_tabs.tabWidgetMainMode is not None
         assert isinstance(main_window_with_tabs.tabWidgetMainMode, QTabWidget)
 
-    def test_eight_tabs_created(self, main_window_with_tabs):
-        """8つのタブ（検索/アノテーション/ジョブ/結果/エクスポート/マップ/エラー/CLI）が作成される
+    def test_five_tabs_created(self, main_window_with_tabs):
+        """5 つのタブ（検索/アノテーション/エクスポート/マップ/CLI）が作成される (#1682)
 
-        順序は操作プロトタイプ (wireframes.html restructureNav) のナビ順 PIPE+UTIL に一致する:
-        PIPE=検索→アノテーション→ジョブ→結果→エクスポート, UTIL=マップ→エラー→CLI。
+        ジョブ / 結果 / エラータブは廃止し、ステータスバーと「内訳」パネル・ダイアログへ移した。
         """
         tab_widget = main_window_with_tabs.tabWidgetMainMode
-        assert tab_widget.count() == 8
+        assert tab_widget.count() == 5
         assert [tab_widget.tabText(i) for i in range(tab_widget.count())] == [
             "検索",
             "アノテーション",
-            "ジョブ",
-            "結果",
             "エクスポート",
             "マップ",
-            "エラー",
             "CLI",
         ]
 
-    def test_stub_pages_exist(self, main_window_with_tabs):
-        """マップ/結果タブはスタブページとして存在する"""
-        tab_widget = main_window_with_tabs.tabWidgetMainMode
-        assert tab_widget.widget(5).objectName() == "tabMap"
-        assert tab_widget.widget(3).objectName() == "tabResults"
+    def test_removed_tabs_are_gone(self, main_window_with_tabs):
+        """ジョブ / 結果 / エラータブのコンテナは存在しない (#1682)"""
+        window = main_window_with_tabs
+        for name in ("tabResults", "tabErrors", "jobs_tab", "results_tab", "errors_tab"):
+            assert not hasattr(window, name)
+        tab_widget = window.tabWidgetMainMode
+        names = [tab_widget.widget(i).objectName() for i in range(tab_widget.count())]
+        assert "tabResults" not in names
+        assert "tabErrors" not in names
 
-    def test_tab_order_matches_wireframe_nav(self, main_window_with_tabs):
-        """タブ順序が操作プロトタイプ (restructureNav PIPE+UTIL) のナビ順に一致する"""
+    def test_tab_order(self, main_window_with_tabs):
+        """タブ順序: 検索 → アノテーション → エクスポート → マップ → CLI"""
         window = main_window_with_tabs
         tab_widget = window.tabWidgetMainMode
         assert tab_widget.widget(0) is window.tabWorkspace
         assert tab_widget.widget(1) is window.tabBatchTag
-        assert tab_widget.widget(2) is window.jobs_tab
-        assert tab_widget.widget(6).objectName() == "tabErrors"
+        assert tab_widget.widget(2) is window.tabExport
+        assert tab_widget.widget(3) is window.tabMap
+        assert tab_widget.widget(4) is window.cli_tab
 
-    def test_errors_tab_embeds_triage_widget(self, main_window_with_tabs):
-        """エラータブが ErrorsTabWidget で常設され ErrorsTriageWidget を内包する (#871)"""
-        from lorairo.gui.tab.errors_tab import ErrorsTabWidget
+    def test_error_list_dialog_embeds_triage_widget(self, main_window_with_tabs):
+        """エラー一覧はモードレスダイアログで ErrorsTriageWidget を内包する (#871, #1682)"""
+        from lorairo.gui.widgets.error_list_dialog import ErrorListDialog
 
-        errors_container = main_window_with_tabs.tabWidgetMainMode.widget(6)
-        assert errors_container.objectName() == "tabErrors"
-        viewer = errors_container.findChild(ErrorsTriageWidget)
+        dialog = main_window_with_tabs.error_list_dialog
+        assert isinstance(dialog, ErrorListDialog)
+        assert dialog.parent() is main_window_with_tabs
+        assert not dialog.isModal()
+        viewer = dialog.findChild(ErrorsTriageWidget)
         assert viewer is not None
-        assert isinstance(main_window_with_tabs.errors_tab, ErrorsTabWidget)
-        assert main_window_with_tabs.errors_tab.triage_widget is viewer
+        assert dialog.panel.triage_widget is viewer
 
     def test_export_tab_embeds_three_pane_panel(self, main_window_with_tabs):
         """エクスポートタブが ExportTabWidget で常設され 3ペイン + ExportOverlayBar を内包する (#949)"""
@@ -140,7 +141,7 @@ class TestMainWindowTabInitialization:
         from lorairo.gui.widgets.export_overlay_bar import ExportOverlayBar
         from lorairo.gui.widgets.staging_tag_panel import StagingTagPanel
 
-        export_container = main_window_with_tabs.tabWidgetMainMode.widget(4)
+        export_container = main_window_with_tabs.tabWidgetMainMode.widget(2)
         assert export_container.objectName() == "tabExport"
         export_tab = main_window_with_tabs.export_tab
         assert isinstance(export_tab, ExportTabWidget)
@@ -155,7 +156,7 @@ class TestMainWindowTabInitialization:
 
         window = main_window_with_tabs
         tab_widget = window.tabWidgetMainMode
-        cli_tab = tab_widget.widget(7)
+        cli_tab = tab_widget.widget(4)
         assert isinstance(cli_tab, CliTabWidget)
         assert window.cli_tab is cli_tab
         assert isinstance(cli_tab.reference, CliReferenceWidget)
@@ -173,66 +174,53 @@ class TestMainWindowTabInitialization:
 
     def test_errors_resolve_marks_resolved(self, main_window_with_tabs):
         """resolve_requested シグナルで mark_errors_resolved_batch が呼ばれる"""
-        from unittest.mock import Mock
-
         window = main_window_with_tabs
         mark = Mock(return_value=(True, 1))
         window.db_manager.mark_errors_resolved_batch = mark
-        window.errors_tab.triage_widget.resolve_requested.emit(7)
+        window.error_list_dialog.panel.triage_widget.resolve_requested.emit(7)
         mark.assert_called_once_with([7])
 
     def test_errors_resolve_group_marks_all(self, main_window_with_tabs):
         """resolve_group_requested シグナルで複数 error_id が一括解決される"""
-        from unittest.mock import Mock
-
         window = main_window_with_tabs
         mark = Mock(return_value=(True, 3))
         window.db_manager.mark_errors_resolved_batch = mark
-        window.errors_tab.triage_widget.resolve_group_requested.emit([1, 2, 3])
+        window.error_list_dialog.panel.triage_widget.resolve_group_requested.emit([1, 2, 3])
         mark.assert_called_once_with([1, 2, 3])
 
-    def test_error_notification_click_navigates_to_errors_tab(self, main_window_with_tabs):
-        """エラー通知クリックでエラータブへ遷移する"""
+    def test_errors_resolve_updates_status_bar_badge(self, main_window_with_tabs):
+        """エラー一覧で resolve するとステータスバーのエラーバッジを再計算する"""
         window = main_window_with_tabs
-        window._on_error_notification_clicked()
-        assert window.tabWidgetMainMode.currentWidget() is window.tabErrors
+        window.db_manager.mark_errors_resolved_batch = Mock(return_value=(True, 1))
+        window.error_notification_widget.update_error_count = Mock()
+        window.error_list_dialog.panel.triage_widget.resolve_requested.emit(7)
+        window.error_notification_widget.update_error_count.assert_called_once_with()
 
-    def test_results_tab_embeds_results_widget(self, main_window_with_tabs):
-        """結果タブに ResultsTabWidget が常設され ResultsWidget を内包する (#870)"""
-        from lorairo.gui.tab.results_tab import ResultsTabWidget
+    def test_error_notification_click_opens_error_list_dialog(self, main_window_with_tabs):
+        """エラー通知バッジのクリックでエラー一覧ダイアログを開く (タブは移動しない, #1682)"""
+        window = main_window_with_tabs
+        current_index = window.tabWidgetMainMode.currentIndex()
+        window.error_notification_widget.clicked.emit()
+        assert window.error_list_dialog.isVisible()
+        assert window.tabWidgetMainMode.currentIndex() == current_index
+        window.error_list_dialog.close()
 
-        results_container = main_window_with_tabs.tabResults
-        viewer = results_container.findChild(ResultsWidget)
-        assert viewer is not None
-        assert isinstance(main_window_with_tabs.results_tab, ResultsTabWidget)
-        assert main_window_with_tabs.results_tab.results_widget is viewer
+    def test_export_tab_button_opens_annotation_review_dialog(self, main_window_with_tabs):
+        """エクスポートタブの「アノテーション点検…」で点検ダイアログを開く (旧結果タブから移設, #1682)"""
+        from PySide6.QtWidgets import QPushButton
 
-    def test_results_tab_has_no_stub_label(self, main_window_with_tabs):
-        """スタブラベルが除去されている"""
-        from PySide6.QtWidgets import QLabel
-
-        stub = main_window_with_tabs.tabResults.findChild(QLabel, "labelResultsStub")
-        assert stub is None
-
-    def test_results_accept_marks_image_reviewed(self, main_window_with_tabs):
-        """ResultsWidget の accept シグナルで db_manager.mark_image_reviewed が呼ばれる"""
-        from unittest.mock import Mock
+        from lorairo.gui.widgets.annotation_review_batch_widget import AnnotationReviewBatchWidget
+        from lorairo.gui.widgets.annotation_review_dialog import AnnotationReviewDialog
 
         window = main_window_with_tabs
-        mark = Mock(return_value=True)
-        window.db_manager.mark_image_reviewed = mark
-        window.results_tab.results_widget.accept_requested.emit(42)
-        mark.assert_called_once_with(42, reviewed=True)
-
-    def test_results_accept_clean_marks_all(self, main_window_with_tabs):
-        """accept_clean シグナルで複数画像が reviewed=True にマークされる"""
-        from unittest.mock import Mock
-
-        window = main_window_with_tabs
-        mark = Mock(return_value=True)
-        window.db_manager.mark_image_reviewed = mark
-        window.results_tab.results_widget.accept_clean_requested.emit([1, 2, 3])
-        assert mark.call_count == 3
+        dialog = window.annotation_review_dialog
+        assert isinstance(dialog, AnnotationReviewDialog)
+        assert dialog.findChild(AnnotationReviewBatchWidget) is dialog.annotation_review_widget
+        button = window.export_tab.findChild(QPushButton, "annotationReviewButton")
+        assert button is not None
+        button.click()
+        assert dialog.isVisible()
+        dialog.close()
 
     def test_workspace_tab_contains_splitter(self, main_window_with_tabs):
         """ワークスペースタブに 3 ペイン作業領域 splitter が含まれる (#869: SearchTab 所有)"""
@@ -263,23 +251,114 @@ class TestMainWindowTabInitialization:
         operations_group = batch_tag_tab.findChild(object, "groupBoxBatchOperations")
         assert operations_group is not None
 
-    def test_provider_batch_tab_structure(self, main_window_with_tabs):
-        """ジョブタブ（JobsTabWidget）が適切な構造を持つ (#874)"""
-        jobs_tab = main_window_with_tabs.jobs_tab
-        assert jobs_tab is not None
-        # タブ本体は JobsTabWidget、内部に ProviderBatchJobWidget を内包する
-        assert jobs_tab.provider_batch_job_widget.objectName() == "providerBatchJobWidget"
-        tab_widget = main_window_with_tabs.tabWidgetMainMode
-        assert tab_widget.widget(tab_widget.indexOf(jobs_tab)) is jobs_tab
+    def test_batch_jobs_panel_lives_in_run_details_dialog(self, main_window_with_tabs):
+        """旧ジョブタブ (BatchJobsPanel) は「内訳」パネルに載る (#874, #1682)"""
+        from lorairo.gui.widgets.annotation_run_details_dialog import AnnotationRunDetailsDialog
+
+        window = main_window_with_tabs
+        panel = window.batch_jobs_panel
+        assert panel is not None
+        # パネル本体は BatchJobsPanel、内部に ProviderBatchJobWidget を内包する
+        assert panel.provider_batch_job_widget.objectName() == "providerBatchJobWidget"
+        dialog = window.run_details_dialog
+        assert isinstance(dialog, AnnotationRunDetailsDialog)
+        assert dialog.isAncestorOf(panel)
+        assert window.tabWidgetMainMode.indexOf(panel) < 0
 
 
-class TestJobsTabSyncLedgerWiring:
-    """ADR 0066: Jobs タブと WorkerService 同期ジョブ台帳の配線テスト"""
+class TestAnnotationRunStatusBar:
+    """#1682: ステータスバーのアノテーション 1 行・中止・内訳の配線"""
+
+    def test_details_entry_is_reachable_before_any_run(self, main_window_with_tabs):
+        """#1682 Codex P1: 起動直後 (進捗受信前) でも「内訳」から Batch API ジョブ一覧を開ける。"""
+        from lorairo.gui.widgets.annotation_run_status_widget import AnnotationRunStatusWidget
+
+        window = main_window_with_tabs
+        widget = window.progress_state_service.annotation_status_widget
+        assert isinstance(widget, AnnotationRunStatusWidget)
+        assert window.statusBar().isAncestorOf(widget)
+        # 進捗の 1 行と「中止」は実行まで出さないが、「内訳」は常設する
+        assert not widget.isHidden()
+        assert not widget.details_button.isHidden()
+        assert widget.progress_widget.isHidden()
+        assert widget.cancel_button.isHidden()
+
+        widget.details_button.click()
+        assert window.run_details_dialog.isVisible()
+        assert window.run_details_dialog.isAncestorOf(window.batch_jobs_panel)
+        window.run_details_dialog.close()
+
+    def test_progress_updates_line_and_details_panel(self, main_window_with_tabs):
+        from lorairo.gui.workers.base import WorkerProgress
+        from lorairo.services.annotation_progress import (
+            AnnotationPhase,
+            AnnotationProgress,
+            ModelRunState,
+            ModelRunStatus,
+        )
+
+        window = main_window_with_tabs
+        progress = AnnotationProgress(
+            AnnotationPhase.RUNNING,
+            24,
+            2,
+            0.0,
+            model_states=(
+                ModelRunState("a", "wd-tagger", ModelRunStatus.COMPLETED),
+                ModelRunState("b", "gemini", ModelRunStatus.RUNNING),
+            ),
+        )
+        current_index = window.tabWidgetMainMode.currentIndex()
+
+        window.worker_service.worker_progress_updated.emit(
+            "annotation_1", WorkerProgress(0, "", annotation_progress=progress)
+        )
+
+        widget = window.progress_state_service.annotation_status_widget
+        assert not widget.isHidden()
+        assert widget.progress_widget.phase_label.text() == "アノテーション実行中: モデル 2 / 2 (gemini)"
+        assert widget.progress_widget.progress_bar.value() == 1
+        assert window.run_details_dialog.table_models.rowCount() == 2
+        # 実行中の表示でタブは移動しない
+        assert window.tabWidgetMainMode.currentIndex() == current_index
+
+    def test_cancel_button_routes_to_worker_service(self, main_window_with_tabs):
+        from lorairo.gui.workers.base import WorkerProgress
+        from lorairo.services.annotation_progress import AnnotationPhase, AnnotationProgress
+
+        window = main_window_with_tabs
+        cancel_mock = Mock(return_value=True)
+        window.worker_service.cancel_job = cancel_mock
+        progress = AnnotationProgress(AnnotationPhase.RUNNING, 3, 1, 0.0)
+        window.worker_service.worker_progress_updated.emit(
+            "annotation_cancel", WorkerProgress(0, "", annotation_progress=progress)
+        )
+
+        window.progress_state_service.annotation_status_widget.cancel_button.click()
+
+        cancel_mock.assert_called_once_with("annotation_cancel")
+        assert "中止" in window.statusBar().currentMessage()
+
+    def test_details_button_opens_run_details_dialog(self, main_window_with_tabs):
+        window = main_window_with_tabs
+        window.progress_state_service.annotation_status_widget.details_button.click()
+        assert window.run_details_dialog.isVisible()
+        window.run_details_dialog.close()
+
+    def test_details_panel_opens_error_list(self, main_window_with_tabs):
+        window = main_window_with_tabs
+        window.run_details_dialog.button_open_errors.click()
+        assert window.error_list_dialog.isVisible()
+        window.error_list_dialog.close()
+
+
+class TestBatchJobsPanelSyncLedgerWiring:
+    """ADR 0066: Batch API ジョブパネル (旧ジョブタブ) と WorkerService 同期ジョブ台帳の配線テスト"""
 
     def test_job_ledger_changed_refreshes_sync_jobs_table(self, main_window_with_tabs):
-        """job_ledger_changed シグナルで Jobs タブの同期ジョブテーブルが更新される"""
+        """job_ledger_changed シグナルで同期ジョブテーブルが更新される"""
         window = main_window_with_tabs
-        table = window.jobs_tab.provider_batch_job_widget.get_sync_jobs_widget().tableSyncJobs
+        table = window.batch_jobs_panel.provider_batch_job_widget.get_sync_jobs_widget().tableSyncJobs
         assert table.rowCount() == 0
 
         window.worker_service.job_ledger.register("annotation_wiring", "annotation", "アノテーション処理")
@@ -291,24 +370,24 @@ class TestJobsTabSyncLedgerWiring:
         assert table.cellWidget(0, 2).text() == "実行中"
 
     def test_sync_job_cancel_routes_to_worker_service(self, main_window_with_tabs):
-        """Jobs 行のキャンセル要求が WorkerService.cancel_job へ委譲される (ADR 0066 §4)"""
+        """同期ジョブ行のキャンセル要求が WorkerService.cancel_job へ委譲される (ADR 0066 §4)"""
         window = main_window_with_tabs
         cancel_mock = Mock(return_value=True)
         window.worker_service.cancel_job = cancel_mock
 
-        window.jobs_tab.provider_batch_job_widget.sync_job_cancel_requested.emit("annotation_busy")
+        window.batch_jobs_panel.provider_batch_job_widget.sync_job_cancel_requested.emit("annotation_busy")
 
         cancel_mock.assert_called_once_with("annotation_busy")
         assert "annotation_busy" in window.statusBar().currentMessage()
 
     def test_sync_job_started_shows_statusbar_notification(self, main_window_with_tabs):
-        """同期ジョブ開始時は statusbar 通知のみ (自動タブ遷移はしない、ADR 0066 §4)"""
+        """同期ジョブ開始時は statusbar 通知のみ (自動タブ遷移はしない、ADR 0066 §4 / #1682)"""
         window = main_window_with_tabs
         current_index = window.tabWidgetMainMode.currentIndex()
 
         window.worker_service.enhanced_annotation_started.emit("annotation_started")
 
-        assert "ジョブタブ" in window.statusBar().currentMessage()
+        assert "内訳" in window.statusBar().currentMessage()
         assert window.tabWidgetMainMode.currentIndex() == current_index
 
 
@@ -348,19 +427,9 @@ class TestTabSwitching:
 
         assert tab_widget.currentWidget() is window.tabWorkspace
 
-    def test_can_switch_to_provider_batch_tab(self, main_window_with_tabs, qtbot):
-        """ジョブタブ（Provider Batch）に切り替えられる"""
-        window = main_window_with_tabs
-        tab_widget = window.tabWidgetMainMode
-
-        tab_widget.setCurrentWidget(window.jobs_tab)
-        qtbot.wait(10)
-
-        assert tab_widget.currentWidget() is window.jobs_tab
-
     def test_provider_batch_is_monitor_only(self, main_window_with_tabs):
-        """ジョブタブは監視専用で、作成入口 (ステージング / モデルピッカー) を持たない (ADR 0076 §3)。"""
-        provider_widget = main_window_with_tabs.jobs_tab.provider_batch_job_widget
+        """Batch API ジョブパネルは監視専用で、作成入口 (ステージング / モデルピッカー) を持たない (ADR 0076 §3)。"""
+        provider_widget = main_window_with_tabs.batch_jobs_panel.provider_batch_job_widget
 
         assert not hasattr(provider_widget, "get_staging_widget")
         assert not hasattr(provider_widget, "get_model_selection_widget")
@@ -374,27 +443,21 @@ class TestTabSwitching:
         assert expected.issubset(sequences)
 
     def test_navigate_menu_action_switches_tab(self, main_window_with_tabs):
-        """移動メニューのアクション発火でメインタブが切り替わる。
-
-        Ctrl+N は操作プロトタイプ (wireframes.html NUM2KEY) の固定割当で、視覚 index
-        ではなくタブ識別子基準。番号がタブに固定されるため、Ctrl+2 は (視覚順では
-        末尾付近の) マップへ飛ぶ。
-        """
+        """移動メニューのアクション発火でメインタブが切り替わる (#1682: Ctrl+1..5 = 表示順)。"""
         window = main_window_with_tabs
         tab_widget = window.tabWidgetMainMode
         action_by_seq = {a.shortcut().toString(): a for a in window.menuNavigate.actions()}
 
-        # Ctrl+4 = ジョブ
-        action_by_seq["Ctrl+4"].trigger()
-        assert tab_widget.currentWidget() is window.jobs_tab
-
-        # Ctrl+2 = マップ (番号はタブに固定、視覚位置と非連動)
-        action_by_seq["Ctrl+2"].trigger()
-        assert tab_widget.currentWidget() is window.tabMap
-
-        # Ctrl+1 = 検索
-        action_by_seq["Ctrl+1"].trigger()
-        assert tab_widget.currentWidget() is window.tabWorkspace
+        expected = {
+            "Ctrl+1": window.tabWorkspace,
+            "Ctrl+2": window.tabBatchTag,
+            "Ctrl+3": window.tabExport,
+            "Ctrl+4": window.tabMap,
+            "Ctrl+5": window.cli_tab,
+        }
+        for sequence, tab in expected.items():
+            action_by_seq[sequence].trigger()
+            assert tab_widget.currentWidget() is tab
 
 
 class TestBatchTagWidgetIntegration:

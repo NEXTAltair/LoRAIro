@@ -16,7 +16,7 @@
     ならば error_records テーブルに該当 row は追加されない
     かつ model_statistics の "model-a" の error_count は 3 である
     かつ model_statistics の "model-b" の success_count は 3 である
-    かつ サマリーダイアログの model_errors に "model-a" のエラーが含まれる
+    かつ 実行結果の model_errors に "model-a" のエラーが含まれる
 
   シナリオ: L2 - モデルの lib 呼び出しが RuntimeError を raise
     前提 image-annotator-lib がモデル "model-b" の呼び出しで RuntimeError を raise する
@@ -37,4 +37,4 @@
     前提 image-annotator-lib が litellm_model_ids に含まれない model_id "unknown-model" を結果に混入させる
     もし AnnotationWorker を実行する
     ならば error_records テーブルに該当 row が追加され error_type は "integrity_violation" である
-    かつ サマリーダイアログの integrity_violation 専用セクションに該当エントリが表示される
+    かつ 実行結果の model_errors に integrity_violation の該当エントリが含まれる

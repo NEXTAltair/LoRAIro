@@ -179,7 +179,7 @@ class ProviderBatchJobWidget(QWidget):
 
         # 監視専用の明示 (ADR 0076 §3 / Phase 4c): 作成導線は Annotate タブ
         self.labelMonitorOnlyHint = QLabel(
-            "ここは監視専用台帳 — 新規バッチの作成は Annotate タブの「⇄ バッチAPIで送信」から (ADR 0076 §3)"
+            "ここは監視専用台帳 — 新規バッチの作成はアノテーションタブの「▶ Batch API 実行」から (ADR 0076 §3)"
         )
         self.labelMonitorOnlyHint.setObjectName("labelProviderBatchMonitorOnlyHint")
         self.labelMonitorOnlyHint.setWordWrap(True)
@@ -263,7 +263,7 @@ class ProviderBatchJobWidget(QWidget):
         title = QLabel("進行中の非同期バッチはありません")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title.setStyleSheet(f"QLabel {{ color: {theme.INK_SOFT}; font-weight: 600; border: none; }}")
-        sub = QLabel("Annotate で「⇄ バッチAPIで送信」すると、ここに追跡カードが並びます")
+        sub = QLabel("アノテーションタブで「▶ Batch API 実行」すると、ここに追跡カードが並びます")
         sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sub.setStyleSheet(
             f"QLabel {{ color: {theme.INK_MUTED}; font-size: {theme.FONT_SIZE_SMALL}px;"

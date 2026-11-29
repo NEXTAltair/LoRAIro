@@ -1,12 +1,12 @@
-"""JobsTabWidget の GUI テスト (Epic #867 / #874)。
+"""BatchJobsPanel (旧 JobsTabWidget) の GUI テスト (Epic #867 / #874、#1682 で「内訳」へ移設)。
 
-MainWindow から JobsTabWidget へ移送した責務 (ProviderBatchJobWidget の配置・DI 転送・
+MainWindow から BatchJobsPanel へ移送した責務 (ProviderBatchJobWidget の配置・DI 転送・
 WorkerService シグナルの self-wire・同期ジョブキャンセル・Batch API 結果インポートの
 ファイル選択/Dry-Run/結果ダイアログ・共有サービスへの Signal 委譲) を、実
-``JobsTabWidget`` インスタンス相手に検証する。
+``BatchJobsPanel`` インスタンス相手に検証する。
 
 内部の ``ProviderBatchJobWidget`` は service container を要求し構築が重いため、本
-単体テストでは軽量 fake へ差し替え、JobsTabWidget 自身の配線・委譲ロジックに集中する。
+単体テストでは軽量 fake へ差し替え、BatchJobsPanel 自身の配線・委譲ロジックに集中する。
 ProviderBatchJobWidget 自体の振る舞いは ``tests/unit/gui/widgets/test_provider_batch_job_widget.py``
 でカバーされる。
 """
@@ -20,8 +20,8 @@ import pytest
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QWidget
 
-import lorairo.gui.tab.jobs_tab as jobs_tab_module
-from lorairo.gui.tab.jobs_tab import JobsTabWidget
+import lorairo.gui.widgets.batch_jobs_panel as jobs_tab_module
+from lorairo.gui.widgets.batch_jobs_panel import BatchJobsPanel
 from lorairo.services.batch_import_service import BatchImportResult
 
 
@@ -55,7 +55,7 @@ class _FakeProviderBatchJobWidget(QWidget):
 
 @pytest.fixture(autouse=True)
 def _stub_provider_batch_widget(monkeypatch):
-    """JobsTabWidget が生成する ProviderBatchJobWidget を fake に差替える。"""
+    """BatchJobsPanel が生成する ProviderBatchJobWidget を fake に差替える。"""
     monkeypatch.setattr(jobs_tab_module, "ProviderBatchJobWidget", _FakeProviderBatchJobWidget)
 
 
@@ -74,9 +74,9 @@ def worker_service() -> MagicMock:
 
 
 @pytest.fixture
-def tab(qtbot, service_container: Mock, worker_service: MagicMock) -> JobsTabWidget:
-    """実 JobsTabWidget を生成して返す (内部 widget は fake)。"""
-    widget = JobsTabWidget(
+def tab(qtbot, service_container: Mock, worker_service: MagicMock) -> BatchJobsPanel:
+    """実 BatchJobsPanel を生成して返す (内部 widget は fake)。"""
+    widget = BatchJobsPanel(
         service_container=service_container,
         db_manager=Mock(),
         worker_service=worker_service,
@@ -89,14 +89,14 @@ def tab(qtbot, service_container: Mock, worker_service: MagicMock) -> JobsTabWid
 
 
 @pytest.mark.gui
-def test_tab_embeds_provider_batch_widget(tab: JobsTabWidget) -> None:
+def test_tab_embeds_provider_batch_widget(tab: BatchJobsPanel) -> None:
     """内部の ProviderBatchJobWidget を fake で内包する。"""
     assert isinstance(tab.provider_batch_job_widget, _FakeProviderBatchJobWidget)
 
 
 @pytest.mark.gui
 def test_di_forwarded_to_inner_widget(
-    tab: JobsTabWidget,
+    tab: BatchJobsPanel,
     service_container: Mock,
 ) -> None:
     """job_ledger と監視用 service 依存を内部 widget へ転送する (ADR 0076 §3)。
@@ -112,7 +112,7 @@ def test_di_forwarded_to_inner_widget(
 
 
 @pytest.mark.gui
-def test_worker_signals_self_wired(tab: JobsTabWidget, worker_service: MagicMock) -> None:
+def test_worker_signals_self_wired(tab: BatchJobsPanel, worker_service: MagicMock) -> None:
     """job_ledger_changed / batch_import_* を自身で接続する。"""
     worker_service.job_ledger_changed.connect.assert_called_once_with(
         tab.provider_batch_job_widget.refresh_sync_jobs
@@ -125,7 +125,7 @@ def test_worker_signals_self_wired(tab: JobsTabWidget, worker_service: MagicMock
 @pytest.mark.gui
 def test_construction_safe_without_worker_service(qtbot, service_container: Mock) -> None:
     """worker_service が None でも例外なく構築でき、refresh() も安全。"""
-    widget = JobsTabWidget(
+    widget = BatchJobsPanel(
         service_container=service_container,
         db_manager=Mock(),
         worker_service=None,
@@ -139,7 +139,7 @@ def test_construction_safe_without_worker_service(qtbot, service_container: Mock
 
 
 @pytest.mark.gui
-def test_refresh_delegates_to_inner_widget(tab: JobsTabWidget) -> None:
+def test_refresh_delegates_to_inner_widget(tab: BatchJobsPanel) -> None:
     """refresh() は内部 widget の refresh_jobs を呼ぶ。"""
     before = tab.provider_batch_job_widget.refresh_jobs_calls
     tab.refresh()
@@ -148,7 +148,7 @@ def test_refresh_delegates_to_inner_widget(tab: JobsTabWidget) -> None:
 
 @pytest.mark.gui
 def test_sync_job_cancel_calls_worker_and_emits_status(
-    tab: JobsTabWidget, worker_service: MagicMock, qtbot
+    tab: BatchJobsPanel, worker_service: MagicMock, qtbot
 ) -> None:
     """同期ジョブキャンセルは worker.cancel_job を呼び status_message_requested を emit する。"""
     with qtbot.waitSignal(tab.status_message_requested, timeout=1000) as blocker:
@@ -159,7 +159,7 @@ def test_sync_job_cancel_calls_worker_and_emits_status(
 
 @pytest.mark.gui
 def test_sync_job_cancel_failure_does_not_emit_status(
-    tab: JobsTabWidget, worker_service: MagicMock
+    tab: BatchJobsPanel, worker_service: MagicMock
 ) -> None:
     """cancel_job が False を返したら status_message は emit しない。"""
     worker_service.cancel_job.return_value = False
@@ -171,7 +171,7 @@ def test_sync_job_cancel_failure_does_not_emit_status(
 
 @pytest.mark.gui
 def test_dataset_import_cancel_shows_unsupported_notice(
-    tab: JobsTabWidget, worker_service: MagicMock
+    tab: BatchJobsPanel, worker_service: MagicMock
 ) -> None:
     """#1564: dataset_import_* ジョブで cancel_job が False の場合は途中キャンセル非対応を通知する。"""
     worker_service.cancel_job.return_value = False
@@ -185,7 +185,7 @@ def test_dataset_import_cancel_shows_unsupported_notice(
 
 
 @pytest.mark.gui
-def test_batch_import_error_relays_signal(tab: JobsTabWidget, qtbot) -> None:
+def test_batch_import_error_relays_signal(tab: BatchJobsPanel, qtbot) -> None:
     """batch import エラーは batch_import_error_occurred として MainWindow へ委譲する。"""
     with qtbot.waitSignal(tab.batch_import_error_occurred, timeout=1000) as blocker:
         tab._on_batch_import_error("インポート失敗")
@@ -193,7 +193,7 @@ def test_batch_import_error_relays_signal(tab: JobsTabWidget, qtbot) -> None:
 
 
 @pytest.mark.gui
-def test_batch_import_canceled_relays_signal(tab: JobsTabWidget, qtbot) -> None:
+def test_batch_import_canceled_relays_signal(tab: BatchJobsPanel, qtbot) -> None:
     """batch import キャンセルは batch_import_canceled として MainWindow へ委譲する。"""
     with qtbot.waitSignal(tab.batch_import_canceled, timeout=1000) as blocker:
         tab._on_batch_import_canceled("worker-9")
@@ -202,11 +202,11 @@ def test_batch_import_canceled_relays_signal(tab: JobsTabWidget, qtbot) -> None:
 
 @pytest.mark.gui
 def test_batch_import_finished_shows_dialog_and_emits_status(
-    tab: JobsTabWidget, qtbot, monkeypatch
+    tab: BatchJobsPanel, qtbot, monkeypatch
 ) -> None:
     """完了ハンドラは結果ダイアログを表示し status_message_requested を emit する。"""
     # モーダルダイアログをブロックせずに閉じる
-    monkeypatch.setattr("lorairo.gui.tab.jobs_tab.QDialog.exec", lambda self: 0)
+    monkeypatch.setattr("lorairo.gui.widgets.batch_jobs_panel.QDialog.exec", lambda self: 0)
     result = BatchImportResult(total_records=3, parsed_ok=3, matched=2, unmatched=1, saved=2)
     with qtbot.waitSignal(tab.status_message_requested, timeout=1000) as blocker:
         tab._on_batch_import_finished(result)
@@ -214,7 +214,7 @@ def test_batch_import_finished_shows_dialog_and_emits_status(
 
 
 @pytest.mark.gui
-def test_batch_import_finished_ignores_wrong_type(tab: JobsTabWidget) -> None:
+def test_batch_import_finished_ignores_wrong_type(tab: BatchJobsPanel) -> None:
     """BatchImportResult 以外は無視する (status は emit しない)。"""
     received: list[str] = []
     tab.status_message_requested.connect(lambda msg, t: received.append(msg))
@@ -228,14 +228,14 @@ def test_batch_import_finished_ignores_wrong_type(tab: JobsTabWidget) -> None:
 @pytest.mark.gui
 def test_start_batch_import_no_worker_service_warns(qtbot, service_container: Mock, monkeypatch) -> None:
     """worker_service 未初期化なら警告を出して何もしない。"""
-    widget = JobsTabWidget(
+    widget = BatchJobsPanel(
         service_container=service_container,
         db_manager=Mock(),
         worker_service=None,
     )
     qtbot.addWidget(widget)
     warn_mock = Mock()
-    monkeypatch.setattr("lorairo.gui.tab.jobs_tab.show_warning", warn_mock)
+    monkeypatch.setattr("lorairo.gui.widgets.batch_jobs_panel.show_warning", warn_mock)
     widget.start_batch_import()
     warn_mock.assert_called_once()
     args, kwargs = warn_mock.call_args
@@ -245,18 +245,20 @@ def test_start_batch_import_no_worker_service_warns(qtbot, service_container: Mo
 
 @pytest.mark.gui
 def test_start_batch_import_dry_run_starts_worker(
-    tab: JobsTabWidget, worker_service: MagicMock, monkeypatch
+    tab: BatchJobsPanel, worker_service: MagicMock, monkeypatch
 ) -> None:
     """ファイル選択 → Dry-Run 選択で worker.start_batch_import(dry_run=True) を呼ぶ。"""
     monkeypatch.setattr(
-        "lorairo.gui.tab.jobs_tab.QFileDialog.getOpenFileNames",
+        "lorairo.gui.widgets.batch_jobs_panel.QFileDialog.getOpenFileNames",
         lambda *a, **k: (["/tmp/a.jsonl"], ""),
     )
     dry_run_btn = object()
     fake_box = MagicMock()
     fake_box.addButton.side_effect = [dry_run_btn, object(), object()]
     fake_box.clickedButton.return_value = dry_run_btn
-    monkeypatch.setattr("lorairo.gui.tab.jobs_tab.QMessageBox", MagicMock(return_value=fake_box))
+    monkeypatch.setattr(
+        "lorairo.gui.widgets.batch_jobs_panel.QMessageBox", MagicMock(return_value=fake_box)
+    )
 
     tab.start_batch_import()
 
@@ -265,12 +267,23 @@ def test_start_batch_import_dry_run_starts_worker(
 
 @pytest.mark.gui
 def test_start_batch_import_canceled_file_dialog_noop(
-    tab: JobsTabWidget, worker_service: MagicMock, monkeypatch
+    tab: BatchJobsPanel, worker_service: MagicMock, monkeypatch
 ) -> None:
     """ファイル未選択なら worker を起動しない。"""
     monkeypatch.setattr(
-        "lorairo.gui.tab.jobs_tab.QFileDialog.getOpenFileNames",
+        "lorairo.gui.widgets.batch_jobs_panel.QFileDialog.getOpenFileNames",
         lambda *a, **k: ([], ""),
     )
     tab.start_batch_import()
     worker_service.start_batch_import.assert_not_called()
+
+
+@pytest.mark.gui
+def test_import_button_opens_batch_import_file_dialog(tab: BatchJobsPanel, monkeypatch) -> None:
+    """#1682: パネルの「Batch API 結果ファイルを取り込む…」は File メニューと同じ取り込みを開始する。"""
+    file_dialog = Mock(return_value=([], ""))
+    monkeypatch.setattr("lorairo.gui.widgets.batch_jobs_panel.QFileDialog.getOpenFileNames", file_dialog)
+
+    tab.button_import_batch_results.click()
+
+    file_dialog.assert_called_once()

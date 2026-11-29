@@ -4,11 +4,8 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
 
-from PySide6.QtWidgets import QTableWidget
 from pytest_bdd import given, parsers, scenarios, then, when
-from pytestqt.qtbot import QtBot
 
-from lorairo.gui.widgets.annotation_summary_dialog import AnnotationSummaryDialog
 from lorairo.gui.workers.annotation_worker import AnnotationExecutionResult, AnnotationWorker
 
 _FEATURE_FILE = Path(__file__).parent.parent / "features" / "annotation_worker_failure_propagation.feature"
@@ -184,7 +181,7 @@ def then_success_count_equals(worker_ctx: dict[str, object], model: str, count: 
     assert result.model_statistics[model].success_count == count
 
 
-@then(parsers.parse('サマリーダイアログの model_errors に "{model}" のエラーが含まれる'))
+@then(parsers.parse('実行結果の model_errors に "{model}" のエラーが含まれる'))
 def then_summary_includes_model_error(worker_ctx: dict[str, object], model: str) -> None:
     result = worker_ctx["result"]
     assert isinstance(result, AnnotationExecutionResult)
@@ -240,16 +237,11 @@ def then_integrity_violation_recorded(worker_ctx: dict[str, object], expected: s
     )
 
 
-@then("サマリーダイアログの integrity_violation 専用セクションに該当エントリが表示される")
-def then_integrity_violation_displayed(worker_ctx: dict[str, object], qtbot: QtBot) -> None:
+@then("実行結果の model_errors に integrity_violation の該当エントリが含まれる")
+def then_integrity_violation_in_result(worker_ctx: dict[str, object]) -> None:
+    """#1682: 完了サマリーダイアログは廃止。違反は error_records (エラー一覧ダイアログ) と実行結果に残る。"""
     result = worker_ctx["result"]
     assert isinstance(result, AnnotationExecutionResult)
-    dialog = AnnotationSummaryDialog(result)
-    qtbot.addWidget(dialog)
-
-    table = dialog.findChild(QTableWidget, "integrityViolationTable")
-    assert table is not None
-    assert table.rowCount() >= 1
-    model_item = table.item(0, 1)
-    assert model_item is not None
-    assert model_item.text() == "unknown-model"
+    violations = [error for error in result.model_errors if error.error_type == "integrity_violation"]
+    assert violations
+    assert violations[0].model_name == "unknown-model"
