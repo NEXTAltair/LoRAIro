@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import ClassVar
 from unittest.mock import Mock
 
 import pytest
@@ -1179,3 +1180,221 @@ def test_export_uses_configured_export_directory_as_initial_dir(
 
     assert len(captured_args) == 1
     assert captured_args[0][2] == str(configured_dir)
+
+
+# ------------------------------------------------------------------
+# 一括タグ追加・スコープ別 reject・キャプション直接/一括編集 (#1685)
+# ------------------------------------------------------------------
+
+
+class _FakeWriteService:
+    """ImageDBWriteService の代わりに呼び出しを記録する書き込みサービス。"""
+
+    calls: ClassVar[list[tuple[str, tuple[object, ...]]]] = []
+    add_ok: ClassVar[bool] = True
+
+    def __init__(self, _db_manager: object) -> None:
+        pass
+
+    def add_tag_batch(self, image_ids: list[int], tag: str) -> bool:
+        _FakeWriteService.calls.append(("add_tag_batch", (list(image_ids), tag)))
+        return _FakeWriteService.add_ok
+
+    def update_caption(self, image_id: int, caption: str) -> bool:
+        _FakeWriteService.calls.append(("update_caption", (image_id, caption)))
+        return True
+
+    def edit_caption(self, image_id: int, caption_id: int, text: str, *, expected_text: str) -> bool:
+        _FakeWriteService.calls.append(("edit_caption", (image_id, caption_id, text, expected_text)))
+        return True
+
+
+@pytest.fixture
+def db_tab(
+    qtbot, monkeypatch: pytest.MonkeyPatch, service_container: Mock, staging_manager: StagingStateManager
+) -> ExportTabWidget:
+    """db_manager 付きでステージング [1, 2, 3] を表示したタブ (書き込みは _FakeWriteService)。"""
+    captions = {
+        1: [{"id": 11, "caption": "a girl", "is_edited_manually": False, "rejected_at": None}],
+        2: [],
+        3: [],
+    }
+    db_manager = Mock()
+    db_manager.get_images_metadata_batch.side_effect = lambda ids: [
+        {"id": iid, "stored_image_path": f"/orig/{iid}.png", "captions": captions.get(iid, [])}
+        for iid in ids
+    ]
+    db_manager.get_low_res_image_paths_batch.return_value = {}
+    db_manager.soft_reject_tag_batch.return_value = 1
+    _FakeWriteService.calls = []
+    _FakeWriteService.add_ok = True
+    monkeypatch.setattr("lorairo.gui.tab.export_tab.ImageDBWriteService", _FakeWriteService)
+    tab = ExportTabWidget(
+        service_container=service_container,
+        db_manager=db_manager,
+        staging_state_manager=staging_manager,
+    )
+    qtbot.addWidget(tab)
+    tab._staging_tag_panel.load_tags = Mock()
+    tab._thumbnail_selector.load_thumbnails_from_paths = Mock()
+    tab._aggregation_service = Mock()
+    tab._aggregation_service.images_with_tag.return_value = [2, 3]
+    tab._dataset_state_manager.refresh_images = Mock()
+    tab._image_ids = [1, 2, 3]
+    tab._populate([1, 2, 3])
+    return tab
+
+
+@pytest.mark.gui
+def test_export_tab_enables_inline_caption_editor(db_tab: ExportTabWidget) -> None:
+    """右ペインにキャプション直接編集欄が差し込まれること (モーダル不要)。"""
+    assert db_tab.selected_image_details_widget.inline_caption_editor is not None
+
+
+@pytest.mark.gui
+def test_caption_batch_bar_toggles(qtbot, db_tab: ExportTabWidget) -> None:
+    """キャプション一括編集バーは既定で閉じ、トグルで開くこと (縦幅を編集領域へ譲る)。"""
+    db_tab.show()
+    qtbot.waitExposed(db_tab)
+    assert not db_tab._caption_batch_bar.isVisible()
+    db_tab._caption_batch_toggle.click()
+    assert db_tab._caption_batch_bar.isVisible()
+
+
+@pytest.mark.gui
+@pytest.mark.parametrize(
+    ("scope", "expected_ids"),
+    [("all", [1, 2, 3]), ("filtered", [2, 3]), ("selected", [3, 1])],
+)
+def test_db_add_tags_applies_to_scope(db_tab: ExportTabWidget, scope: str, expected_ids: list[int]) -> None:
+    """一括タグ追加は適用先スコープの画像へタグごとに add_tag_batch し、集計とキャッシュを更新する。"""
+    db_tab._on_filter_tag_changed("smile")  # 絞り込み結果 = [2, 3]
+    db_tab._dataset_state_manager._selected_image_ids = [3, 1]
+    db_tab._on_db_add_tags(["blue sky", "smile"], scope)
+
+    expected_order = [iid for iid in [1, 2, 3] if iid in expected_ids]
+    assert _FakeWriteService.calls == [
+        ("add_tag_batch", (expected_order, "blue sky")),
+        ("add_tag_batch", (expected_order, "smile")),
+    ]
+    db_tab._dataset_state_manager.refresh_images.assert_called_with(expected_order)
+    # 絞り込みは維持される
+    assert db_tab._active_filter_tag == "smile"
+
+
+@pytest.mark.gui
+def test_db_add_tags_warns_without_targets_and_on_failure(
+    monkeypatch: pytest.MonkeyPatch, db_tab: ExportTabWidget
+) -> None:
+    warned: list[str] = []
+    monkeypatch.setattr("lorairo.gui.tab.export_tab.show_warning", lambda _p, _t, msg: warned.append(msg))
+    db_tab._dataset_state_manager._selected_image_ids = []
+    db_tab._dataset_state_manager.clear_current_image()
+    db_tab._on_db_add_tags(["x"], "selected")
+    assert _FakeWriteService.calls == []
+    assert warned == ["適用先の画像がありません。"]
+
+    _FakeWriteService.add_ok = False
+    db_tab._on_db_add_tags(["x"], "all")
+    assert "x" in warned[-1]
+
+
+@pytest.mark.gui
+def test_panel_batch_add_signal_reaches_tab(db_tab: ExportTabWidget) -> None:
+    """左ペインの一括追加ボタンから DB 書き込みまで配線されていること。"""
+    panel = db_tab.staging_tag_panel
+    panel._batch_tag_edit.setText("smile")
+    panel._batch_add_btn.click()
+    assert _FakeWriteService.calls == [("add_tag_batch", ([1, 2, 3], "smile"))]
+
+
+@pytest.mark.gui
+def test_db_reject_uses_panel_scope(monkeypatch: pytest.MonkeyPatch, db_tab: ExportTabWidget) -> None:
+    """reject(DB) は左ペインの適用先スコープ (ここでは絞り込み結果) の画像だけに適用されること。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    messages: list[str] = []
+
+    def fake_question(_parent, _title, text, *_args, **_kwargs):
+        messages.append(text)
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", fake_question)
+    db_tab._on_filter_tag_changed("smile")
+    db_tab.staging_tag_panel.set_db_target_scope("filtered")
+    db_tab._on_db_reject_everywhere("smile")
+
+    db_tab._db_manager.soft_reject_tag_batch.assert_called_once_with([2, 3], "smile")
+    assert "絞り込み結果の 2 枚" in messages[0]
+
+
+@pytest.mark.gui
+def test_caption_batch_apply_writes_and_reports(
+    monkeypatch: pytest.MonkeyPatch, db_tab: ExportTabWidget
+) -> None:
+    """未設定への設定: 確認後、未設定画像だけ新規作成し、結果件数を通知すること。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    infos: list[str] = []
+    monkeypatch.setattr(
+        "lorairo.gui.tab.export_tab.show_information", lambda _p, _t, msg: infos.append(msg)
+    )
+
+    db_tab._on_caption_batch_apply("set_if_empty", "default caption", "", "all")
+
+    assert _FakeWriteService.calls == [
+        ("update_caption", (2, "default caption")),
+        ("update_caption", (3, "default caption")),
+    ]
+    assert infos == ["更新: 2 枚 / 変更なし: 1 枚 / 失敗: 0 枚"]
+    db_tab._dataset_state_manager.refresh_images.assert_called_with([2, 3])
+
+
+@pytest.mark.gui
+def test_caption_batch_apply_edits_existing_row(
+    monkeypatch: pytest.MonkeyPatch, db_tab: ExportTabWidget
+) -> None:
+    """末尾追記: 既存のエクスポート用キャプション行を edit_caption で書き換えること。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr("lorairo.gui.tab.export_tab.show_information", lambda *a, **k: None)
+    db_tab._dataset_state_manager._selected_image_ids = [1]
+
+    db_tab._caption_batch_bar.set_mode("append")
+    db_tab._caption_batch_bar.set_inputs("smiling.")
+    db_tab._caption_batch_bar._apply_btn.click()
+
+    assert _FakeWriteService.calls == [("edit_caption", (1, 11, "a girl smiling.", "a girl"))]
+
+
+@pytest.mark.gui
+def test_caption_batch_apply_cancel_does_not_write(
+    monkeypatch: pytest.MonkeyPatch, db_tab: ExportTabWidget
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
+    db_tab._on_caption_batch_apply("append", "x", "", "all")
+    assert _FakeWriteService.calls == []
+
+
+@pytest.mark.gui
+def test_scope_counts_reflect_selection(db_tab: ExportTabWidget) -> None:
+    """選択変化で左ペインとキャプション一括編集の「選択中」件数が更新されること。"""
+    db_tab._dataset_state_manager.set_selected_images([2, 3])
+    assert db_tab.staging_tag_panel._db_scope_combo.itemText(2) == "選択中の画像 (2 枚)"
+    assert db_tab._caption_batch_bar._scope_combo.itemText(0) == "選択中の画像 (2 枚)"
+
+
+@pytest.mark.gui
+def test_on_tag_db_ready_wires_panel_translation(db_tab: ExportTabWidget) -> None:
+    """tag DB 準備完了後に左ペインへ翻訳リーダーが渡ること。"""
+    reader = Mock()
+    reader.get_tag_languages.return_value = ["ja"]
+    db_tab._service_container.db_manager.annotation_repo.peek_merged_reader.return_value = reader
+    db_tab._selected_image_details_widget.set_merged_reader = Mock()
+    db_tab.on_tag_db_ready()
+    assert db_tab.staging_tag_panel._reader is reader
+    assert db_tab.staging_tag_panel._language_combo.isEnabled()

@@ -165,3 +165,44 @@ class StagingTagAggregationService:
                     if row.image_id is not None
                 )
         return all_rows
+
+    def tag_ids_by_tag(self, image_ids: list[int]) -> dict[str, int]:
+        """指定画像の有効タグについて、タグ文字列 → 外部タグ DB の tag_id を返す (#1685)。
+
+        左ペインの翻訳表示 (言語ドロップボックス) が tag DB の翻訳を引くために使う。
+        同じタグ文字列に複数の tag_id がある場合は最初に見つかったものを採用する。
+        tag_id 未解決 (NULL) の行は含めない。
+
+        Args:
+            image_ids: 対象画像 ID のリスト。
+
+        Returns:
+            ``{tag: tag_id}`` の辞書。
+
+        Raises:
+            SQLAlchemyError: DB 操作に失敗した場合は呼び出し元に伝播させる。
+        """
+        if not image_ids:
+            return {}
+        from sqlalchemy import select
+
+        from lorairo.database.schema import Tag
+
+        result: dict[str, int] = {}
+        session = self._db.image_repo.get_session()
+        with session:
+            for i in range(0, len(image_ids), _CHUNK_SIZE):
+                chunk = image_ids[i : i + _CHUNK_SIZE]
+                chunk_rows = session.execute(
+                    select(Tag.tag, Tag.tag_id)
+                    .where(
+                        Tag.image_id.in_(chunk),
+                        Tag.rejected_at.is_(None),
+                        Tag.tag_id.is_not(None),
+                    )
+                    .distinct()
+                ).all()
+                for row in chunk_rows:
+                    if row.tag_id is not None and row.tag not in result:
+                        result[row.tag] = int(row.tag_id)
+        return result

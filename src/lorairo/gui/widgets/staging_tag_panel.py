@@ -10,6 +10,8 @@ StagingTagAggregationService を消費してタグ×件数を一覧表示し、
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from genai_tag_db_tools.utils.cleanup_str import TagCleaner
 from loguru import logger
 from PySide6.QtCore import Qt, Signal, Slot
@@ -25,11 +27,22 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from sqlalchemy.exc import SQLAlchemyError
 
 from lorairo.gui import theme
+from lorairo.gui.widgets.batch_tag_add_widget import split_tag_input
 from lorairo.gui.widgets.tag_suggestion import TagSuggestionWidget
 from lorairo.services.staging_tag_aggregation import StagingTagAggregationService, TagCount
 from lorairo.services.tag_suggestion_service import TagSuggestionService
+from lorairo.utils.language_keys import (
+    canonical_language_key,
+    dedupe_languages_by_family,
+    language_alias_keys,
+    translation_for_language,
+)
+
+if TYPE_CHECKING:
+    from genai_tag_db_tools.db.repository import MergedTagReader
 
 # ------------------------------------------------------------------
 # ソートモード定数
@@ -39,6 +52,30 @@ _SORT_NAME = 1
 _SORT_MANUAL_ONLY = 2
 
 _SORT_LABELS: list[str] = ["件数順", "名前順", "手動のみ"]
+
+# 翻訳表示の原文 (英語) を表す言語キー。TagPanelWidget と同じく english を先頭に置く。
+_ORIGINAL_LANGUAGE = "english"
+
+# DB 一括操作 (タグ追加 / reject) の適用先 (値, 表示ラベル) (#1685)。
+# 既定は従来の reject(DB) と同じ全ステージング。
+DB_SCOPE_SELECTED = "selected"
+DB_SCOPE_FILTERED = "filtered"
+DB_SCOPE_ALL = "all"
+_DB_SCOPE_CHOICES: list[tuple[str, str]] = [
+    (DB_SCOPE_ALL, "全ステージング"),
+    (DB_SCOPE_FILTERED, "絞り込み結果"),
+    (DB_SCOPE_SELECTED, "選択中の画像"),
+]
+
+
+def _language_label(language: str) -> str:
+    """言語コンボの表示ラベルを返す (日本語 / 原文は分かりやすい名前にする)。"""
+    canonical = canonical_language_key(language)
+    if canonical == "en":
+        return "原文 (en)"
+    if canonical == "ja":
+        return "日本語 (ja)"
+    return language
 
 
 class StagingTagPanel(QWidget):
@@ -57,6 +94,8 @@ class StagingTagPanel(QWidget):
         overlay_exclude_requested: ⊘ 出力除外ボタンクリックでタグ文字列を emit（橙）。
         overlay_replace_requested: ⇄ 置換確定でタグペア (from_tag, to_tag) を emit（橙）。
         db_reject_everywhere_requested: ✎ reject(DB) ボタンクリックでタグ文字列を emit（青）。
+            適用先は ``db_target_scope()`` が返すスコープ (#1685)。
+        db_add_tags_requested: 一括タグ追加で (正規化済みタグ list, スコープ str) を emit（青）。
     """
 
     # 公開シグナル契約（#949 が配線）
@@ -64,6 +103,7 @@ class StagingTagPanel(QWidget):
     overlay_exclude_requested = Signal(str)
     overlay_replace_requested = Signal(str, str)
     db_reject_everywhere_requested = Signal(str)
+    db_add_tags_requested = Signal(list, str)  # (tags, scope)
 
     def __init__(
         self,
@@ -88,6 +128,11 @@ class StagingTagPanel(QWidget):
         self._displayed_tags: list[TagCount] = []
         # 現在アクティブな絞り込みタグ
         self._active_filter_tag: str | None = None
+        # 翻訳表示 (#1685): tag DB リーダー・タグ文字列→tag_id・tag_id→{言語: 翻訳}。
+        self._reader: MergedTagReader | None = None
+        self._tag_ids: dict[str, int] = {}
+        self._tag_ids_stale = True
+        self._translations: dict[int, dict[str, str]] = {}
 
         self._setup_ui()
         self._connect_signals()
@@ -113,6 +158,19 @@ class StagingTagPanel(QWidget):
         )
         header.addWidget(title_label, 1)
 
+        # 翻訳表示の言語切替 (#1685、TagPanelWidget と同じく原文 english を先頭に置く)。
+        self._language_combo = QComboBox()
+        self._language_combo.setObjectName("tagLanguageCombo")
+        self._language_combo.addItem(_language_label(_ORIGINAL_LANGUAGE), _ORIGINAL_LANGUAGE)
+        self._language_combo.setEnabled(False)
+        self._language_combo.setToolTip("タグの表示言語を切り替える（タグ DB の準備後に選べます）")
+        self._language_combo.setStyleSheet(
+            f"QComboBox {{ border: 1px solid {theme.LINE}; border-radius: {theme.RADIUS}px;"
+            f" padding: 2px 6px; background: {theme.CARD}; color: {theme.INK};"
+            f" font-size: {theme.FONT_SIZE_SMALL}px; }}"
+        )
+        header.addWidget(self._language_combo)
+
         self._reset_btn = QPushButton("全 N 枚に戻す")
         self._reset_btn.setObjectName("resetFilterBtn")
         self._reset_btn.setToolTip("タグ絞り込みを解除して全ステージング画像を表示する")
@@ -125,6 +183,7 @@ class StagingTagPanel(QWidget):
         )
         header.addWidget(self._reset_btn)
         root.addLayout(header)
+        root.addWidget(self._build_batch_area())
 
         # 検索 + ソート行
         ctrl_row = QHBoxLayout()
@@ -213,7 +272,9 @@ class StagingTagPanel(QWidget):
         # ✎ reject(DB)（青 = DB 永続）
         self._db_reject_btn = QPushButton("✎ reject(DB)")
         self._db_reject_btn.setObjectName("dbRejectBtn")
-        self._db_reject_btn.setToolTip("選択タグを全画像で DB 永続 reject する（取り消し不可）")
+        self._db_reject_btn.setToolTip(
+            "選択タグを「DB 一括操作の適用先」の画像で DB 永続 reject する（取り消し不可）"
+        )
         self._db_reject_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._db_reject_btn.setStyleSheet(
             f"QPushButton {{ background: {theme.INFO_SOFT}; color: {theme.INFO};"
@@ -263,6 +324,65 @@ class StagingTagPanel(QWidget):
 
         root.addWidget(self._action_bar)
 
+    def _build_batch_area(self) -> QWidget:
+        """DB 一括操作 (タグ追加) と適用先スコープの領域を構築する (#1685、青=DB 永続)。"""
+        area = QWidget()
+        area.setObjectName("batchTagArea")
+        area.setStyleSheet(
+            f"QWidget#batchTagArea {{ background: {theme.INFO_SOFT};"
+            f" border: 1px solid {theme.INFO_BORDER}; border-radius: {theme.RADIUS}px; }}"
+        )
+        layout = QVBoxLayout(area)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+
+        scope_row = QHBoxLayout()
+        scope_row.setSpacing(6)
+        scope_label = QLabel("DB 一括操作の適用先")
+        scope_label.setStyleSheet(
+            f"color: {theme.INFO}; font-size: {theme.FONT_SIZE_SMALL}px;"
+            f" font-weight: {theme.FONT_WEIGHT_SEMIBOLD};"
+        )
+        scope_row.addWidget(scope_label, 1)
+        self._db_scope_combo = QComboBox()
+        self._db_scope_combo.setObjectName("dbScopeCombo")
+        for value, label in _DB_SCOPE_CHOICES:
+            self._db_scope_combo.addItem(label, value)
+        self._db_scope_combo.setToolTip("一括タグ追加と reject(DB) を適用する画像の範囲")
+        scope_row.addWidget(self._db_scope_combo)
+        layout.addLayout(scope_row)
+
+        add_row = QHBoxLayout()
+        add_row.setSpacing(4)
+        self._batch_tag_edit = QLineEdit()
+        self._batch_tag_edit.setObjectName("batchTagEdit")
+        self._batch_tag_edit.setPlaceholderText("一括追加するタグ（カンマ区切り・日本語入力で候補）…")
+        self._batch_tag_edit.setStyleSheet(
+            f"QLineEdit {{ border: 1px solid {theme.INFO_BORDER}; border-radius: {theme.RADIUS}px;"
+            f" padding: 3px 6px; background: {theme.CARD}; color: {theme.INK};"
+            f" font-size: {theme.FONT_SIZE_SMALL}px; }}"
+        )
+        add_row.addWidget(self._batch_tag_edit, 1)
+        # 日本語入力からの翻訳補完 (共通部品 TagSuggestionWidget、カンマ区切り複数タグ)。
+        self._batch_tag_suggestion = TagSuggestionWidget(self)
+        self._batch_tag_suggestion.attach_line_edit(
+            self._batch_tag_edit, multi_tag=True, connect_text_edited=True
+        )
+
+        self._batch_add_btn = QPushButton("一括追加(DB)")
+        self._batch_add_btn.setObjectName("batchAddTagBtn")
+        self._batch_add_btn.setToolTip("入力したタグを適用先の画像へ DB 保存で追加する")
+        self._batch_add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._batch_add_btn.setStyleSheet(
+            f"QPushButton {{ background: {theme.INFO_SOFT}; color: {theme.INFO};"
+            f" border: 1px solid {theme.INFO_BORDER}; border-radius: {theme.RADIUS}px;"
+            f" padding: 3px 8px; font-size: {theme.FONT_SIZE_SMALL}px; }}"
+            f" QPushButton:hover {{ background: {theme.INFO}; color: {theme.TEXT_ON_ACCENT}; }}"
+        )
+        add_row.addWidget(self._batch_add_btn)
+        layout.addLayout(add_row)
+        return area
+
     def _connect_signals(self) -> None:
         """内部シグナルを接続する。"""
         self._search_edit.textChanged.connect(self._on_search_changed)
@@ -276,6 +396,9 @@ class StagingTagPanel(QWidget):
         self._exclude_btn.clicked.connect(self._on_exclude_clicked)
         self._db_reject_btn.clicked.connect(self._on_db_reject_clicked)
         self._replace_btn.clicked.connect(self._on_replace_clicked)
+        self._batch_add_btn.clicked.connect(self._on_batch_add_clicked)
+        self._batch_tag_edit.returnPressed.connect(self._on_batch_add_clicked)
+        self._language_combo.currentIndexChanged.connect(self._on_language_changed)
 
     # ------------------------------------------------------------------
     # Public API
@@ -288,6 +411,91 @@ class StagingTagPanel(QWidget):
             service: タグ候補を返す TagSuggestionService。None で補完を無効化する。
         """
         self._replace_to_suggestion.set_tag_suggestion_service(service)
+        self._batch_tag_suggestion.set_tag_suggestion_service(service)
+
+    def set_merged_reader(self, reader: MergedTagReader | None) -> None:
+        """翻訳表示に使う tag DB リーダーを設定し、言語コンボを作り直す (#1685)。
+
+        選択中の言語は候補に残っていれば維持する。None で原文表示だけに戻す。
+
+        Args:
+            reader: 翻訳と言語一覧を引く MergedTagReader。
+        """
+        self._reader = reader
+        self._translations.clear()
+        current = self.current_language()
+        languages: list[str] = []
+        if reader is not None:
+            try:
+                languages = list(reader.get_tag_languages())
+            except (SQLAlchemyError, RuntimeError, ValueError) as e:
+                logger.warning(f"タグ言語一覧の取得に失敗 (原文表示で継続): {e}")
+        self._language_combo.blockSignals(True)
+        self._language_combo.clear()
+        self._language_combo.addItem(_language_label(_ORIGINAL_LANGUAGE), _ORIGINAL_LANGUAGE)
+        for language in dedupe_languages_by_family(languages):
+            if canonical_language_key(language) != "en":
+                self._language_combo.addItem(_language_label(language), language)
+        index = self._language_combo.findData(current)
+        self._language_combo.setCurrentIndex(index if index >= 0 else 0)
+        self._language_combo.blockSignals(False)
+        self._language_combo.setEnabled(reader is not None and self._language_combo.count() > 1)
+        self._refresh_list()
+
+    def current_language(self) -> str:
+        """翻訳表示に使っている言語キーを返す (原文表示なら ``english``)。"""
+        data = self._language_combo.currentData()
+        return str(data) if data else _ORIGINAL_LANGUAGE
+
+    def set_current_language(self, language: str) -> bool:
+        """翻訳表示の言語を切り替える。候補に無い言語なら何もしない。
+
+        Args:
+            language: 言語キー (例: ``"ja"``)。エイリアス (``japanese``) も同じ族として扱う。
+
+        Returns:
+            切り替えられたら True。
+        """
+        for index in range(self._language_combo.count()):
+            data = str(self._language_combo.itemData(index))
+            if data in language_alias_keys(language) or data == language:
+                self._language_combo.setCurrentIndex(index)
+                return True
+        return False
+
+    def db_target_scope(self) -> str:
+        """DB 一括操作 (タグ追加 / reject) の適用先スコープを返す (#1685)。
+
+        Returns:
+            ``"all"`` (全ステージング) / ``"filtered"`` (絞り込み結果) / ``"selected"`` (選択中の画像)。
+        """
+        return str(self._db_scope_combo.currentData())
+
+    def set_db_target_scope(self, scope: str) -> None:
+        """DB 一括操作の適用先スコープを設定する。未知の値は無視する。
+
+        Args:
+            scope: ``"all"`` / ``"filtered"`` / ``"selected"``。
+        """
+        index = self._db_scope_combo.findData(scope)
+        if index >= 0:
+            self._db_scope_combo.setCurrentIndex(index)
+
+    def set_db_scope_counts(self, all_count: int, filtered_count: int, selected_count: int) -> None:
+        """適用先コンボの件数表示を更新する (選択値は維持する)。
+
+        Args:
+            all_count: 全ステージング画像数。
+            filtered_count: 絞り込み結果の画像数。
+            selected_count: 選択中の画像数。
+        """
+        counts = {
+            DB_SCOPE_ALL: all_count,
+            DB_SCOPE_FILTERED: filtered_count,
+            DB_SCOPE_SELECTED: selected_count,
+        }
+        for index, (value, label) in enumerate(_DB_SCOPE_CHOICES):
+            self._db_scope_combo.setItemText(index, f"{label} ({counts[value]} 枚)")
 
     def load_tags(self, image_ids: list[int]) -> None:
         """ステージング集合の画像 ID を設定してタグ集計を更新する。
@@ -299,6 +507,7 @@ class StagingTagPanel(QWidget):
             image_ids: ステージング中の画像 ID リスト。
         """
         self._image_ids = list(image_ids)
+        self._tag_ids_stale = True
         if self._service is None:
             self._all_tags = []
             logger.debug("StagingTagPanel.load_tags: 集計サービス未設定のため空表示")
@@ -352,9 +561,13 @@ class StagingTagPanel(QWidget):
         if sort_mode == _SORT_MANUAL_ONLY:
             tags = [t for t in tags if t.manual]
 
-        # テキスト検索（部分一致）
+        # テキスト検索（部分一致）。翻訳表示中は翻訳文字列にも一致させる (#1685)。
         if query:
-            tags = [t for t in tags if query in t.tag.lower()]
+            tags = [
+                t
+                for t in tags
+                if query in t.tag.lower() or query in (self.translated_label(t.tag) or "").lower()
+            ]
 
         # ソート
         if sort_mode == _SORT_NAME:
@@ -368,8 +581,74 @@ class StagingTagPanel(QWidget):
 
         return tags
 
+    def translated_label(self, tag: str) -> str | None:
+        """現在の表示言語でのタグの翻訳を返す。原文表示・翻訳なしなら None。
+
+        Args:
+            tag: タグ文字列 (DB の値)。
+
+        Returns:
+            翻訳文字列。無ければ None。
+        """
+        language = self.current_language()
+        if language == _ORIGINAL_LANGUAGE:
+            return None
+        tag_id = self._tag_ids.get(tag)
+        if tag_id is None:
+            return None
+        return translation_for_language(self._translations.get(tag_id, {}), language)
+
+    def _ensure_translations(self) -> None:
+        """表示言語が原文以外のとき、表示対象タグの翻訳を tag DB から取得する (#1685)。
+
+        ステージング集合が変わったら tag_id 対応を取り直し、未取得の tag_id だけを一括取得する。
+        取得に失敗しても原文表示で継続する (翻訳は付加情報)。
+        """
+        if self._reader is None or self._service is None or self.current_language() == _ORIGINAL_LANGUAGE:
+            return
+        try:
+            if self._tag_ids_stale:
+                tag_ids = self._service.tag_ids_by_tag(self._image_ids)
+                self._tag_ids = dict(tag_ids) if isinstance(tag_ids, dict) else {}
+                self._tag_ids_stale = False
+            missing = sorted({tid for tid in self._tag_ids.values() if tid not in self._translations})
+            if not missing:
+                return
+            fetched = self._fetch_translations(self._reader, missing)
+        except (SQLAlchemyError, RuntimeError, ValueError) as e:
+            logger.warning(f"タグ翻訳の取得に失敗 (原文表示で継続): {e}")
+            return
+        self._translations.update(fetched)
+        logger.debug(f"StagingTagPanel: タグ翻訳を取得 tag_ids={len(missing)}")
+
+    @staticmethod
+    def _fetch_translations(reader: MergedTagReader, tag_ids: list[int]) -> dict[int, dict[str, str]]:
+        """tag_id ごとの ``{言語: 翻訳}`` を取得する (主訳を優先、TagMetadataWorker と同じ規則)。
+
+        Args:
+            reader: tag DB リーダー。
+            tag_ids: 取得対象の tag_id。
+
+        Returns:
+            ``{tag_id: {language: translation}}``。翻訳の無い tag_id も空 dict で含める。
+        """
+        fetched: dict[int, dict[str, str]] = {tid: {} for tid in tag_ids}
+        for tag_id, rows in reader.get_translations_batch(tag_ids).items():
+            for row in rows:
+                if row.language and row.translation:
+                    fetched.setdefault(tag_id, {})[row.language] = row.translation
+        # ユーザーが選んだ主訳を、当該言語の全エイリアスキーへ上書きする (#1084)。
+        for tag_id, prefs in reader.get_preferred_translations_batch(tag_ids).items():
+            bucket = fetched.setdefault(tag_id, {})
+            for language, translation in prefs.items():
+                if translation:
+                    for key in language_alias_keys(language):
+                        bucket[key] = translation
+        return fetched
+
     def _refresh_list(self) -> None:
         """タグリストを再描画する。"""
+        self._ensure_translations()
         self._displayed_tags = self._apply_filter_and_sort(list(self._all_tags))
 
         # リスト更新前に選択変更シグナルが飛ばないよう一時ブロック
@@ -385,14 +664,17 @@ class StagingTagPanel(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, tag_count)
             # 表示テキスト: [✎] tag_name (N)
             manual_mark = " ✎" if tag_count.manual else ""
-            display = f"{tag_count.tag}{manual_mark}  ({tag_count.count})"
+            translated = self.translated_label(tag_count.tag)
+            name = f"{translated} ({tag_count.tag})" if translated else tag_count.tag
+            display = f"{name}{manual_mark}  ({tag_count.count})"
             item.setText(display)
             # 件数バーをツールチップで表示
             bar_ratio = tag_count.count / max_count if max_count > 0 else 0
             bar_chars = round(bar_ratio * 20)
             bar_str = "█" * bar_chars + "░" * (20 - bar_chars)
+            translation_line = f"翻訳: {translated}\n" if translated else ""
             item.setToolTip(
-                f"{tag_count.tag}\n件数: {tag_count.count}\n"
+                f"{tag_count.tag}\n{translation_line}件数: {tag_count.count}\n"
                 f"割合: {bar_str}\n"
                 f"{'手動タグ ✎' if tag_count.manual else 'AI タグ'}"
             )
@@ -428,7 +710,9 @@ class StagingTagPanel(QWidget):
         self._action_bar.setVisible(current is not None)
         if current is not None:
             tag_count: TagCount = current.data(Qt.ItemDataRole.UserRole)
-            self._action_tag_label.setText(f"操作対象: {tag_count.tag}")
+            translated = self.translated_label(tag_count.tag)
+            target = f"{tag_count.tag}（{translated}）" if translated else tag_count.tag
+            self._action_tag_label.setText(f"操作対象: {target}")
             # 置換入力をクリア（新しい選択ごとにリセット）
             self._replace_to_edit.clear()
 
@@ -457,6 +741,28 @@ class StagingTagPanel(QWidget):
     def _on_sort_changed(self, _index: int) -> None:
         """ソート切替でリストを再ソートする。"""
         self._refresh_list()
+
+    @Slot(int)
+    def _on_language_changed(self, _index: int) -> None:
+        """表示言語の切替でタグ一覧を翻訳付きで再描画する (#1685)。"""
+        logger.debug(f"StagingTagPanel: 表示言語を切替 language={self.current_language()!r}")
+        self._refresh_list()
+
+    @Slot()
+    def _on_batch_add_clicked(self) -> None:
+        """一括タグ追加: 入力をカンマで分割・正規化し db_add_tags_requested を emit する (#1685)。
+
+        正規化は検索・アノテーションタブの一括追加 (``split_tag_input``) と同じ規則に揃える。
+        有効なタグが無ければ何もしない。送信後は入力欄をクリアする。
+        """
+        tags = split_tag_input(self._batch_tag_edit.text())
+        if not tags:
+            logger.debug("StagingTagPanel: 一括追加の入力が空のため送らない")
+            return
+        scope = self.db_target_scope()
+        logger.debug(f"StagingTagPanel: db_add_tags_requested emit tags={tags}, scope={scope!r}")
+        self.db_add_tags_requested.emit(tags, scope)
+        self._batch_tag_edit.clear()
 
     @Slot()
     def _on_item_selection_changed(self) -> None:

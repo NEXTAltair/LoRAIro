@@ -21,6 +21,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import pytest
+from PySide6.QtCore import Qt
 
 from lorairo.gui.widgets.staging_tag_panel import (
     _SORT_COUNT,
@@ -606,3 +607,147 @@ class TestServiceDelegation:
         item = panel._list_widget.item(0)
         assert "custom_tag" in item.text()
         assert "99" in item.text()
+
+
+# ------------------------------------------------------------------
+# 翻訳言語ドロップボックス・一括タグ追加・適用先スコープ (#1685)
+# ------------------------------------------------------------------
+
+
+def _make_reader() -> MagicMock:
+    """翻訳を返す MergedTagReader のモック (smile=笑顔, long_hair は主訳で上書き)。"""
+    from types import SimpleNamespace
+
+    reader = MagicMock()
+    reader.get_tag_languages.return_value = ["english", "ja", "japanese"]
+    reader.get_translations_batch.return_value = {
+        1: [SimpleNamespace(language="japanese", translation="笑顔")],
+        2: [SimpleNamespace(language="ja", translation="長髪(旧)")],
+    }
+    reader.get_preferred_translations_batch.return_value = {2: {"ja": "ロングヘア"}}
+    return reader
+
+
+@pytest.fixture
+def translated_panel(qtbot, service: MagicMock) -> StagingTagPanel:
+    """翻訳リーダーを注入済みのパネル。"""
+    service.tag_ids_by_tag.return_value = {"smile": 1, "long_hair": 2}
+    w = StagingTagPanel(service=service)
+    qtbot.addWidget(w)
+    w.load_tags([1, 2, 3])
+    w.set_merged_reader(_make_reader())
+    return w
+
+
+class TestTranslationLanguage:
+    """左ペインの翻訳表示言語切替 (#1685)。"""
+
+    @pytest.mark.gui
+    def test_language_combo_disabled_without_reader(self, panel: StagingTagPanel) -> None:
+        """tag DB リーダーが無ければ原文のみで選べないこと。"""
+        assert panel._language_combo.count() == 1
+        assert not panel._language_combo.isEnabled()
+        assert panel.current_language() == "english"
+
+    @pytest.mark.gui
+    def test_reader_populates_languages_deduped(self, translated_panel: StagingTagPanel) -> None:
+        """言語は族ごとに 1 つ (ja/japanese は日本語 1 項目) で、原文が先頭になること。"""
+        combo = translated_panel._language_combo
+        labels = [combo.itemText(i) for i in range(combo.count())]
+        assert labels == ["原文 (en)", "日本語 (ja)"]
+        assert combo.isEnabled()
+
+    @pytest.mark.gui
+    def test_original_language_shows_raw_tags(self, translated_panel: StagingTagPanel) -> None:
+        """原文表示ではタグ名そのままで、翻訳を取得しないこと。"""
+        texts = [translated_panel._list_widget.item(i).text() for i in range(4)]
+        assert texts[0].startswith("long_hair")
+        translated_panel._reader.get_translations_batch.assert_not_called()
+
+    @pytest.mark.gui
+    def test_japanese_shows_translation_with_original(self, translated_panel: StagingTagPanel) -> None:
+        """日本語へ切り替えると翻訳 (原文) で表示し、主訳を優先すること。"""
+        assert translated_panel.set_current_language("ja")
+        texts = {
+            translated_panel._list_widget.item(i).data(Qt.ItemDataRole.UserRole).tag: (
+                translated_panel._list_widget.item(i).text()
+            )
+            for i in range(translated_panel._list_widget.count())
+        }
+        assert texts["smile"].startswith("笑顔 (smile)")
+        assert texts["long_hair"].startswith("ロングヘア (long_hair)")
+        # 翻訳の無いタグは原文のまま
+        assert texts["blush"].startswith("blush")
+
+    @pytest.mark.gui
+    def test_search_matches_translation(self, translated_panel: StagingTagPanel) -> None:
+        """翻訳表示中はタグ検索が翻訳文字列にも一致すること。"""
+        translated_panel.set_current_language("ja")
+        translated_panel._search_edit.setText("笑顔")
+        assert [t.tag for t in translated_panel.get_displayed_tags()] == ["smile"]
+
+    @pytest.mark.gui
+    def test_action_label_shows_translation(self, translated_panel: StagingTagPanel) -> None:
+        """行を選ぶと操作対象に翻訳も併記されること (英語が分からなくても判断できる)。"""
+        translated_panel.set_current_language("ja")
+        for i in range(translated_panel._list_widget.count()):
+            item = translated_panel._list_widget.item(i)
+            if item.data(Qt.ItemDataRole.UserRole).tag == "smile":
+                item.setSelected(True)
+        assert translated_panel._action_tag_label.text() == "操作対象: smile（笑顔）"
+
+    @pytest.mark.gui
+    def test_translation_failure_falls_back_to_original(self, translated_panel: StagingTagPanel) -> None:
+        """翻訳取得に失敗しても例外を出さず原文表示で継続すること。"""
+        from sqlalchemy.exc import OperationalError
+
+        translated_panel._reader.get_translations_batch.side_effect = OperationalError("x", None, None)
+        translated_panel.set_current_language("ja")
+        assert translated_panel._list_widget.item(0).text().startswith("long_hair")
+
+
+class TestBatchTagAdd:
+    """一括タグ追加と DB 一括操作の適用先 (#1685)。"""
+
+    @pytest.mark.gui
+    def test_batch_add_emits_normalized_tags_and_scope(self, qtbot, panel: StagingTagPanel) -> None:
+        """カンマ区切りを分割・正規化・重複除去して (tags, scope) を emit し、入力をクリアすること。"""
+        panel.set_db_target_scope("selected")
+        panel._batch_tag_edit.setText("blue_sky, smile , , Blue sky")
+        with qtbot.waitSignal(panel.db_add_tags_requested, timeout=1000) as blocker:
+            panel._batch_add_btn.click()
+        assert blocker.args == [["blue sky", "smile"], "selected"]
+        assert panel._batch_tag_edit.text() == ""
+
+    @pytest.mark.gui
+    def test_batch_add_ignores_empty_input(self, qtbot, panel: StagingTagPanel) -> None:
+        """有効なタグが無ければ emit しないこと。"""
+        panel._batch_tag_edit.setText(" , ")
+        with qtbot.assertNotEmitted(panel.db_add_tags_requested):
+            panel._batch_add_btn.click()
+
+    @pytest.mark.gui
+    def test_default_scope_is_all_staging(self, panel: StagingTagPanel) -> None:
+        """既定の適用先は従来の reject(DB) と同じ全ステージングであること。"""
+        assert panel.db_target_scope() == "all"
+
+    @pytest.mark.gui
+    def test_scope_counts_update_labels_keep_value(self, panel: StagingTagPanel) -> None:
+        """件数表示を更新しても選択中の適用先は変わらないこと。"""
+        panel.set_db_target_scope("filtered")
+        panel.set_db_scope_counts(10, 4, 2)
+        combo = panel._db_scope_combo
+        assert [combo.itemText(i) for i in range(combo.count())] == [
+            "全ステージング (10 枚)",
+            "絞り込み結果 (4 枚)",
+            "選択中の画像 (2 枚)",
+        ]
+        assert panel.db_target_scope() == "filtered"
+
+    @pytest.mark.gui
+    def test_suggestion_service_reaches_batch_input(self, panel: StagingTagPanel) -> None:
+        """補完サービスは置換先と一括追加の両方の入力欄へ届くこと (日本語入力からの翻訳補完)。"""
+        suggestion_service = MagicMock()
+        panel.set_tag_suggestion_service(suggestion_service)
+        assert panel._batch_tag_suggestion.tag_suggestion_service is suggestion_service
+        assert panel._replace_to_suggestion.tag_suggestion_service is suggestion_service

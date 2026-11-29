@@ -356,3 +356,36 @@ class TestLoadTagsChunking:
         svc._load_tags_for_images(image_ids)
 
         assert mock_session.execute.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# tag_ids_by_tag - 翻訳表示用の tag_id 対応 (#1685)
+# ---------------------------------------------------------------------------
+
+
+class TestTagIdsByTag:
+    def _service_with_rows(self, rows: list[tuple[str, int | None]]):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        db_manager = MagicMock()
+        svc = StagingTagAggregationService(db_manager)
+        mock_session = MagicMock()
+        mock_session.__enter__ = MagicMock(return_value=mock_session)
+        mock_session.__exit__ = MagicMock(return_value=False)
+        mock_session.execute.return_value.all.return_value = [
+            SimpleNamespace(tag=tag, tag_id=tag_id) for tag, tag_id in rows
+        ]
+        db_manager.image_repo.get_session.return_value = mock_session
+        return svc, mock_session
+
+    def test_maps_tag_to_first_tag_id(self) -> None:
+        """タグ文字列ごとに最初の tag_id を返し、NULL は含めないこと。"""
+        svc, _session = self._service_with_rows([("smile", 10), ("smile", 11), ("1girl", 3), ("odd", None)])
+        assert svc.tag_ids_by_tag([1, 2]) == {"smile": 10, "1girl": 3}
+
+    def test_empty_image_ids_skips_query(self) -> None:
+        """image_ids が空ならクエリを発行しないこと。"""
+        svc, session = self._service_with_rows([])
+        assert svc.tag_ids_by_tag([]) == {}
+        session.execute.assert_not_called()
