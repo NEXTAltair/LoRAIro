@@ -50,7 +50,7 @@ def test_cancel_job_stops_registration_in_tag_search(qtbot, tmp_path: Path):
     terminals: list[WorkerTerminalEvent] = []
     service.worker_terminal.connect(terminals.append)
 
-    worker_id = service.start_batch_registration(tmp_path)
+    worker_id = service.start_batch_registration_with_fsm(tmp_path, fsm)
     qtbot.waitUntil(in_tag_search.is_set, timeout=10000)
     assert worker_threads and worker_threads[0] != threading.get_ident()
 

@@ -5,7 +5,6 @@ from PySide6.QtCore import QCoreApplication, QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import QComboBox, QSlider
 
-from lorairo.gui.widgets.dataset_select_dialog import DatasetSelectDialog
 from lorairo.gui.widgets.ds_no_scroll_combo_box import (
     DsNoScrollComboBox,
     DsNoScrollDoubleSpinBox,
@@ -14,6 +13,7 @@ from lorairo.gui.widgets.ds_no_scroll_combo_box import (
     install_no_scroll_wheel_guard,
 )
 from lorairo.gui.widgets.filter_search_panel import FilterSearchPanel
+from lorairo.gui.widgets.import_kohya_page import KohyaImportPage
 from lorairo.gui.widgets.rating_score_edit_widget import RatingScoreEditWidget
 from lorairo.gui.widgets.tag_panel_widget import TagPanelWidget
 
@@ -168,9 +168,9 @@ class TestDsNoScrollSpinAndSlider:
         assert combo.currentIndex() == 0
         panel.shutdown()
 
-        dlg = DatasetSelectDialog()
-        qtbot.addWidget(dlg)
-        assert isinstance(dlg.parent_version_combo, DsNoScrollComboBox)
+        kohya_page = KohyaImportPage()
+        qtbot.addWidget(kohya_page)
+        assert isinstance(kohya_page.parent_version_combo, DsNoScrollComboBox)
 
         rating_widget = RatingScoreEditWidget()
         qtbot.addWidget(rating_widget)

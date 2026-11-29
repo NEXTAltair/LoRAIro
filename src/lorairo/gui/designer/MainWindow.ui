@@ -238,7 +238,7 @@
  <resources/>
  <connections/>
  <slots>
-  <slot>select_dataset_directory()</slot>
+  <slot>select_import_request()</slot>
   <slot>open_settings()</slot>
   <slot>start_annotation()</slot>
   <slot>export_data()</slot>

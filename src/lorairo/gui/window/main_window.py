@@ -49,7 +49,11 @@ from ..controllers.settings_controller import SettingsController
 from ..message_box import show_critical, show_information, show_warning
 from ..services.pipeline_control_service import PipelineControlService
 from ..services.progress_state_service import ProgressStateService
-from ..services.result_handler_service import ResultHandlerService, registration_status_message
+from ..services.result_handler_service import (
+    IMPORT_ERROR_TITLE,
+    ResultHandlerService,
+    registration_status_message,
+)
 from ..services.worker_service import WorkerService
 from ..state.dataset_state import DatasetStateManager
 from ..state.model_selection_state import ModelSelectionStateManager
@@ -63,8 +67,9 @@ from ..tab.map_tab import MapTabWidget
 from ..tab.results_tab import ResultsTabWidget
 from ..tab.search_tab import SearchTabWidget
 from ..watchdog import MainThreadWatchdog
-from ..widgets.dataset_select_dialog import DatasetSelectDialog, DatasetSelection
 from ..widgets.error_notification_widget import ErrorNotificationWidget
+from ..widgets.import_dialog import ImportDialog
+from ..widgets.import_requests import ImportRequest
 from ..widgets.model_selection_widget import ModelSelectionWidget
 from ..widgets.registration_summary_widget import RegistrationSummaryWidget
 from ..widgets.tag_management_dialog import TagManagementDialog
@@ -101,9 +106,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     # 4: #863 アノテタブ1カラム化（splitterBatchTagMain 縦）· 旧 (横) 保存状態を破棄
     # 5: #869 検索タブ SearchTabWidget 化（tabWorkspace 空化）· splitter キー構成変更
     SETTINGS_VERSION = 5
-
-    # シグナル
-    database_registration_completed = Signal(int)  # registered_count
 
     # サービス属性の型定義（初期化で設定）
     config_service: ConfigurationService | None
@@ -1101,10 +1103,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
         container.layout().addWidget(widget)
         self.search_tab = widget
-        select_btn = getattr(widget, "pushButtonSelectDataset", None)
-        if select_btn is not None:
-            select_btn.setText("画像を登録…")
-            select_btn.setToolTip("画像フォルダを選択してデータベースへ登録します")
         self._connect_search_tab_signals()
         # 検索タブ生成後に DB 状態バーとプロジェクト表示を反映する (サービス初期化フェーズでは no-op)
         self._update_database_status_label()
@@ -1137,8 +1135,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             )
             self._single_review_status.setVisible(False)
             self.search_tab.export_requested.connect(self.export_data)
-            self.search_tab.dataset_selection_requested.connect(self.select_and_process_dataset)
-            self.search_tab.settings_requested.connect(self.open_settings)
+            self.search_tab.import_requested.connect(self.select_and_process_dataset)
             self.search_tab.search_error_occurred.connect(self._on_search_error)
             logger.info("    ✅ SearchTabWidget シグナル接続完了")
         except _QT_WIRING_ERRORS as e:
@@ -1367,7 +1364,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         menu_file.addSeparator()
 
-        self.actionRegisterImages = QAction("画像を登録…", self)
+        self.actionRegisterImages = QAction("取り込み…", self)
         self.actionRegisterImages.setObjectName("actionRegisterImages")
         self.actionRegisterImages.setShortcut(QKeySequence("Ctrl+I"))
         self.actionRegisterImages.triggered.connect(self.select_and_process_dataset)
@@ -1419,9 +1416,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             set_title(f"LoRAIro — {target_dir.name}")
         search_tab = getattr(self, "search_tab", None)
         if search_tab is not None:
-            set_path = getattr(search_tab, "set_dataset_path", None)
-            if callable(set_path):
-                set_path(str(target_dir))
             set_db_info = getattr(search_tab, "set_db_info", None)
             if callable(set_db_info):
                 set_db_info(
@@ -1804,9 +1798,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     def _connect_settings_signals(self) -> None:
         """設定ダイアログを開くメニューアクションの Signal 接続を行う。
 
-        旧ワークスペースの ``pushButtonSettings`` は SearchTabWidget の
-        ``settings_requested`` シグナルへ移管したため、ここでは menubar の
-        ``actionSettings`` のみ接続する (#869)。
+        設定は「ツール」メニュー (Ctrl+,) からだけ開く (検索タブ上段の設定ボタンは #1680 で廃止)。
         """
         if hasattr(self, "actionSettings"):
             self.actionSettings.triggered.connect(self.open_settings)
@@ -1913,6 +1905,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.worker_service.batch_registration_finished.connect(self._on_batch_registration_finished)
         self.worker_service.batch_registration_error.connect(self._on_batch_registration_error)
         self.worker_service.batch_registration_canceled.connect(self._on_batch_registration_canceled)
+        # 学習データセットの取り込みも同じ受け取り口で知らせる (#1680)
+        self.worker_service.dataset_import_finished.connect(self._on_dataset_import_finished)
+        self.worker_service.dataset_import_error.connect(self._on_dataset_import_error)
 
         # Batch import の完了/エラー/キャンセルは JobsTabWidget が self-wire し所有する (#874)。
         # MainWindow は JobsTabWidget からの glue シグナル経由で error_notification /
@@ -2005,26 +2000,73 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._delegate_to_progress_state("on_batch_registration_started", worker_id)
 
     def _on_batch_registration_finished(self, result: Any) -> None:
-        """Batch registration finished signal handler（ResultHandlerService委譲）"""
+        """Batch registration finished signal handler（ResultHandlerService委譲）
+
+        中断した場合も確定済みの画像があるので、検索をやり直して一覧へ反映する (#1680)。
+        """
         if self.result_handler_service:
             self.result_handler_service.handle_batch_registration_finished(
                 result,
                 status_bar=self.statusBar(),
-                completion_signal=self.database_registration_completed,
                 summary_widget=getattr(self, "registration_summary_widget", None),
             )
         else:
             # Fallback: Service未初期化時は簡易通知のみ
             logger.info(f"バッチ登録完了: result={type(result)}")
         self.statusBar().showMessage(registration_status_message(result), 8000)
+        self._reload_search_after_import(refresh_dataset_usage=False)
+
+    @Slot(object)
+    def _on_dataset_import_finished(self, result: object) -> None:
+        """学習データセットの取り込み完了を、画像の登録と同じサマリー欄で知らせる (#1680)。"""
+        from ...services.dataset_import_service import DatasetImportResult
+
+        if not isinstance(result, DatasetImportResult):
+            logger.warning(f"想定外の取り込み結果: {type(result)}")
+            return
+        dataset_name = (
+            self.dataset_controller.get_dataset_name(result.dataset_id)
+            if self.dataset_controller is not None
+            else None
+        ) or f"データセット #{result.dataset_id}"
+        if self.result_handler_service:
+            self.result_handler_service.handle_dataset_import_finished(
+                result,
+                dataset_name,
+                status_bar=self.statusBar(),
+                summary_widget=getattr(self, "registration_summary_widget", None),
+            )
+        self._reload_search_after_import(refresh_dataset_usage=True)
+
+    @Slot(str)
+    def _on_dataset_import_error(self, error_message: str) -> None:
+        """学習データセットの取り込み失敗を、画像の登録と同じ形のダイアログで知らせる (#1680)。"""
+        if self.result_handler_service:
+            self.result_handler_service.handle_import_error(IMPORT_ERROR_TITLE, error_message)
+
+    def _reload_search_after_import(self, *, refresh_dataset_usage: bool) -> None:
+        """取り込み完了後に、いまの条件で検索をやり直す (#1680)。
+
+        Args:
+            refresh_dataset_usage: 学習データセットの所属も読み直すか (学習データセットの取り込み時)。
+        """
+        search_tab = getattr(self, "search_tab", None)
+        if search_tab is None:
+            return
+        if refresh_dataset_usage:
+            search_tab.selected_image_details_widget.refresh_dataset_usage()
+        search_tab.load_images_from_db()
 
     def _on_batch_registration_error(self, error_message: str) -> None:
         """Batch registration error signal handler（ProgressStateServiceに委譲 + QMessageBox）"""
         if self.progress_state_service:
             self.progress_state_service.on_batch_registration_error(error_message)
 
-        # QMessageBoxはMainWindowで表示（UI要素のため）
-        show_critical(self, "バッチ登録エラー", f"バッチ登録中にエラーが発生しました:\n\n{error_message}")
+        # 学習データセットの取り込みと同じ形で知らせる (#1680)
+        if self.result_handler_service:
+            self.result_handler_service.handle_import_error(IMPORT_ERROR_TITLE, error_message)
+        else:
+            show_critical(self, IMPORT_ERROR_TITLE, "取り込みに失敗しました。", detail=error_message)
 
         # エラー通知Widget更新
         if self.error_notification_widget:
@@ -2227,14 +2269,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             logger.warning("PipelineControlService未初期化 - Pipeline cancellation skipped")
 
     # Placeholder methods for UI actions - implement these based on your requirements
-    def select_dataset_directory(self) -> DatasetSelection | None:
-        """データセット選択（ディレクトリ + 任意の Kohya 設定 JSON）"""
+    def select_import_request(self) -> ImportRequest | None:
+        """取り込みダイアログを開き、取り込み要求を返す (キャンセル時は None)。"""
         parent_versions = (
             self.dataset_controller.get_parent_versions_by_dataset()
             if self.dataset_controller is not None
             else None
         )
-        return DatasetSelectDialog.get_selection(self, parent_versions_by_dataset=parent_versions)
+        return ImportDialog.get_request(self, parent_versions_by_dataset=parent_versions)
 
     def select_and_process_dataset(self) -> None:
         """データセット選択と自動処理開始（DatasetControllerに委譲）"""
@@ -2243,9 +2285,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     def _execute_dataset_registration(self) -> None:
         """データセット登録の実行（共通メソッド）"""
         if self.dataset_controller:
-            self.dataset_controller.select_and_register_images(
-                dialog_callback=self.select_dataset_directory
-            )
+            self.dataset_controller.select_and_register_images(dialog_callback=self.select_import_request)
         else:
             logger.error("DatasetControllerが初期化されていません")
             show_warning(

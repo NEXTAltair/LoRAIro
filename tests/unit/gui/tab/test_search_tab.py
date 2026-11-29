@@ -1215,15 +1215,22 @@ class TestPanelToggle:
 
 @pytest.mark.gui
 class TestEntrySignals:
-    """データセット選択 / 設定 / ステージ / エクスポートの入口ボタン → 上方 Signal。"""
+    """取り込み / ステージ / エクスポートの入口ボタン → 上方 Signal。"""
 
-    def test_select_dataset_button_emits(self, tab: SearchTabWidget, qtbot) -> None:
-        with qtbot.waitSignal(tab.dataset_selection_requested, timeout=1000):
-            tab.pushButtonSelectDataset.click()
+    def test_import_button_emits_import_requested(self, tab: SearchTabWidget, qtbot) -> None:
+        assert tab.pushButtonImport.text() == "取り込み…"
+        with qtbot.waitSignal(tab.import_requested, timeout=1000):
+            tab.pushButtonImport.click()
 
-    def test_settings_button_emits(self, tab: SearchTabWidget, qtbot) -> None:
-        with qtbot.waitSignal(tab.settings_requested, timeout=1000):
-            tab.pushButtonSettings.click()
+    def test_old_dataset_bar_widgets_are_gone(self, tab: SearchTabWidget) -> None:
+        """旧帯 (パス表示・選択・設定) は #1680 で「取り込み…」ボタン 1 つに置き換えた。"""
+        for name in (
+            "lineEditDatasetPath",
+            "pushButtonSelectDataset",
+            "pushButtonSettings",
+            "labelDataset",
+        ):
+            assert not hasattr(tab, name)
 
     def test_export_button_emits(self, tab: SearchTabWidget, qtbot) -> None:
         with qtbot.waitSignal(tab.export_requested, timeout=1000):
@@ -1250,10 +1257,6 @@ class TestSlots:
         tab.set_db_info("DB: /tmp/x", "tooltip")
         assert tab.labelDbInfo.text() == "DB: /tmp/x"
         assert tab.labelDbInfo.toolTip() == "tooltip"
-
-    def test_set_dataset_path_updates_lineedit(self, tab: SearchTabWidget) -> None:
-        tab.set_dataset_path("/data/set")
-        assert tab.lineEditDatasetPath.text() == "/data/set"
 
     def test_set_export_target_count_updates_label(self, tab: SearchTabWidget) -> None:
         tab.set_export_target_count(42)
