@@ -816,6 +816,94 @@ class TestSaveTagsAndCaptions:
 
 
 @pytest.mark.unit
+class TestSaveManualCaption:
+    """手動キャプション保存は同じ文章の reject 済み行を復元して採用する (#1685 Codex P2)。"""
+
+    def test_restores_rejected_row_with_same_text(
+        self,
+        annotation_repository: AnnotationRepository,
+        image_id: int,
+        memory_session_factory,
+    ) -> None:
+        """採用中のキャプションが無く同じ文章の reject 済み行だけがある画像でも、保存後は採用状態になる。"""
+        with memory_session_factory() as session:
+            session.add(
+                Caption(
+                    image_id=image_id,
+                    model_id=None,
+                    caption="a girl",
+                    rejected_at=datetime.datetime(2026, 6, 11, tzinfo=datetime.UTC),
+                    reject_reason="incorrect",
+                    existing=False,
+                )
+            )
+            session.commit()
+
+        assert annotation_repository.save_manual_caption(image_id, " a girl ", None)
+
+        with memory_session_factory() as session:
+            rows = session.execute(select(Caption).where(Caption.image_id == image_id)).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].rejected_at is None
+        assert rows[0].reject_reason is None
+        assert rows[0].is_edited_manually is True
+
+    def test_creates_manual_row_when_no_match(
+        self,
+        annotation_repository: AnnotationRepository,
+        image_id: int,
+        memory_session_factory,
+    ) -> None:
+        assert annotation_repository.save_manual_caption(image_id, "new caption", None)
+
+        with memory_session_factory() as session:
+            rows = session.execute(select(Caption).where(Caption.image_id == image_id)).scalars().all()
+        assert [(r.caption, r.rejected_at, r.is_edited_manually) for r in rows] == [
+            ("new caption", None, True)
+        ]
+
+    def test_does_not_touch_other_model_rows(
+        self,
+        annotation_repository: AnnotationRepository,
+        image_id: int,
+        memory_session_factory,
+    ) -> None:
+        """別モデル (AI) の reject 済み行は復元せず、手動行を新規作成する。"""
+        with memory_session_factory() as session:
+            model = Model(name="ai-captioner", provider="test", litellm_model_id="ai-captioner")
+            session.add(model)
+            session.flush()
+            session.add(
+                Caption(
+                    image_id=image_id,
+                    model_id=model.id,
+                    caption="a girl",
+                    rejected_at=datetime.datetime(2026, 6, 11, tzinfo=datetime.UTC),
+                    existing=False,
+                )
+            )
+            session.commit()
+
+        assert annotation_repository.save_manual_caption(image_id, "a girl", None)
+
+        with memory_session_factory() as session:
+            rows = (
+                session.execute(select(Caption).where(Caption.image_id == image_id).order_by(Caption.id))
+                .scalars()
+                .all()
+            )
+        assert [r.rejected_at is None for r in rows] == [False, True]
+
+    def test_rejects_empty_and_missing_image(
+        self, annotation_repository: AnnotationRepository, image_id: int
+    ) -> None:
+        with pytest.raises(ValueError):
+            annotation_repository.save_manual_caption(image_id, "  ", None)
+        with pytest.raises(ValueError):
+            annotation_repository.save_manual_caption(999_999, "x", None)
+
+
+@pytest.mark.unit
 class TestAddTagToImagesBatch:
     """`add_tag_to_images_batch` の一括追加動作。"""
 

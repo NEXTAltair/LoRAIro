@@ -25,7 +25,7 @@ class _FakeWriter:
         self._edit_ok = edit_ok
         self._update_ok = update_ok
 
-    def update_caption(self, image_id: int, caption: str) -> bool:
+    def save_manual_caption(self, image_id: int, caption: str) -> bool:
         self.updates.append((image_id, caption))
         return self._update_ok
 

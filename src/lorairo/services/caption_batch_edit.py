@@ -3,7 +3,7 @@
 エクスポートで書き出されるキャプションは「採用中 (非 reject) の行のうち手動編集を優先し、
 次に更新日時が新しい行」1 つである (``resolve_export_caption``)。直接編集・一括編集は
 その行を書き換え、行が無い画像には手動キャプション行を新規作成する。書き込みは既存の
-``ImageDBWriteService.edit_caption`` / ``update_caption`` に委譲し、新しい永続化経路は作らない。
+``ImageDBWriteService.edit_caption`` / ``save_manual_caption`` に委譲する。
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ CAPTION_JOIN_SEPARATOR = " "
 class CaptionWriter(Protocol):
     """キャプション書き込みの構造的インターフェイス (``ImageDBWriteService`` が満たす)。"""
 
-    def update_caption(self, image_id: int, caption: str) -> bool: ...
+    def save_manual_caption(self, image_id: int, caption: str) -> bool: ...
 
     def edit_caption(self, image_id: int, caption_id: int, text: str, *, expected_text: str) -> bool: ...
 
@@ -118,7 +118,7 @@ def save_caption(
     """画像のエクスポート用キャプションを ``new_text`` にする。
 
     エクスポート対象の行があればその行を書き換え (同時編集は expected_text で検出)、
-    無ければ手動キャプション行を新規作成する。
+    無ければ手動キャプション行を新規作成する (同じ文章の reject 済み行は復元する)。
 
     Args:
         writer: キャプション書き込み先。
@@ -136,7 +136,9 @@ def save_caption(
     caption_id = row.get("id") if row is not None else None
     if row is not None and isinstance(caption_id, int):
         return writer.edit_caption(image_id, caption_id, text, expected_text=str(row.get("caption", "")))
-    return writer.update_caption(image_id, text)
+    # 新規作成は手動保存専用の経路を使い、同じ文章の reject 済み行があれば復元して採用する
+    # (update_caption は reject 済み行に一致しても採用しないため, #1685 Codex P2)。
+    return writer.save_manual_caption(image_id, text)
 
 
 def apply_caption_batch_edit(

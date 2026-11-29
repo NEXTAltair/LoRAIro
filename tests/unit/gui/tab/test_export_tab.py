@@ -1178,8 +1178,8 @@ class _FakeWriteService:
         _FakeWriteService.calls.append(("add_tag_batch", (list(image_ids), tag)))
         return _FakeWriteService.add_ok
 
-    def update_caption(self, image_id: int, caption: str) -> bool:
-        _FakeWriteService.calls.append(("update_caption", (image_id, caption)))
+    def save_manual_caption(self, image_id: int, caption: str) -> bool:
+        _FakeWriteService.calls.append(("save_manual_caption", (image_id, caption)))
         return True
 
     def edit_caption(self, image_id: int, caption_id: int, text: str, *, expected_text: str) -> bool:
@@ -1322,8 +1322,8 @@ def test_caption_batch_apply_writes_and_reports(
     db_tab._on_caption_batch_apply("set_if_empty", "default caption", "", "all")
 
     assert _FakeWriteService.calls == [
-        ("update_caption", (2, "default caption")),
-        ("update_caption", (3, "default caption")),
+        ("save_manual_caption", (2, "default caption")),
+        ("save_manual_caption", (3, "default caption")),
     ]
     assert infos == ["更新: 2 枚 / 変更なし: 1 枚 / 失敗: 0 枚"]
     db_tab._dataset_state_manager.refresh_images.assert_called_with([2, 3])

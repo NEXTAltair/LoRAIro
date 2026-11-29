@@ -689,7 +689,7 @@ class SelectedImageDetailsWidget(QWidget):
         """直接編集欄の保存要求を DB へ書き込む (#1685)。
 
         エクスポートで使う 1 行を書き換え、無ければ手動キャプション行を新規作成する
-        (``save_caption``、既存の ``edit_caption`` / ``update_caption`` を使う)。
+        (``save_caption``、既存の ``edit_caption`` / ``save_manual_caption`` を使う)。
         保存後は現在画像を再読込してタグ集計・プレビュー側にも変更を伝える。
 
         Args:

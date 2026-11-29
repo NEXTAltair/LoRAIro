@@ -166,7 +166,7 @@ class TestDetailsWidgetInlineCaption:
     ) -> None:
         editor = details.enable_inline_caption_editor()
         writer = MagicMock()
-        writer.update_caption.return_value = True
+        writer.save_manual_caption.return_value = True
         details._image_db_write_service = writer
         details.current_image_id = 4
         editor.set_image(4, [])
@@ -175,7 +175,7 @@ class TestDetailsWidgetInlineCaption:
         editor.set_text("brand new")
         editor._save_btn.click()
 
-        writer.update_caption.assert_called_once_with(4, "brand new")
+        writer.save_manual_caption.assert_called_once_with(4, "brand new")
 
     def test_save_failure_warns_and_keeps_draft(
         self, details: SelectedImageDetailsWidget, monkeypatch: pytest.MonkeyPatch
@@ -219,7 +219,7 @@ class TestDetailsWidgetInlineCaption:
         editor._save_btn.click()
 
         writer.edit_caption.assert_not_called()
-        writer.update_caption.assert_not_called()
+        writer.save_manual_caption.assert_not_called()
         warn.assert_called_once()
         assert editor.text() == "my draft"
 

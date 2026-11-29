@@ -1811,6 +1811,65 @@ class AnnotationRepository(BaseRepository):
                 image_id,
             )
 
+    def save_manual_caption(self, image_id: int, text: str, model_id: int | None) -> bool:
+        """手動キャプションを採用状態で保存する (直接編集・一括編集の新規作成用, #1685)。
+
+        ``save_annotations`` は AI 再実行で reject 済みの行を復活させないため、(caption, model_id) が
+        一致する reject 済み行があっても ``rejected_at`` を解除しない。ユーザーが同じ文章を明示的に
+        保存した場合はそれでは採用されず、エクスポートに出ない。本メソッドは手動保存専用として、
+        一致する行があれば reject を解除して手動編集扱いにし、無ければ手動行を新規作成する。
+
+        Args:
+            image_id: 対象画像 ID。
+            text: 保存するキャプション (前後の空白は除く)。
+            model_id: 手動編集用のモデル ID。
+
+        Returns:
+            採用状態の行を保存できたら True。
+
+        Raises:
+            ValueError: キャプションが空、または画像が存在しない場合。
+            SQLAlchemyError: DB 操作に失敗した場合。
+        """
+        caption = text.strip()
+        if not caption:
+            raise ValueError("Caption must not be empty")
+        now = datetime.datetime.now(datetime.UTC)
+        with self.session_factory() as session:
+            if session.get(Image, image_id) is None:
+                raise ValueError(f"Image not found: {image_id}")
+            model_filter = Caption.model_id.is_(None) if model_id is None else Caption.model_id == model_id
+            rows = (
+                session.execute(
+                    select(Caption).where(
+                        Caption.image_id == image_id,
+                        Caption.caption == caption,
+                        model_filter,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            # 採用中の一致行があればそれを優先し、無ければ reject 済み行を復元する。
+            target = next((row for row in rows if row.rejected_at is None), rows[0] if rows else None)
+            if target is None:
+                session.add(
+                    Caption(
+                        image_id=image_id,
+                        model_id=model_id,
+                        caption=caption,
+                        existing=False,
+                        is_edited_manually=True,
+                    )
+                )
+            else:
+                target.rejected_at = None
+                target.reject_reason = None
+                target.is_edited_manually = True
+                target.updated_at = now
+            session.commit()
+        return True
+
     def edit_caption(self, image_id: int, caption_id: int, text: str, *, expected_text: str) -> bool:
         """Edit the exact active row, rejecting a concurrent change or wrong image."""
         if not text.strip():
