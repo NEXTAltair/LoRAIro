@@ -397,7 +397,7 @@ class FilterSearchPanel(QWidget):
 
         # データセットの版 (確定済み) の一覧 (Issue #1681)
         self._dataset_versions: list[VersionSummary] = []
-        # 最後に実行した検索の条件 (お気に入り形式)。未反映の変更の判定に使う。
+        # 最後に実行した検索の条件 (検索に渡す全条件)。未反映の変更の判定に使う。
         self._applied_conditions: dict[str, Any] | None = None
         # 「効いている条件」の表示中の内容 (同じなら作り直さない)
         self._shown_condition_labels: list[summary.ConditionLabel] = []
@@ -1444,14 +1444,19 @@ class FilterSearchPanel(QWidget):
 
     def has_pending_changes(self) -> bool:
         """パネルの条件が、最後に実行した検索の条件と違うか。まだ検索していなければ False。"""
-        return (
-            self._applied_conditions is not None
-            and self.get_current_conditions() != self._applied_conditions
-        )
+        return self._applied_conditions is not None and self._search_snapshot() != self._applied_conditions
+
+    def _search_snapshot(self) -> dict[str, Any]:
+        """検索に渡す全条件 (キーワード欄の文字列 + :meth:`_condition_kwargs`) を返す。
+
+        お気に入りの保存形式はファセット (手動編集・レビュー・エラー・使用モデル) を含まないため、
+        未反映の変更の判定には使わない。
+        """
+        return {"search_text": self.ui.lineEditSearch.text(), **self._condition_kwargs()}
 
     def _mark_conditions_applied(self) -> None:
         """いまのパネルの条件を「最後に実行した検索の条件」として記録する。"""
-        self._applied_conditions = self.get_current_conditions()
+        self._applied_conditions = self._search_snapshot()
         self._refresh_condition_state()
 
     def _refresh_condition_state(self) -> None:

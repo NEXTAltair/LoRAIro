@@ -204,3 +204,20 @@ class TestSearchFacetsSidebar:
             "Image.created_at",
         ):
             assert internal_name not in label_texts
+
+
+def test_update_models_keeps_selection_without_emitting(qtbot) -> None:
+    """PR #1690 Codex P2: モデル一覧を読み直しても選択を保ち、facets_changed を出さない。"""
+    sidebar = SearchFacetsSidebar()
+    qtbot.addWidget(sidebar)
+    sidebar.update_models(["model-a", "model-b"])
+    sidebar._model_list.item(0).setSelected(True)
+    emitted: list[dict[str, object]] = []
+    sidebar.facets_changed.connect(emitted.append)
+
+    sidebar.update_models(["model-b", "model-c"])
+
+    # 新しい一覧に無い選択中のモデル (model-a) も条件として残す
+    assert sidebar.get_facet_values()["model_filter"] == ["model-a"]
+    assert sidebar._model_list.count() == 3
+    assert emitted == []

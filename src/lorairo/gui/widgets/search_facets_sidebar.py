@@ -290,13 +290,25 @@ class SearchFacetsSidebar(QWidget):
         self._review_warnings_buttons[int(enabled)].setChecked(True)
 
     def update_models(self, model_ids: list[str]) -> None:
-        """モデルフィルタ用リストに model_ids を設定する。
+        """モデルフィルタ用リストに model_ids を設定する。選択中のモデルは選んだまま保つ。
 
         Args:
             model_ids: litellm_model_id のリスト。
         """
-        self._model_list.clear()
-        self._model_list.addItems(model_ids)
+        # 読み直しても選択中のモデル条件は保つ (取り込み後の再読込などで黙って外れないように)。
+        # 新しい一覧に無い選択中のモデルも、条件として残すため項目に加える。
+        selected = [item.text() for item in self._model_list.selectedItems()]
+        items = list(model_ids) + [model_id for model_id in selected if model_id not in model_ids]
+        self._model_list.blockSignals(True)
+        try:
+            self._model_list.clear()
+            self._model_list.addItems(items)
+            for i in range(self._model_list.count()):
+                item = self._model_list.item(i)
+                if item.text() in selected:
+                    item.setSelected(True)
+        finally:
+            self._model_list.blockSignals(False)
         self._filter_model_list(self._model_search.text())
 
     def update_histogram(self, bins: list[tuple[datetime.date, datetime.date, int]]) -> None:

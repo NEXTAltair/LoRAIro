@@ -203,6 +203,29 @@ class TestPendingChanges:
         assert panel.has_pending_changes() is False
         assert panel.ui.labelPendingChanges.isHidden()
 
+    @pytest.mark.parametrize(
+        "change",
+        [
+            lambda p: p._search_facets_sidebar._manual_edit_buttons[1].click(),
+            lambda p: p._search_facets_sidebar._reviewed_buttons[1].click(),
+            lambda p: p._search_facets_sidebar._error_buttons[1].click(),
+            lambda p: p._search_facets_sidebar._model_list.item(0).setSelected(True),
+        ],
+        ids=["manual_edit", "reviewed", "error_state", "model"],
+    )
+    def test_facet_change_after_search_is_pending(self, panel, change):
+        """PR #1690 Codex P2: 検索後にファセットだけを変えても未反映の変更として検出する。"""
+        panel._search_facets_sidebar.update_models(["openai/gpt-4o"])
+        panel.worker_service = Mock()
+        panel.worker_service.start_search.return_value = "search_1"
+        panel._on_search_requested()
+        assert panel.has_pending_changes() is False
+
+        change(panel)
+
+        assert panel.has_pending_changes() is True
+        assert not panel.ui.labelPendingChanges.isHidden()
+
     def test_changing_value_does_not_start_search(self, panel):
         panel.worker_service = Mock()
         panel._rating_chips.set_value("R")
@@ -304,6 +327,22 @@ class TestDatasetFilter:
         assert panel._condition_kwargs()["dataset_name"] is None
         assert panel._condition_kwargs()["dataset_version_name"] is None
         assert _chip_keys(panel) == []
+
+    def test_facets_reload_keeps_selected_models(self, panel):
+        """PR #1690 Codex P2: 取り込み後などにファセットを読み直しても、選択中のモデル条件は外れない。"""
+        sidebar = panel._search_facets_sidebar
+        sidebar.update_models(["model-a", "model-b"])
+        sidebar._model_list.item(1).setSelected(True)
+        panel.worker_service = Mock()
+        panel.worker_service.start_search.return_value = "search_1"
+        panel._on_search_requested()
+
+        panel._facets_generation = 3
+        panel._on_facets_loaded(3, SearchFacetsResult(model_ids=["model-c", "model-a"]))
+
+        assert panel._condition_kwargs()["model_filter"] == ["model-b"]
+        assert panel.has_pending_changes() is False
+        assert summary.KEY_MODEL in _chip_keys(panel)
 
     def test_facets_result_populates_datasets(self, panel):
         panel._facets_generation = 7
