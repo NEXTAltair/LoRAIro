@@ -25,7 +25,7 @@ def test_warmup_done_notifies_all_tabs():
         window, TagDbWarmupResult(reader_ready=True, tag_management_ready=True)
     )
 
-    for tab in (window.search_tab, window.annotate_tab, window.results_tab, window.export_tab):
+    for tab in (window.search_tab, window.annotate_tab, window.annotation_review_dialog, window.export_tab):
         tab.on_tag_db_ready.assert_called_once_with()
 
 
@@ -41,7 +41,7 @@ def test_warmup_failure_still_refreshes_tabs_without_raising():
 @pytest.mark.unit
 def test_warmup_done_skips_missing_tabs_and_closing_window():
     window = _fake_window()
-    window.results_tab = None
+    window.annotation_review_dialog = None
     window.export_tab = None
 
     MainWindow._on_tag_db_warmup_done(window, TagDbWarmupResult(True, True))

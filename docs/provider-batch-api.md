@@ -369,14 +369,14 @@ ADR 0057 §6 に基づき、終了コードは中央エラー境界がエラー�
 
 ## GUI 運用
 
-「ジョブ」タブからの投入機能を撤去した(#884 epic、ADR 0076 §3)ため、投入の入口と監視画面は別タブに分かれている。
+「ジョブ」タブからの投入機能を撤去した(#884 epic、ADR 0076 §3)ため、投入の入口と監視画面は分かれている。#1682 で「ジョブ」タブ自体を廃止し、監視画面はステータスバーの「内訳」パネルへ移した。
 
 - **投入入口(作成)**: 「アノテ」タブ(`AnnotateTabWidget`)。ステージング集合とモデルピッカー(`batch_model_selection`)で対象画像とモデルを選び、実行バーの「詳細設定 ▸」から開く `RunSettingsDialog` で **送信方式(`dispatch_mode`)** を `sync`(同期実行)か `batch_api`(非同期 Provider Batch API へ送信)から選ぶ。`batch_api` ではバッチ対応モデルのみが許可され、非対応モデルが混在すると拒否される(部分送信は行わない、ADR 0076 §2)。実行ボタンで送信すると、モデル 1 台につき 1 件の `provider_batch_jobs` 行が作成される。
-- **監視(専用)**: 「ジョブ」タブ(`JobsTabWidget`、メインウィンドウのタブペインに「ジョブ」として配置)。内部は `ProviderBatchJobWidget` で構成され、**作成入口(投入フォーム、モデルピッカー、ステージング)を持たない監視専用ビュー**である。タブを開くたびにジョブ一覧を自動で再読み込みする。
+- **監視(専用)**: ステータスバーの「内訳」ボタンで開く「実行の内訳・Batch API ジョブ」パネル内の `BatchJobsPanel`(旧ジョブタブ)。内部は `ProviderBatchJobWidget` で構成され、**作成入口(投入フォーム、モデルピッカー、ステージング)を持たない監視専用ビュー**である。パネルを開くたびにジョブ一覧を自動で再読み込みする。
 
-### ジョブタブの操作
+### Batch API ジョブ一覧の操作
 
-1. 「ジョブ」タブを開くと、Jobs テーブルにジョブ一覧が自動で表示される。
+1. ステータスバーの「内訳」を開くと、Jobs テーブルにジョブ一覧が自動で表示される。
 2. Jobs テーブルで対象行を選択すると、Detail 領域と Items 領域が自動で更新される。
 3. **`状態を確認`** ボタン(`buttonRefreshStatus`)でプロバイダーに問い合わせ、ステータスを更新する。
 4. **`キャンセル`** ボタン(`buttonCancel`)で対象ジョブのキャンセルを要求する(キャンセル可能なステータスでのみ有効)。
@@ -397,7 +397,7 @@ ADR 0057 §6 に基づき、終了コードは中央エラー境界がエラー�
 
 ### 「Batch APIインポート」メニュー操作との混同に注意
 
-GUI のメニューには別途 **「Batch APIインポート」** という項目がある。これはレガシー手動 OpenAI JSONL 取り込み(「[レガシー手動 OpenAI JSONL 取り込みとの違い](#レガシー手動-openai-jsonl-取り込みとの違い)」を参照)であり、Provider Batch ジョブキューとは別の機能である(`JobsTabWidget.start_batch_import()` スロット経由でジョブタブ内のインポートフローへ委譲される)。
+GUI のメニューには別途 **「Batch APIインポート」** という項目がある。これはレガシー手動 OpenAI JSONL 取り込み(「[レガシー手動 OpenAI JSONL 取り込みとの違い](#レガシー手動-openai-jsonl-取り込みとの違い)」を参照)であり、Provider Batch ジョブキューとは別の機能である(`BatchJobsPanel.start_batch_import()` スロット経由で「内訳」パネルのインポートフローへ委譲される。同パネルの「Batch API 結果ファイルを取り込む…」ボタンからも開ける)。
 
 ## ステータスマッピングと再実行方針
 
@@ -501,7 +501,7 @@ ADR 0038 §6 Notes では当初「プロバイダーの生ペイロード、リ�
 
 ## レガシー手動 OpenAI JSONL 取り込みとの違い
 
-`lorairo-cli annotate import-batch` と GUI の **「Batch APIインポート」** メニューは、手動で取得済みの OpenAI Batch API 結果 JSONL を LoRAIro へ取り込むレガシー機能である。新しい Provider Batch ジョブキュー(`lorairo-cli batch ...` および GUI のジョブタブ)とは独立した別経路として共存している。
+`lorairo-cli annotate import-batch` と GUI の **「Batch APIインポート」** メニューは、手動で取得済みの OpenAI Batch API 結果 JSONL を LoRAIro へ取り込むレガシー機能である。新しい Provider Batch ジョブキュー(`lorairo-cli batch ...` および GUI の「内訳」パネル)とは独立した別経路として共存している。
 
 | 観点 | `lorairo-cli annotate import-batch`(レガシー) | `lorairo-cli batch import`(新規) |
 |---|---|---|
@@ -512,7 +512,7 @@ ADR 0038 §6 Notes では当初「プロバイダーの生ペイロード、リ�
 | レスポンスのパース | LoRAIro 側の `BatchContentParser` | `image-annotator-lib` 側 |
 | 使い分け | すでに手動ダウンロード済みの古い JSONL がある場合 | 新規のジョブ投入および管理 |
 
-新規運用では Provider Batch ジョブキュー(`lorairo-cli batch` または GUI のジョブタブ)を使用する。
+新規運用では Provider Batch ジョブキュー(`lorairo-cli batch` または GUI の「内訳」パネル)を使用する。
 
 ## ADR と実装の差分
 

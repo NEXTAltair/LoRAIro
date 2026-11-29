@@ -174,7 +174,9 @@ def test_monitor_only_intent_is_explicit_in_ui(widget):
     """監視専用であることが UI 上で明示されること (ADR 0076 §3 / Phase 4c)。"""
     hint_text = widget.labelMonitorOnlyHint.text()
     assert "監視専用" in hint_text
-    assert "Annotate" in hint_text
+    # #1682: 作成導線は実在するボタン名 (アノテーションタブの「▶ Batch API 実行」) で案内する
+    assert "アノテーションタブ" in hint_text
+    assert "▶ Batch API 実行" in hint_text
 
 
 @pytest.mark.unit

@@ -88,7 +88,10 @@ def test_elapsed_updates_during_api_wait_and_saving(qtbot, monkeypatch):
     try:
         qtbot.waitUntil(lambda: entered.is_set() and widget._progress is not None)
         qtbot.waitUntil(lambda: phases[-1] is AnnotationPhase.RUNNING)
-        assert widget.progress_bar.maximum() == 0
+        # #1682: 枚数単位の不定バーは出さず、終わったモデル数の確定バー 1 本だけを出す
+        assert widget.progress_bar.maximum() == 12
+        assert widget.progress_bar.value() == 0
+        assert widget.phase_label.text() == "アノテーション実行中: モデル 1 / 12 (model-0)"
         assert "対象 500枚 / 12モデル" in widget.context_label.text()
         assert "%" not in widget.phase_label.text()
         assert "0件" not in widget.context_label.text()
@@ -99,12 +102,14 @@ def test_elapsed_updates_during_api_wait_and_saving(qtbot, monkeypatch):
         assert phases == [AnnotationPhase.PREPARING, AnnotationPhase.RUNNING]
         release_api.set()
         qtbot.waitUntil(lambda: saving.is_set() and phases[-1] is AnnotationPhase.SAVING)
-        assert widget.progress_bar.maximum() == 0
+        assert widget.progress_bar.maximum() == 12
+        assert widget.progress_bar.value() == 12
         assert widget._elapsed_timer.isActive()
         assert AnnotationPhase.COMPLETED not in phases
         release_save.set()
         qtbot.waitUntil(lambda: phases[-1] is AnnotationPhase.COMPLETED)
-        assert widget.progress_bar.value() == 100
+        assert widget.progress_bar.value() == 12
+        assert widget.phase_label.text() == "完了: 12 / 12 モデル"
         assert not widget._elapsed_timer.isActive()
         assert called_models == [f"model-{i}" for i in range(12)]
     finally:
@@ -117,16 +122,16 @@ def test_elapsed_updates_during_api_wait_and_saving(qtbot, monkeypatch):
 @pytest.mark.parametrize(
     "phase", [AnnotationPhase.COMPLETED, AnnotationPhase.FAILED, AnnotationPhase.CANCELED]
 )
-def test_terminal_stops_timer_and_indeterminate_bar(qtbot, progress, phase):
+def test_terminal_stops_timer_and_keeps_model_count_bar(qtbot, progress, phase):
     widget = AnnotationProgressWidget()
     qtbot.addWidget(widget)
     widget.set_progress(progress)
     assert widget._elapsed_timer.isActive()
     terminal = replace(progress, phase=phase, stopped_at=monotonic())
     widget.set_progress(terminal)
-    assert widget.progress_bar.maximum() == 100
+    assert widget.progress_bar.maximum() == 12
     assert not widget._elapsed_timer.isActive()
-    assert widget.progress_bar.value() == (100 if phase is AnnotationPhase.COMPLETED else 0)
+    assert widget.progress_bar.value() == (12 if phase is AnnotationPhase.COMPLETED else 0)
 
 
 def test_cancel_request_waits_for_worker_stop(qtbot, monkeypatch):
@@ -149,7 +154,8 @@ def test_cancel_request_waits_for_worker_stop(qtbot, monkeypatch):
     def request_cancel(**kwargs):
         worker.cancel()
         assert states[-1] is AnnotationPhase.CANCELING
-        assert widget.progress_bar.maximum() == 0
+        assert widget.progress_bar.maximum() == 1
+        assert widget.progress_bar.value() == 0
         assert widget._elapsed_timer.isActive()
         assert not canceled
         return {}
@@ -202,7 +208,7 @@ def test_gui_cancel_of_blocked_api_delivers_pending_then_terminal(qtbot, monkeyp
         worker.cancel()  # GUI thread, while the worker's event loop is blocked by the API.
         qtbot.waitUntil(lambda: phases[-1] is AnnotationPhase.CANCELING)
         assert widget._elapsed_timer.isActive()
-        assert widget.progress_bar.maximum() == 0
+        assert widget.progress_bar.maximum() == 1
         assert thread.isRunning()
         release.set()
         qtbot.waitUntil(lambda: phases[-1] is AnnotationPhase.CANCELED)
@@ -214,7 +220,9 @@ def test_gui_cancel_of_blocked_api_delivers_pending_then_terminal(qtbot, monkeyp
             AnnotationPhase.CANCELED,
         ]
         assert not widget._elapsed_timer.isActive()
-        assert widget.progress_bar.maximum() == 100
+        assert widget.progress_bar.maximum() == 1
+        # 中止はモデルの境目で効く。止める前に API が返ったモデルは完了として数える (ADR 0109)
+        assert widget.phase_label.text() == "アノテーションを中止しました (1 / 1 モデル完了)"
         save.assert_not_called()
     finally:
         release.set()
@@ -250,14 +258,15 @@ def test_statusbar_progress_survives_short_messages_and_tab_switch(qtbot, progre
     # 進捗は常設部品だけに出し、一時メッセージ (通知) 欄は使わない (ADR 0108)
     assert statusbar.currentMessage() == ""
     statusbar.showMessage("別の操作", 5000)
-    widget = service._annotation_widget
-    assert not widget.isHidden()
+    status_widget = service._annotation_widget
+    assert not status_widget.isHidden()
+    widget = status_widget.progress_widget
     assert statusbar.currentMessage() == "別の操作"
     service.on_worker_progress_updated("annotation_1", WorkerProgress(0, "", annotation_progress=progress))
     assert statusbar.currentMessage() == "別の操作"
     assert "対象 500枚 / 12モデル" in widget.context_label.text()
-    assert widget._progress.started_at == progress.started_at
-    assert widget.progress_bar.maximum() == 0
+    assert widget.progress.started_at == progress.started_at
+    assert widget.progress_bar.maximum() == 12
 
     tabs = QTabWidget()
     qtbot.addWidget(tabs)
@@ -280,7 +289,7 @@ def test_statusbar_progress_survives_short_messages_and_tab_switch(qtbot, progre
     assert not old_widget._elapsed_timer.isActive()
     assert new_widget._progress.started_at == progress.started_at
     assert "12分" in new_widget.context_label.text()
-    assert new_widget.progress_bar.maximum() == 0
+    assert new_widget.progress_bar.maximum() == 12
     entry.status = JobStatus.CANCELING
     entry.annotation_progress = replace(progress, phase=AnnotationPhase.CANCELING)
     jobs.set_entries([entry])
@@ -302,17 +311,20 @@ def test_global_progress_ignores_older_job_terminals(qtbot, progress):
     service.on_worker_progress_updated(
         "annotation_a", WorkerProgress(100, "", annotation_progress=old_terminal)
     )
+    status_widget = service._annotation_widget
     assert service._annotation_worker_id == "annotation_b"
-    assert service._annotation_widget._progress == newer
-    assert service._annotation_widget._elapsed_timer.isActive()
+    assert status_widget.progress == newer
+    assert status_widget.progress_widget._elapsed_timer.isActive()
     own_terminal = replace(newer, phase=AnnotationPhase.FAILED, stopped_at=monotonic())
-    assert not service._annotation_widget.isHidden()
+    assert not status_widget.isHidden()
     service.on_worker_progress_updated(
         "annotation_b", WorkerProgress(0, "", annotation_progress=own_terminal)
     )
-    assert not service._annotation_widget._elapsed_timer.isActive()
-    # 進行中のアノテーションが無くなったら部品を隠す
-    assert service._annotation_widget.isHidden()
+    assert not status_widget.progress_widget._elapsed_timer.isActive()
+    # #1682: 終端後もモーダルを出さず 1 行を終端表示で残す。中止ボタンは隠す
+    assert not status_widget.isHidden()
+    assert status_widget.cancel_button.isHidden()
+    assert status_widget.progress_widget.phase_label.text().startswith("アノテーションが失敗しました")
 
 
 @pytest.mark.parametrize(
@@ -329,25 +341,28 @@ def test_global_progress_returns_to_older_active_job(qtbot, progress, terminal):
     service.on_worker_progress_updated(
         "annotation_b", WorkerProgress(0, "", annotation_progress=b_terminal)
     )
-    widget = service._annotation_widget
+    status_widget = service._annotation_widget
+    widget = status_widget.progress_widget
     assert service._annotation_worker_id == "annotation_a"
-    assert widget._progress == progress
-    assert widget._progress.started_at == progress.started_at
+    assert widget.progress == progress
+    assert widget.progress.started_at == progress.started_at
     assert widget._elapsed_timer.isActive()
-    assert widget.progress_bar.maximum() == 0
+    assert widget.progress_bar.maximum() == 12
     # Duplicate terminal delivery must not take the display back from the active job.
     service.on_worker_progress_updated(
         "annotation_b", WorkerProgress(0, "", annotation_progress=b_terminal)
     )
-    assert widget._progress == progress
-    assert not widget.isHidden()
+    assert widget.progress == progress
+    assert not status_widget.isHidden()
     a_terminal = replace(progress, phase=terminal, stopped_at=monotonic())
     service.on_worker_progress_updated(
         "annotation_a", WorkerProgress(0, "", annotation_progress=a_terminal)
     )
-    assert widget._progress == a_terminal
+    assert widget.progress == a_terminal
     assert not widget._elapsed_timer.isActive()
-    assert widget.isHidden()
+    # #1682: 終端後も 1 行は完了表示として残り、中止ボタンだけ隠れる
+    assert not status_widget.isHidden()
+    assert status_widget.cancel_button.isHidden()
     assert not service._active_annotation_progress
 
 
@@ -359,8 +374,8 @@ def test_first_progress_accepts_negative_synthetic_start_time(qtbot, progress):
     synthetic = replace(progress, started_at=-261.30653696)
     service.on_worker_progress_updated("annotation_a", WorkerProgress(0, "", annotation_progress=synthetic))
     assert service._annotation_widget is not None
-    assert service._annotation_widget._progress == synthetic
-    assert service._annotation_widget._elapsed_timer.isActive()
+    assert service._annotation_widget.progress == synthetic
+    assert service._annotation_widget.progress_widget._elapsed_timer.isActive()
 
 
 def test_cancel_during_save_preserves_committed_result_and_finished_signal(qtbot, monkeypatch):
@@ -496,11 +511,11 @@ def test_waiting_for_memory_shows_reason_in_statusbar_widget(qtbot, progress):
 
     service.on_worker_progress_updated("annotation_1", WorkerProgress(0, "", annotation_progress=waiting))
 
-    widget = service._annotation_widget
-    assert not widget.isHidden()
-    assert widget.phase_label.text() == "空きメモリの回復待ち"
+    assert not service._annotation_widget.isHidden()
+    widget = service._annotation_widget.progress_widget
+    assert widget.phase_label.text() == "空きメモリの回復待ち: モデル 1 / 12"
     assert widget.detail_label.text() == waiting.note
-    assert widget.progress_bar.maximum() == 0
+    assert widget.progress_bar.maximum() == 12
     assert widget._elapsed_timer.isActive()
 
 
@@ -519,3 +534,46 @@ def test_terminal_detail_uses_result_summary_not_note(progress):
         result_summary="中止しました。完了した 1モデルの結果は保存済みです",
     )
     assert canceled.detail_text() == "中止しました。完了した 1モデルの結果は保存済みです"
+
+
+def test_worker_reports_model_states_at_each_model_boundary(monkeypatch):
+    """#1682: worker はモデルの境目ごとにモデル別状態を送り、失敗モデルと失敗画像数を確定する。"""
+    from lorairo.services.annotation_progress import ModelRunStatus
+
+    runner = Mock()
+
+    def execute_annotation(**kwargs):
+        if kwargs["litellm_model_ids"] == ["model-b"]:
+            raise RuntimeError("api down")
+        return {}
+
+    runner.execute_annotation.side_effect = execute_annotation
+    registry = Mock()
+    registry.get_available_models.return_value = []
+    worker = AnnotationWorker(
+        runner, ["/a.jpg", "/b.jpg"], ["model-a", "model-b", "model-c"], Mock(), registry
+    )
+    monkeypatch.setattr(worker, "_refresh_input_phash_cache", lambda: None)
+    monkeypatch.setattr(worker, "_apply_refusal_prefilter", lambda: [])
+    monkeypatch.setattr(worker, "_save_error_records", lambda *args, **kwargs: None)
+    monkeypatch.setattr(worker, "_save_results_to_database", lambda results: (0, 0, [], {}))
+    snapshots = []
+    worker.progress_updated.connect(lambda event: snapshots.append(event.annotation_progress))
+
+    worker.run()
+
+    running = [s for s in snapshots if s.phase is AnnotationPhase.RUNNING]
+    assert [s.status_line() for s in running] == [
+        "アノテーション実行中: モデル 1 / 3 (model-a)",
+        "アノテーション実行中: モデル 2 / 3 (model-b)",
+        "アノテーション実行中: モデル 3 / 3 (model-c)",
+    ]
+    assert [s.finished_models for s in running] == [0, 1, 2]
+    final = snapshots[-1]
+    assert final.phase is AnnotationPhase.COMPLETED
+    assert [(m.model_id, m.status, m.failed_images) for m in final.model_states] == [
+        ("model-a", ModelRunStatus.COMPLETED, 0),
+        ("model-b", ModelRunStatus.FAILED, 2),
+        ("model-c", ModelRunStatus.COMPLETED, 0),
+    ]
+    assert final.status_line() == "完了: 2 / 3 成功・1 失敗"

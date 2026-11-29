@@ -504,27 +504,29 @@ class TestTabChangedHandler:
         MainWindow._on_main_tab_changed(mock_window, 2)
         mock_window._refresh_batch_tag_staging.assert_called_once()
 
-    def test_on_main_tab_changed_jobs_tab_refreshes_jobs(self):
+    def test_removed_jobs_results_errors_tab_handlers(self):
+        """#1682: ジョブ / 結果 / エラータブは廃止し、タブ切替の再計算ハンドラも持たない。"""
+        from lorairo.gui.window.main_window import MainWindow
+
+        for name in (
+            "_refresh_jobs_tab",
+            "_refresh_results_tab",
+            "_refresh_errors_tab",
+            "_navigate_to_jobs_tab",
+        ):
+            assert not hasattr(MainWindow, name)
+
+    def test_on_main_tab_changed_map_tab_has_no_refresh(self):
+        """dispatch 表に無いタブ (マップ等) へ切り替えても他タブの再計算は走らない。"""
         from lorairo.gui.window.main_window import MainWindow
 
         mock_window = Mock()
-        jobs_widget = Mock()
-        mock_window.jobs_tab = jobs_widget
-        mock_window.tabWidgetMainMode.widget.return_value = jobs_widget
+        map_container = Mock()
+        mock_window.tabWidgetMainMode.widget.return_value = map_container
         MainWindow._on_main_tab_changed(mock_window, 3)
-        # dispatch 表は widget 同一性で一致した delegate へ委譲する
-        mock_window._refresh_jobs_tab.assert_called_once()
-
-    def test_on_main_tab_changed_errors_tab_refreshes(self):
-        from lorairo.gui.window.main_window import MainWindow
-
-        mock_window = Mock()
-        errors_container = Mock()
-        mock_window.tabErrors = errors_container
-        mock_window.tabWidgetMainMode.widget.return_value = errors_container
-        MainWindow._on_main_tab_changed(mock_window, 5)
-        # #871: タブ切替は _refresh_errors_tab (= ErrorsTabWidget.refresh) へ委譲する
-        mock_window._refresh_errors_tab.assert_called_once()
+        mock_window._refresh_search_tab.assert_not_called()
+        mock_window._refresh_batch_tag_staging.assert_not_called()
+        mock_window._refresh_export_tab.assert_not_called()
 
     def test_on_main_tab_changed_export_tab_syncs_staging(self):
         """Phase 5: エクスポートタブ表示時はステージング集合を再読込する。"""
@@ -771,7 +773,7 @@ class TestErrorHandlers:
     """エラーハンドラのテスト"""
 
     # NOTE: _on_error_resolve / _on_errors_resolve_group は #871 で ErrorsTabWidget へ
-    # 移設したため、resolve 振る舞いの検証は tests/unit/gui/tab/test_errors_tab.py に移動。
+    # 移設したため、resolve 振る舞いの検証は tests/unit/gui/widgets/test_error_list_dialog.py に移動。
 
     def test_on_batch_import_error_shows_critical_and_updates_widget(self):
         from lorairo.gui.window.main_window import MainWindow
@@ -926,7 +928,7 @@ class TestAnnotationExecuteWrapper:
     警告することを検証する (旧 MainWindow.start_annotation の UX を保全)。
     """
 
-    def test_delegates_and_navigates_when_started(self) -> None:
+    def test_delegates_without_tab_navigation_when_started(self) -> None:
         from unittest.mock import Mock
 
         from lorairo.gui.window.main_window import MainWindow
@@ -940,11 +942,12 @@ class TestAnnotationExecuteWrapper:
 
         # #1099: 実行ボタンが渡す dispatch_mode を controller へ伝搬する
         mock_window.annotation_workflow_controller.start_annotation.assert_called_once_with("batch_api")
-        # #1102: 開始成功時は Jobs タブへ遷移する
-        mock_window._navigate_to_jobs_tab.assert_called_once_with()
+        # #1682: 実行開始時にタブは移動しない。「内訳」の前回分の失敗画像だけクリアする
+        mock_window.tabWidgetMainMode.setCurrentWidget.assert_not_called()
+        mock_window.run_details_dialog.start_new_run.assert_called_once_with()
 
-    def test_no_navigation_when_start_rejected(self) -> None:
-        """#1102 Codex P2: 実行が開始前に拒否された場合は Jobs へ遷移しない。"""
+    def test_no_reset_when_start_rejected(self) -> None:
+        """実行が開始前に拒否された場合は「内訳」の前回結果を消さない (#1682)。"""
         from unittest.mock import Mock
 
         from lorairo.gui.window.main_window import MainWindow
@@ -957,7 +960,7 @@ class TestAnnotationExecuteWrapper:
         MainWindow._on_annotation_execute_requested(mock_window, "sync")
 
         mock_window.annotation_workflow_controller.start_annotation.assert_called_once_with("sync")
-        mock_window._navigate_to_jobs_tab.assert_not_called()
+        mock_window.run_details_dialog.start_new_run.assert_not_called()
 
     def test_warns_when_controller_missing(self) -> None:
         from unittest.mock import Mock, patch
@@ -970,8 +973,8 @@ class TestAnnotationExecuteWrapper:
         with patch("lorairo.gui.window.main_window.show_warning") as mock_warning:
             MainWindow._on_annotation_execute_requested(mock_window, "sync")
             mock_warning.assert_called_once()
-        # controller 未初期化なら Jobs 遷移もしない
-        mock_window._navigate_to_jobs_tab.assert_not_called()
+        # controller 未初期化なら「内訳」の前回結果も消さない
+        mock_window.run_details_dialog.start_new_run.assert_not_called()
         # #1156 (Codex P2): controller 未初期化でも連打ガードを解除する (永久ロック防止)
         mock_window.annotate_tab.set_execution_running.assert_called_once_with(False)
 
@@ -992,7 +995,7 @@ class TestAnnotationExecuteWrapper:
 
         # try/finally で started=False として再有効化される (永久ロック防止)
         mock_window.annotate_tab.set_execution_running.assert_called_once_with(False)
-        mock_window._navigate_to_jobs_tab.assert_not_called()
+        mock_window.run_details_dialog.start_new_run.assert_not_called()
 
     def test_locks_execute_buttons_when_started(self) -> None:
         """#1156: 開始成功で実行ボタンをロック (連打多重投入防止)。"""
@@ -1083,46 +1086,6 @@ class TestExecuteButtonReset:
         mock_window._reset_annotation_execute_buttons.assert_called_once_with()
 
 
-class TestNavigateToJobsTab:
-    """#1102: アノテーション実行後の Jobs タブ遷移。"""
-
-    def test_navigates_to_jobs_tab_when_present(self) -> None:
-        from unittest.mock import Mock
-
-        from lorairo.gui.window.main_window import MainWindow
-
-        mock_window = Mock()
-        mock_window.tabWidgetMainMode.indexOf.return_value = 3
-
-        MainWindow._navigate_to_jobs_tab(mock_window)
-
-        mock_window.tabWidgetMainMode.setCurrentWidget.assert_called_once_with(mock_window.jobs_tab)
-
-    def test_no_navigation_when_jobs_tab_missing(self) -> None:
-        from unittest.mock import Mock
-
-        from lorairo.gui.window.main_window import MainWindow
-
-        mock_window = Mock()
-        mock_window.jobs_tab = None
-
-        MainWindow._navigate_to_jobs_tab(mock_window)
-
-        mock_window.tabWidgetMainMode.setCurrentWidget.assert_not_called()
-
-    def test_no_navigation_when_jobs_tab_not_inserted(self) -> None:
-        from unittest.mock import Mock
-
-        from lorairo.gui.window.main_window import MainWindow
-
-        mock_window = Mock()
-        mock_window.tabWidgetMainMode.indexOf.return_value = -1
-
-        MainWindow._navigate_to_jobs_tab(mock_window)
-
-        mock_window.tabWidgetMainMode.setCurrentWidget.assert_not_called()
-
-
 class TestKeyboardNavigationAndStartupWarnings:
     """#1552 / #1569 / #1572 の MainWindow 統合テスト。"""
 
@@ -1173,9 +1136,9 @@ class TestKeyboardNavigationAndStartupWarnings:
         MainWindow._refresh_active_tab(mock_window)
         mock_window.annotate_tab.refresh_model_selection.assert_called_once_with()
 
-        mock_window.tabWidgetMainMode.currentWidget.return_value = mock_window.jobs_tab
+        mock_window.tabWidgetMainMode.currentWidget.return_value = mock_window.tabExport
         MainWindow._refresh_active_tab(mock_window)
-        mock_window.jobs_tab.refresh.assert_called_once_with()
+        mock_window.export_tab.refresh.assert_called_once_with()
 
     def test_handle_escape_shortcut_cancels_crop_or_deselects(self) -> None:
         from lorairo.gui.window.main_window import MainWindow
