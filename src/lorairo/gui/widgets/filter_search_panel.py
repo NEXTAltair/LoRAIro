@@ -135,6 +135,9 @@ _GENERATION_TOOL_OPTIONS: list[tuple[str | None, str]] = [
 # 保存済みお気に入りに残る旧表記 → 現行の値 (Issue #1483 / #1567)
 _GENERATION_VALUE_ALIASES: dict[str, str] = {"no_metadata": "none", "sd_webui": "a1111"}
 
+# 「効いている条件」のチップ本文の最大表示幅 (px)。超える部分は省略し、全文はツールチップに出す。
+_ACTIVE_CHIP_TEXT_MAX_WIDTH = 200
+
 # 「効いている条件」の key → 属するまとまり (Issue #1681)。まとまりの見出しの件数に使う。
 _SECTION_KEYS: dict[str, frozenset[str]] = {
     "image_state": frozenset(
@@ -397,6 +400,10 @@ class FilterSearchPanel(QWidget):
 
         # データセットの版 (確定済み) の一覧 (Issue #1681)
         self._dataset_versions: list[VersionSummary] = []
+        # 版の一覧は背景で取得する。取得前にお気に入りなどで復元したデータセット / 版は、
+        # 「存在しない」と捨てずに名前のまま保留し、一覧が届いたときに確かめる (PR #1690 Codex P2)。
+        self._dataset_versions_loaded = False
+        self._pending_dataset: tuple[str, str | None] | None = None
         # 最後に実行した検索の条件 (検索に渡す全条件)。未反映の変更の判定に使う。
         self._applied_conditions: dict[str, Any] | None = None
         # 「効いている条件」の表示中の内容 (同じなら作り直さない)
@@ -448,6 +455,10 @@ class FilterSearchPanel(QWidget):
         ):
             hint.setStyleSheet(hint_qss)
         ui.labelPendingChanges.setStyleSheet(f"color: {theme.WARN}; font-size: {theme.FONT_SIZE_SMALL}px;")
+        # スクロール領域の外の枠は、中身の最小幅をパネルへ伝えない (伝わるとウィンドウを押し広げる)。
+        # 中身が収まらない幅では、はみ出した分を切り詰める (PR #1690)
+        for frame in (ui.frameKeyword, ui.frameActiveConditions, ui.frameFooter):
+            frame.setMinimumWidth(1)
 
         # キーワード欄の下: お気に入り
         self._put_in_host(ui.favoriteFilterHost, self._favorite_filter)
@@ -609,8 +620,8 @@ class FilterSearchPanel(QWidget):
             summary.KEY_SCORE: partial(self._reset_range_slider, self.score_range_slider),
             summary.KEY_MIN_RESOLUTION: partial(ui.comboMinResolution.setCurrentIndex, 0),
             summary.KEY_DATE: self._clear_date_filter,
-            summary.KEY_DATASET: partial(ui.comboDataset.setCurrentIndex, 0),
-            summary.KEY_DATASET_VERSION: partial(ui.comboDatasetVersion.setCurrentIndex, 0),
+            summary.KEY_DATASET: self._clear_dataset_condition,
+            summary.KEY_DATASET_VERSION: self._clear_dataset_version_condition,
             summary.KEY_GENERATION_STATUS: partial(ui.comboGenerationStatus.setCurrentIndex, 0),
             summary.KEY_GENERATION_TOOL: partial(ui.comboGenerationTool.setCurrentIndex, 0),
             summary.KEY_GENERATION_MODEL: ui.lineEditGenerationModel.clear,
@@ -1078,6 +1089,7 @@ class FilterSearchPanel(QWidget):
     def _on_dataset_changed(self, index: int) -> None:
         """データセットの選択変更: 版の選択肢をそのデータセットの確定済みの版で作り直す。"""
         del index
+        self._pending_dataset = None
         self._rebuild_version_combo(self._selected_dataset_name(), None)
         self._on_filter_value_changed()
 
@@ -1100,6 +1112,9 @@ class FilterSearchPanel(QWidget):
             versions: 確定済みの版の一覧 (作業中の版は呼び出し側で除く)。
         """
         self._dataset_versions = [v for v in versions if not v.is_working]
+        self._dataset_versions_loaded = True
+        pending = self._pending_dataset
+        self._pending_dataset = None
         current_dataset = self._selected_dataset_name()
         current_version = self._selected_dataset_version_name()
         combo = self.ui.comboDataset
@@ -1114,7 +1129,22 @@ class FilterSearchPanel(QWidget):
         finally:
             combo.blockSignals(False)
         self._rebuild_version_combo(self._selected_dataset_name(), current_version)
+        if pending is not None:
+            # 一覧が届く前に復元したデータセット / 版を、ここで確かめて適用する
+            self._restore_dataset(*pending)
         self._on_filter_value_changed()
+
+    def _clear_dataset_condition(self) -> None:
+        """データセット (と版) の条件を外す。保留中の復元も取り消す。"""
+        self._pending_dataset = None
+        self.ui.comboDataset.setCurrentIndex(0)
+
+    def _clear_dataset_version_condition(self) -> None:
+        """版の条件だけを外す (データセットは残す)。"""
+        if self._pending_dataset is not None:
+            self._pending_dataset = (self._pending_dataset[0], None)
+            return
+        self.ui.comboDatasetVersion.setCurrentIndex(0)
 
     def _rebuild_version_combo(self, dataset_name: str | None, keep_version: str | None) -> None:
         """版の選択肢を作り直す。keep_version が一覧にあれば選んだままにする。"""
@@ -1136,10 +1166,14 @@ class FilterSearchPanel(QWidget):
             combo.blockSignals(False)
 
     def _selected_dataset_name(self) -> str | None:
+        if self._pending_dataset is not None:
+            return self._pending_dataset[0]
         data = self.ui.comboDataset.currentData()
         return data if isinstance(data, str) and data else None
 
     def _selected_dataset_version_name(self) -> str | None:
+        if self._pending_dataset is not None:
+            return self._pending_dataset[1]
         data = self.ui.comboDatasetVersion.currentData()
         return data if isinstance(data, str) and data else None
 
@@ -1481,8 +1515,13 @@ class FilterSearchPanel(QWidget):
                 widget.hide()
                 widget.deleteLater()
         for condition in labels:
+            # 長い条件 (生成プロンプト・複数モデル等) でチップの最小幅がパネル外へ伝わり、
+            # ウィンドウを押し広げないよう本文を省略表示する。全文はツールチップに出す (PR #1690)
             chip = RemovableChip(
-                condition.label, remove_tooltip="この条件を外す", parent=self._active_conditions_container
+                condition.label,
+                remove_tooltip="この条件を外す",
+                max_text_width=_ACTIVE_CHIP_TEXT_MAX_WIDTH,
+                parent=self._active_conditions_container,
             )
             chip.setProperty("conditionKey", condition.key)
             chip.removed.connect(partial(self.remove_condition, condition.key))
@@ -1587,9 +1626,17 @@ class FilterSearchPanel(QWidget):
         combo.setCurrentIndex(combo.findData(_CUSTOM_MIN_RESOLUTION))
 
     def _restore_dataset(self, dataset_name: Any, version_name: Any) -> None:
-        """保存されたデータセット / 版を名前で復元する。見つからない条件は外して通知する。"""
+        """保存されたデータセット / 版を名前で復元する。見つからない条件は外して通知する。
+
+        版の一覧がまだ届いていない間は「見つからない」と判断できないため、名前のまま保留し、
+        :meth:`set_dataset_versions` で確かめる。保留中も検索条件には名前のまま入る。
+        """
+        self._pending_dataset = None
         self.ui.comboDataset.setCurrentIndex(0)
         if not dataset_name:
+            return
+        if not self._dataset_versions_loaded:
+            self._pending_dataset = (str(dataset_name), str(version_name) if version_name else None)
             return
         index = self.ui.comboDataset.findData(str(dataset_name))
         if index < 0:
@@ -1748,7 +1795,7 @@ class FilterSearchPanel(QWidget):
         self._rating_combine_toggle.set_value("and")
         self._reset_range_slider(self.score_range_slider)
 
-        self.ui.comboDataset.setCurrentIndex(0)
+        self._clear_dataset_condition()
 
         # 生成メタデータフィルターをリセット (Issue #1483)
         self.ui.comboGenerationStatus.setCurrentIndex(0)

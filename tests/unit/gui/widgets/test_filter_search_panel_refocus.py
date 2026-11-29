@@ -440,6 +440,46 @@ class TestDatasetFilter:
         assert "データセット" not in query[1]
 
 
+class TestWidthIsBounded:
+    """PR #1690 Codex P2: 長い条件や名前でパネルの最小幅が広がり、ウィンドウを押し広げない。"""
+
+    def test_long_conditions_do_not_widen_panel(self, qtbot, panel):
+        baseline = panel.minimumSizeHint().width()
+        panel.ui.lineEditGenerationPrompt.setText("masterpiece, best quality, " * 40)
+        models = [f"provider/very-long-model-name-for-width-check-{i:02d}" for i in range(12)]
+        panel._search_facets_sidebar.update_models(models)
+        for i in range(len(models)):
+            panel._search_facets_sidebar._model_list.item(i).setSelected(True)
+        panel.set_dataset_versions([_version("d" * 120, "v" * 80, 1)])
+        panel.ui.comboDataset.setCurrentIndex(1)
+
+        assert len(_chips(panel)) >= 3
+        assert panel.minimumSizeHint().width() <= max(baseline, 400)
+        for chip in _chips(panel):
+            assert chip.sizeHint().width() < 300
+            assert chip._body.toolTip() == chip.text() or not chip._body.text().endswith("…")
+
+    def test_long_favorite_name_does_not_widen_panel(self, panel):
+        baseline = panel.minimumSizeHint().width()
+        long_name = "お気に入り" * 40
+        chip = panel._favorite_filter._build_query_chip(long_name, {"min_resolution": 1024})
+        panel._favorite_filter._chip_layout.addWidget(chip)
+        panel._favorite_filter.setChecked(True)
+
+        assert chip.sizeHint().width() < 300
+        assert panel.minimumSizeHint().width() <= max(baseline, 400)
+
+    def test_panel_fits_narrow_window_with_long_conditions(self, qtbot, panel):
+        """スクロール外の枠の中身が長くても、狭い幅のまま「検索実行」がパネル内に見える (offscreen 実測)。"""
+        panel.ui.lineEditGenerationPrompt.setText("x" * 800)
+        panel.resize(300, 600)
+        panel.show()
+        qtbot.waitExposed(panel)
+        qtbot.wait(20)
+        assert panel.width() == 300
+        assert _visible_in_panel(panel, panel.ui.buttonApply)
+
+
 class TestFavorites:
     def test_roundtrip_saves_dataset_and_resolution_by_name(self, panel):
         panel.set_dataset_versions(_versions())
@@ -457,6 +497,49 @@ class TestFavorites:
 
         assert panel.get_current_conditions() == saved
         assert panel.ui.comboMinResolution.currentData() == "custom"
+
+    def test_favorite_before_versions_load_is_kept_and_applied_later(self, panel):
+        """PR #1690 Codex P2: 版の一覧が届く前に選んだお気に入りのデータセット / 版を捨てない。"""
+        saved = panel.get_current_conditions()
+        saved.update({"dataset_name": "char_a", "dataset_version_name": "v2"})
+
+        panel.apply_conditions(saved)
+
+        # 一覧が届く前も条件は名前のまま効いており、「見つからない」通知も出さない
+        kwargs = panel._condition_kwargs()
+        assert (kwargs["dataset_name"], kwargs["dataset_version_name"]) == ("char_a", "v2")
+        assert panel._status_label.isHidden()
+        assert summary.KEY_DATASET in _chip_keys(panel)
+
+        panel.set_dataset_versions(_versions())
+
+        assert panel.ui.comboDataset.currentData() == "char_a"
+        assert panel.ui.comboDatasetVersion.currentData() == "v2"
+        assert panel.get_current_conditions()["dataset_version_name"] == "v2"
+        assert panel._status_label.isHidden()
+
+    def test_pending_missing_dataset_is_dropped_after_load(self, panel):
+        saved = panel.get_current_conditions()
+        saved.update({"dataset_name": "gone", "dataset_version_name": None})
+        panel.apply_conditions(saved)
+
+        panel.set_dataset_versions(_versions())
+
+        assert panel._condition_kwargs()["dataset_name"] is None
+        assert "gone" in panel._status_label.text()
+
+    def test_pending_dataset_can_be_removed_before_load(self, panel):
+        saved = panel.get_current_conditions()
+        saved.update({"dataset_name": "char_a", "dataset_version_name": "v2"})
+        panel.apply_conditions(saved)
+
+        panel.remove_condition(summary.KEY_DATASET_VERSION)
+        assert panel._condition_kwargs()["dataset_version_name"] is None
+        panel.remove_condition(summary.KEY_DATASET)
+        assert panel._condition_kwargs()["dataset_name"] is None
+
+        panel.set_dataset_versions(_versions())
+        assert panel._condition_kwargs()["dataset_name"] is None
 
     def test_missing_dataset_is_dropped_with_notice(self, panel):
         panel.set_dataset_versions(_versions())

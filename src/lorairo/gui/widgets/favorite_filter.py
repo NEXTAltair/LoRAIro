@@ -35,6 +35,10 @@ ConditionsGetter = Callable[[], dict[str, Any]]
 ConditionsApplier = Callable[[dict[str, Any]], None]
 
 
+# お気に入りチップ本文の最大表示幅 (px)。超える部分は省略し、全文はツールチップに出す。
+_CHIP_TEXT_MAX_WIDTH = 220
+
+
 class FavoriteFilterPanel(QGroupBox):
     """お気に入りフィルタの一覧表示 + 保存/読込/削除を担う Panel。
 
@@ -189,7 +193,10 @@ class FavoriteFilterPanel(QGroupBox):
         """
         summary = self._summarize_conditions(conditions)
         label = f"★ {name}" + (f"  {summary}" if summary else "")
-        chip = RemovableChip(label, clickable=True, radius=theme.RADIUS_CHIP)
+        # 長い名前・要約でチップの最小幅が検索パネルの幅を押し広げないよう、本文は省略表示する
+        chip = RemovableChip(
+            label, clickable=True, radius=theme.RADIUS_CHIP, max_text_width=_CHIP_TEXT_MAX_WIDTH
+        )
         chip.setToolTip(f"{name} を適用" + (f" ({summary})" if summary else ""))
         chip.clicked.connect(lambda n=name: self._load_by_name(n))
         chip.removed.connect(lambda n=name: self._delete_by_name(n))
