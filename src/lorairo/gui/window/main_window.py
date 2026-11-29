@@ -1758,6 +1758,16 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         Args:
             dispatch_mode: 押下した実行ボタンが指定する送信方式 ("sync" / "batch_api")。
         """
+        MainWindow._start_annotation_guarded(self, dispatch_mode, None)
+
+    def _start_annotation_guarded(self, dispatch_mode: str, image_paths: list[str] | None) -> None:
+        """連打ガードと「内訳」のリセットを伴ってアノテーションを開始する。
+
+        Args:
+            dispatch_mode: 送信方式 ("sync" / "batch_api")。
+            image_paths: 対象画像を明示する場合のパス (失敗分やり直し, #1682)。None なら
+                アノテーションタブのステージングを対象にする (従来どおり)。
+        """
         if self.annotation_workflow_controller is None:
             show_warning(
                 self,
@@ -1775,7 +1785,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # 開始成功時の再有効化は worker 終端シグナル / async dispatch thread 終了で行う。
         started = False
         try:
-            started = self.annotation_workflow_controller.start_annotation(dispatch_mode)
+            if image_paths is None:
+                started = self.annotation_workflow_controller.start_annotation(dispatch_mode)
+            else:
+                started = self.annotation_workflow_controller.start_annotation(
+                    dispatch_mode, image_paths=image_paths
+                )
         finally:
             if self.annotate_tab is not None:
                 self.annotate_tab.set_execution_running(started)
@@ -2191,16 +2206,16 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             except Exception as e:
                 logger.debug(f"Failed to resolve metadata for image {img_id}: {e}")
 
-    def _restage_failed_annotation_paths(self, failed_paths: list[str]) -> int:
+    def _restage_failed_annotation_paths(self, failed_paths: list[str]) -> list[int]:
         """アノテーション失敗画像をステージングへ再登録する (#1557, Codex P2 #4532613341)。
 
         #1682: タブは移動しない (やり直しは「内訳」パネルから続けて実行する)。
 
         Returns:
-            再ステージングした画像数。
+            再ステージング対象として解決できた画像 ID。
         """
         if not failed_paths or self.staging_state_manager is None:
-            return 0
+            return []
         image_ids: list[int] = []
         for path_str in failed_paths:
             img_id = MainWindow._resolve_failed_image_id(self, path_str)
@@ -2211,23 +2226,30 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if image_ids:
             self.staging_state_manager.add_image_ids(image_ids)
             self.statusBar().showMessage(f"{len(image_ids)} 件の失敗画像を再ステージングしました", 3000)
-        return len(image_ids)
+        return image_ids
 
     @Slot(list)
     def _retry_failed_annotation(self, failed_paths: list[str]) -> None:
         """「内訳」の「失敗分をやり直す」: 失敗画像を再ステージングして同期実行を始める (#1682)。
 
         旧完了サマリーの「失敗分を再ステージング」→ 手動で再実行、の 2 手を 1 クリックにする。
-        既に結果のある画像はモデルごとに推論から外れるため (ADR 0109)、再実行の対象は
-        実質的に失敗した画像に限られる。
+        再実行の対象は失敗画像の解決済みパスだけを明示して渡す。アクティブなタブや検索の
+        選択には依存しない (Codex P2: アノテーションタブ非表示時に検索の選択を対象にしない)。
 
         Args:
             failed_paths: 失敗画像のパス (または image_id 文字列)。
         """
-        if MainWindow._restage_failed_annotation_paths(self, failed_paths) <= 0:
+        image_ids = MainWindow._restage_failed_annotation_paths(self, failed_paths)
+        if not image_ids:
             self.statusBar().showMessage("やり直す画像をステージングへ戻せませんでした", 5000)
             return
-        MainWindow._on_annotation_execute_requested(self, "sync")
+        annotate_tab = getattr(self, "annotate_tab", None)
+        id_paths = annotate_tab.staged_id_path_map() if annotate_tab is not None else {}
+        retry_paths = [id_paths[image_id] for image_id in image_ids if image_id in id_paths]
+        if not retry_paths:
+            self.statusBar().showMessage("やり直す画像のファイルが見つかりませんでした", 5000)
+            return
+        MainWindow._start_annotation_guarded(self, "sync", retry_paths)
 
     def _on_annotation_error(self, error_msg: str) -> None:
         # #1156: 同期アノテ失敗で実行ボタンを再有効化する

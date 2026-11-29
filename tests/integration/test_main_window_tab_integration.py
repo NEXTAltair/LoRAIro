@@ -269,14 +269,24 @@ class TestMainWindowTabInitialization:
 class TestAnnotationRunStatusBar:
     """#1682: ステータスバーのアノテーション 1 行・中止・内訳の配線"""
 
-    def test_status_line_is_in_status_bar_and_hidden_until_run(self, main_window_with_tabs):
+    def test_details_entry_is_reachable_before_any_run(self, main_window_with_tabs):
+        """#1682 Codex P1: 起動直後 (進捗受信前) でも「内訳」から Batch API ジョブ一覧を開ける。"""
         from lorairo.gui.widgets.annotation_run_status_widget import AnnotationRunStatusWidget
 
         window = main_window_with_tabs
         widget = window.progress_state_service.annotation_status_widget
         assert isinstance(widget, AnnotationRunStatusWidget)
         assert window.statusBar().isAncestorOf(widget)
-        assert widget.isHidden()
+        # 進捗の 1 行と「中止」は実行まで出さないが、「内訳」は常設する
+        assert not widget.isHidden()
+        assert not widget.details_button.isHidden()
+        assert widget.progress_widget.isHidden()
+        assert widget.cancel_button.isHidden()
+
+        widget.details_button.click()
+        assert window.run_details_dialog.isVisible()
+        assert window.run_details_dialog.isAncestorOf(window.batch_jobs_panel)
+        window.run_details_dialog.close()
 
     def test_progress_updates_line_and_details_panel(self, main_window_with_tabs):
         from lorairo.gui.workers.base import WorkerProgress

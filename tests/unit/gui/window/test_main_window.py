@@ -164,37 +164,77 @@ class TestMainWindowAnnotationCompletion:
         mock_window_with_annotation.dataset_state_manager.get_image_by_id.return_value = None
         mock_window_with_annotation.db_manager.get_image_metadata.return_value = {"id": 42}
 
-        count = MainWindow._restage_failed_annotation_paths(
+        image_ids = MainWindow._restage_failed_annotation_paths(
             mock_window_with_annotation, ["/path/failed.jpg"]
         )
 
-        assert count == 1
+        assert image_ids == [42]
         mock_window_with_annotation.staging_state_manager.add_image_ids.assert_called_once_with([42])
         mock_window_with_annotation.tabWidgetMainMode.setCurrentWidget.assert_not_called()
 
-    def test_retry_failed_annotation_restages_then_runs_sync(self, mock_window_with_annotation):
-        """「内訳」の「失敗分をやり直す」は再ステージング → 同期実行を 1 クリックで行う (#1682)。"""
+    def test_retry_failed_annotation_runs_sync_with_explicit_failed_paths(
+        self, mock_window_with_annotation
+    ):
+        """「失敗分をやり直す」は再ステージングし、失敗画像のパスだけを明示して同期実行する。
+
+        #1682 Codex P2: アノテーションタブが非表示でも、検索の選択やステージング全体を
+        対象にしない。
+        """
         from lorairo.gui.window.main_window import MainWindow
 
+        mock_window_with_annotation.annotate_tab.staged_id_path_map.return_value = {
+            7: "/data/a.png",
+            8: "/data/b.png",
+            99: "/data/other_staged.png",
+        }
         with (
-            patch.object(MainWindow, "_restage_failed_annotation_paths", return_value=2) as restage,
-            patch.object(MainWindow, "_on_annotation_execute_requested") as execute,
+            patch.object(MainWindow, "_restage_failed_annotation_paths", return_value=[7, 8]) as restage,
+            patch.object(MainWindow, "_start_annotation_guarded") as start,
         ):
             MainWindow._retry_failed_annotation(mock_window_with_annotation, ["/a.png", "/b.png"])
 
         restage.assert_called_once_with(mock_window_with_annotation, ["/a.png", "/b.png"])
-        execute.assert_called_once_with(mock_window_with_annotation, "sync")
+        start.assert_called_once_with(mock_window_with_annotation, "sync", ["/data/a.png", "/data/b.png"])
+
+    def test_retry_failed_annotation_passes_paths_to_controller(self, mock_window_with_annotation):
+        """やり直しは controller.start_annotation へ image_paths を渡す (#1682 Codex P2)。"""
+        from lorairo.gui.window.main_window import MainWindow
+
+        mock_window_with_annotation.annotate_tab.staged_id_path_map.return_value = {7: "/data/a.png"}
+        mock_window_with_annotation.annotation_workflow_controller.start_annotation.return_value = True
+        with patch.object(MainWindow, "_restage_failed_annotation_paths", return_value=[7]):
+            MainWindow._retry_failed_annotation(mock_window_with_annotation, ["/a.png"])
+
+        mock_window_with_annotation.annotation_workflow_controller.start_annotation.assert_called_once_with(
+            "sync", image_paths=["/data/a.png"]
+        )
+        mock_window_with_annotation.annotate_tab.set_execution_running.assert_called_once_with(True)
+        mock_window_with_annotation.run_details_dialog.start_new_run.assert_called_once_with()
 
     def test_retry_failed_annotation_does_not_run_when_nothing_restaged(self, mock_window_with_annotation):
         from lorairo.gui.window.main_window import MainWindow
 
         with (
-            patch.object(MainWindow, "_restage_failed_annotation_paths", return_value=0),
-            patch.object(MainWindow, "_on_annotation_execute_requested") as execute,
+            patch.object(MainWindow, "_restage_failed_annotation_paths", return_value=[]),
+            patch.object(MainWindow, "_start_annotation_guarded") as start,
         ):
             MainWindow._retry_failed_annotation(mock_window_with_annotation, ["/missing.png"])
 
-        execute.assert_not_called()
+        start.assert_not_called()
+        mock_window_with_annotation.statusBar.return_value.showMessage.assert_called_once()
+
+    def test_retry_failed_annotation_does_not_run_when_files_missing(self, mock_window_with_annotation):
+        """再ステージングできてもファイルが解決できなければ実行しない (検索選択へ補完しない)。"""
+        from lorairo.gui.window.main_window import MainWindow
+
+        mock_window_with_annotation.annotate_tab.staged_id_path_map.return_value = {}
+        with (
+            patch.object(MainWindow, "_restage_failed_annotation_paths", return_value=[7]),
+            patch.object(MainWindow, "_start_annotation_guarded") as start,
+        ):
+            MainWindow._retry_failed_annotation(mock_window_with_annotation, ["/a.png"])
+
+        start.assert_not_called()
         mock_window_with_annotation.statusBar.return_value.showMessage.assert_called_once()
 
     def test_close_stops_annotation_refresh_before_other_shutdown(self, qtbot):

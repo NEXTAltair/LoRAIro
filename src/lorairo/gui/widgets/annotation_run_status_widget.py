@@ -27,7 +27,11 @@ class AnnotationRunStatusWidget(QWidget):
     progress_changed = Signal(str, object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        """部品を初期化する。進捗を受け取るまでは非表示。
+        """部品を初期化する。
+
+        「内訳」ボタンは起動直後から常に表示する。Batch API 投入だけを行った場合や、
+        再起動後に既存の Batch API ジョブを取り込む場合も、ジョブ一覧へ到達できるようにする
+        (#1682 Codex P1)。進捗の 1 行と「中止」は、最初の進捗を受け取るまで隠しておく。
 
         Args:
             parent: 親ウィジェット。
@@ -48,7 +52,8 @@ class AnnotationRunStatusWidget(QWidget):
         layout.addWidget(self.progress_widget, 1)
         layout.addWidget(self.cancel_button)
         layout.addWidget(self.details_button)
-        self.setVisible(False)
+        self.progress_widget.setVisible(False)
+        self.cancel_button.setVisible(False)
 
     @property
     def worker_id(self) -> str | None:
@@ -73,7 +78,7 @@ class AnnotationRunStatusWidget(QWidget):
         # 中止は実行中だけ押せる。停止待ち (CANCELING) では二重要求を防ぐため無効にする。
         self.cancel_button.setVisible(not terminal)
         self.cancel_button.setEnabled(not terminal and progress.phase is not AnnotationPhase.CANCELING)
-        self.setVisible(True)
+        self.progress_widget.setVisible(True)
         self.progress_changed.emit(worker_id, progress)
 
     def stop(self) -> None:

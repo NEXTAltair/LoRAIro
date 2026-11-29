@@ -51,10 +51,10 @@ class ProgressStateService:
             # addPermanentWidget 後も進捗が無い間は隠しておく
             self._progress_widget.setVisible(False)
             # #1682: アノテーション実行の 1 行 (中止・内訳付き)。MainWindow がボタンを配線できるよう
-            # 先に生成し、最初の進捗が届くまで隠しておく。
+            # 先に生成する。「内訳」(Batch API ジョブ一覧の入口) は実行前から常に表示し、
+            # 進捗の 1 行と「中止」は部品側が最初の進捗まで隠す (Codex P1)。
             self._annotation_widget = AnnotationRunStatusWidget(status_bar)
             status_bar.addPermanentWidget(self._annotation_widget, 1)
-            self._annotation_widget.setVisible(False)
 
     # ============================================================
     # バッチ登録進捗管理
