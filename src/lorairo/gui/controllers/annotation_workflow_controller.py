@@ -479,7 +479,7 @@ class AnnotationWorkflowController(QObject):
         """アノテーション実行フローに必要な協調オブジェクトを注入する (#896 PR4b/PR4c)。
 
         MainWindow が全タブ構築後に呼ぶ。controller 生成時点では annotate_tab /
-        jobs_tab が未生成のため、constructor injection でなく setter injection で
+        batch_jobs_panel が未生成のため、constructor injection でなく setter injection で
         受ける。
 
         Args:
@@ -500,7 +500,9 @@ class AnnotationWorkflowController(QObject):
         self._status_callback = status_callback
         self._is_annotate_tab_active = is_annotate_tab_active
 
-    def start_annotation(self, dispatch_mode: str | None = None) -> bool:
+    def start_annotation(
+        self, dispatch_mode: str | None = None, image_paths: list[str] | None = None
+    ) -> bool:
         """アノテーション実行エントリ。dispatch mode で分岐する (#896 PR4c, #1099)。
 
         AnnotateTabWidget の run bar 実行ボタン (``annotation_execute_requested``)
@@ -511,6 +513,9 @@ class AnnotationWorkflowController(QObject):
         Args:
             dispatch_mode: 実行ボタンが指定した送信方式 ("sync" / "batch_api"、#1099)。
                 None の場合は ``run_options().dispatch_mode`` を使う (後方互換)。
+            image_paths: 対象画像のパスを明示する場合に渡す (同期実行のみ)。「内訳」の
+                失敗分やり直し (#1682) で使い、アクティブなタブに関係なくこの画像だけを
+                対象にする。None ならアノテーションタブのステージング (タブ表示中) を使う。
 
         Returns:
             実行が実際に開始できたら True、開始前に拒否した場合 (ステージング空 /
@@ -543,9 +548,19 @@ class AnnotationWorkflowController(QObject):
                 f"アノテタブから選択されたモデル (litellm_model_ids): {selected_litellm_model_ids}"
             )
 
-        # アノテーションタブがアクティブな場合はステージング画像を override に使う
+        # 対象画像の明示指定 (失敗分やり直し, #1682) を最優先する。指定が無く、アノテーション
+        # タブがアクティブな場合はステージング画像を override に使う
         override_image_paths: list[str] | None = None
-        if self._is_annotate_tab_active():
+        if image_paths is not None:
+            override_image_paths = list(image_paths)
+            if not override_image_paths:
+                show_information(
+                    self._parent_widget,
+                    "やり直す画像なし",
+                    "やり直し対象の画像ファイルが見つかりませんでした。",
+                )
+                return False
+        elif self._is_annotate_tab_active():
             override_image_paths = annotate_tab.staged_image_paths() if annotate_tab is not None else []
             if not override_image_paths:
                 show_information(

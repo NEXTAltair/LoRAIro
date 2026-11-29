@@ -43,7 +43,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
-    QLabel,
     QMainWindow,
     QMenu,
     QMenuBar,
@@ -103,18 +102,6 @@ class Ui_MainWindow(object):
         self.verticalLayout_batchTag.setObjectName("verticalLayout_batchTag")
         self.verticalLayout_batchTag.setContentsMargins(0, 0, 0, 0)
         self.tabWidgetMainMode.addTab(self.tabBatchTag, "")
-        self.tabResults = QWidget()
-        self.tabResults.setObjectName("tabResults")
-        self.verticalLayout_results = QVBoxLayout(self.tabResults)
-        self.verticalLayout_results.setObjectName("verticalLayout_results")
-        self.labelResultsStub = QLabel(self.tabResults)
-        self.labelResultsStub.setObjectName("labelResultsStub")
-        self.labelResultsStub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.labelResultsStub.setWordWrap(True)
-
-        self.verticalLayout_results.addWidget(self.labelResultsStub)
-
-        self.tabWidgetMainMode.addTab(self.tabResults, "")
         self.tabExport = QWidget()
         self.tabExport.setObjectName("tabExport")
         self.verticalLayout_export = QVBoxLayout(self.tabExport)
@@ -125,11 +112,6 @@ class Ui_MainWindow(object):
         self.verticalLayout_map = QVBoxLayout(self.tabMap)
         self.verticalLayout_map.setObjectName("verticalLayout_map")
         self.tabWidgetMainMode.addTab(self.tabMap, "")
-        self.tabErrors = QWidget()
-        self.tabErrors.setObjectName("tabErrors")
-        self.verticalLayout_errors = QVBoxLayout(self.tabErrors)
-        self.verticalLayout_errors.setObjectName("verticalLayout_errors")
-        self.tabWidgetMainMode.addTab(self.tabErrors, "")
 
         self.verticalLayout_main.addWidget(self.tabWidgetMainMode)
 
@@ -220,18 +202,6 @@ class Ui_MainWindow(object):
             self.tabWidgetMainMode.indexOf(self.tabBatchTag),
             QCoreApplication.translate("MainWindow", "\u30a2\u30ce\u30c6\u30fc\u30b7\u30e7\u30f3", None),
         )
-        self.labelResultsStub.setText(
-            QCoreApplication.translate(
-                "MainWindow",
-                "\u7d50\u679c\u30d3\u30e5\u30fc\u306f\u672a\u5b9f\u88c5\u3067\u3059\u3002\n"
-                "\u30a2\u30ce\u30c6\u30fc\u30b7\u30e7\u30f3\u54c1\u8cea\u30c8\u30ea\u30a2\u30fc\u30b8\uff08issue \u96c6\u7d04 + accept/edit/reject\uff09\u3092\u4e88\u5b9a\uff08Wireframes v11 \u00b7 Frame 5 / \u5b9f\u88c5\u30ed\u30fc\u30c9\u30de\u30c3\u30d7 Phase 2\uff09\u3002",
-                None,
-            )
-        )
-        self.tabWidgetMainMode.setTabText(
-            self.tabWidgetMainMode.indexOf(self.tabResults),
-            QCoreApplication.translate("MainWindow", "\u7d50\u679c", None),
-        )
         self.tabWidgetMainMode.setTabText(
             self.tabWidgetMainMode.indexOf(self.tabExport),
             QCoreApplication.translate("MainWindow", "\u30a8\u30af\u30b9\u30dd\u30fc\u30c8", None),
@@ -239,10 +209,6 @@ class Ui_MainWindow(object):
         self.tabWidgetMainMode.setTabText(
             self.tabWidgetMainMode.indexOf(self.tabMap),
             QCoreApplication.translate("MainWindow", "\u30de\u30c3\u30d7", None),
-        )
-        self.tabWidgetMainMode.setTabText(
-            self.tabWidgetMainMode.indexOf(self.tabErrors),
-            QCoreApplication.translate("MainWindow", "\u30a8\u30e9\u30fc", None),
         )
         self.menuFile.setTitle(QCoreApplication.translate("MainWindow", "\u30d5\u30a1\u30a4\u30eb", None))
         self.menuEdit.setTitle(QCoreApplication.translate("MainWindow", "\u7de8\u96c6", None))

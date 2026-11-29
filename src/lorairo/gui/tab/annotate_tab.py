@@ -495,7 +495,7 @@ class AnnotateTabWidget(QWidget, Ui_AnnotateTab):
     @staticmethod
     def _run_bar_scope_text(count: int) -> str:
         """run bar のスコープ表示テキストを生成する。"""
-        return f"ステージング集合のみ · staged {count} · 実行 → Jobs タブへ"
+        return f"ステージング集合のみ · staged {count} · 進捗はステータスバー「内訳」"
 
     @staticmethod
     def _run_bar_sync_execute_text(count: int) -> str:

@@ -1,32 +1,32 @@
-"""ジョブタブ (Provider Batch) の専用ウィジェット (Epic #867 / #874)。
+"""Batch API ジョブ・同期ジョブ実行履歴のパネル (#1682、旧ジョブタブ #874)。
 
-MainWindow のジョブタブ — Provider Batch ジョブの監視・キャンセル・同期ジョブ台帳・
-Batch API 結果インポート — のオーケストレーションを ``JobsTabWidget`` へ集約する。
-MainWindow には worker dispatch とタブ間遷移・共有サービス (statusbar / error_notification /
+Provider Batch ジョブの監視・キャンセル・同期ジョブの実行履歴・Batch API 結果インポートを
+``BatchJobsPanel`` へ集約する。#1682 でメインタブの「ジョブ」を廃止し、本パネルは
+ステータスバーの「内訳」から開くパネル (``AnnotationRunDetailsDialog``) に載る。
+MainWindow には worker dispatch と共有サービス (statusbar / error_notification /
 ProgressStateService) への橋渡しだけを残す。
 
 ADR 0076 §3: ジョブの**作成入口** (ステージング + モデルピッカー + Submit) は Annotate の
-dispatch 射影へ移したため、本タブは純粋な監視台帳に徹する。よってステージング集合
-(StagingStateManager / DatasetStateManager) の購読は持たない。
+dispatch 射影へ移したため、本パネルは純粋な監視台帳に徹する。
 
-本タブの中身 (ジョブ状態の監視 / lifecycle / 復旧操作) は独立 widget
-``ProviderBatchJobWidget`` が所有する。``JobsTabWidget`` はそれを単一の子として配置し、
+本パネルの中身 (ジョブ状態の監視 / lifecycle / 復旧操作) は独立 widget
+``ProviderBatchJobWidget`` が所有する。``BatchJobsPanel`` はそれを子として配置し、
 サービス注入・WorkerService シグナルの self-wire・Batch インポートの実ロジック
 (ファイル選択ダイアログ / Dry-Run 選択 / 結果ダイアログ) を所有する。
 
-== 凍結契約 ==
-- コンストラクタ: ``JobsTabWidget(*, service_container, db_manager,
+== 契約 ==
+- コンストラクタ: ``BatchJobsPanel(*, service_container, db_manager,
   worker_service, parent=None)``
-- Signal (タブ → MainWindow glue):
+- Signal (パネル → MainWindow glue):
     - ``status_message_requested = Signal(str, int)`` — statusbar 表示 (メッセージ, ms)
     - ``batch_import_error_occurred = Signal(str)`` — Batch インポートエラー
       (MainWindow が QMessageBox 表示 + error_notification 更新)
     - ``batch_import_canceled = Signal(str)`` — Batch インポートキャンセル
       (MainWindow が ProgressStateService へ委譲, worker_id)
-- スロット (MainWindow → タブ):
-    - ``refresh() -> None`` — タブ表示時のジョブ一覧再読込
-    - ``start_batch_import() -> None`` — File メニューからの Batch 結果インポート起動
-- プロパティ (タブ内配線・テスト用):
+- スロット (MainWindow → パネル):
+    - ``refresh() -> None`` — パネル表示時のジョブ一覧再読込
+    - ``start_batch_import() -> None`` — File メニュー / パネルのボタンからの Batch 結果インポート起動
+- プロパティ (配線・テスト用):
     - ``provider_batch_job_widget`` — 内部の ProviderBatchJobWidget
 """
 
@@ -38,7 +38,9 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QHBoxLayout,
     QMessageBox,
+    QPushButton,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -49,14 +51,14 @@ from ...services.service_container import ServiceContainer
 from ...utils.log import logger
 from ..message_box import show_warning
 from ..services.worker_service import WorkerService
-from ..widgets.provider_batch_job_widget import ProviderBatchJobWidget
+from .provider_batch_job_widget import ProviderBatchJobWidget
 
 
-class JobsTabWidget(QWidget):
-    """ジョブタブのルートウィジェット (Wireframes v11 · Jobs / Provider Batch)。
+class BatchJobsPanel(QWidget):
+    """Batch API ジョブと同期ジョブ実行履歴のパネル (旧ジョブタブ、#1682 で「内訳」へ移設)。
 
-    ``ProviderBatchJobWidget`` を単一の子として配置し、サービス注入・WorkerService
-    シグナル接続・Batch API 結果インポートをタブ内に閉じ込める。共有サービス
+    ``ProviderBatchJobWidget`` を子として配置し、サービス注入・WorkerService
+    シグナル接続・Batch API 結果インポートをパネル内に閉じ込める。共有サービス
     (statusbar / error_notification / ProgressStateService) への作用は Signal で
     MainWindow へ委譲する (glue)。
     """
@@ -73,7 +75,7 @@ class JobsTabWidget(QWidget):
         worker_service: WorkerService | None,
         parent: QWidget | None = None,
     ) -> None:
-        """ジョブタブを初期化する。
+        """パネルを初期化する。
 
         Args:
             service_container: provider_batch_workflow_service / provider_batch_repo の供給元。
@@ -89,12 +91,21 @@ class JobsTabWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
+        # File メニューと同じ Batch API 結果ファイル (JSONL) の取り込み導線をパネルにも置く
+        action_row = QHBoxLayout()
+        action_row.addStretch(1)
+        self.button_import_batch_results = QPushButton("Batch API 結果ファイルを取り込む…", self)
+        self.button_import_batch_results.setObjectName("buttonImportBatchResults")
+        self.button_import_batch_results.clicked.connect(self.start_batch_import)
+        action_row.addWidget(self.button_import_batch_results)
+        layout.addLayout(action_row)
+
         self._provider_batch_job_widget = ProviderBatchJobWidget(parent=self)
         layout.addWidget(self._provider_batch_job_widget)
 
         self._setup_widget()
         self._connect_worker_signals()
-        logger.info("✅ ジョブタブ (JobsTabWidget) 初期化完了")
+        logger.debug("BatchJobsPanel 初期化完了")
 
     # -- 初期化: widget 依存注入 ----------------------------------------------
 
@@ -109,15 +120,15 @@ class JobsTabWidget(QWidget):
     def _connect_worker_signals(self) -> None:
         """WorkerService の同期ジョブ台帳 / Batch インポートシグナルを接続する。
 
-        worker_service はタブ生成前に初期化済みのためコンストラクタ時点で self-wire
+        worker_service はパネル生成前に初期化済みのためコンストラクタ時点で self-wire
         できる。ProgressStateService / error_notification は MainWindow が後から生成・
         所有するため、それらへの作用は Signal で MainWindow へ委譲する。
         """
         if self._worker_service is None:
-            logger.warning("WorkerService未初期化 - ジョブタブの worker 接続をスキップ")
+            logger.warning("WorkerService未初期化 - Batch API ジョブパネルの worker 接続をスキップ")
             return
         widget = self._provider_batch_job_widget
-        # ADR 0066: 同期ジョブ台帳 (実行中/履歴) を Jobs タブへ接続
+        # ADR 0066: 同期ジョブ台帳 (実行中/履歴) をパネルへ接続
         widget.set_job_ledger(self._worker_service.job_ledger)
         self._worker_service.job_ledger_changed.connect(widget.refresh_sync_jobs)
         widget.sync_job_cancel_requested.connect(self._on_sync_job_cancel_requested)
@@ -126,18 +137,18 @@ class JobsTabWidget(QWidget):
         self._worker_service.batch_import_error.connect(self._on_batch_import_error)
         self._worker_service.batch_import_canceled.connect(self._on_batch_import_canceled)
 
-    # -- プロパティ (タブ内配線・テスト用) ------------------------------------
+    # -- プロパティ (配線・テスト用) ------------------------------------
 
     @property
     def provider_batch_job_widget(self) -> ProviderBatchJobWidget:
         """内部の ProviderBatchJobWidget を返す。"""
         return self._provider_batch_job_widget
 
-    # -- スロット (MainWindow → タブ) ----------------------------------------
+    # -- スロット (MainWindow → パネル) ----------------------------------------
 
     @Slot()
     def refresh(self) -> None:
-        """ジョブタブ表示時にジョブ一覧を再読込する。"""
+        """パネル表示時にジョブ一覧を再読込する。"""
         self._provider_batch_job_widget.refresh_jobs()
 
     # -- 同期ジョブのキャンセル (ADR 0066 §4) --------------------------------
@@ -146,7 +157,7 @@ class JobsTabWidget(QWidget):
     def _on_sync_job_cancel_requested(self, job_id: str) -> None:
         """同期ジョブ行からのキャンセル要求を WorkerService へ委譲する (ADR 0066 §4)。
 
-        進捗ポップアップ廃止に伴い、キャンセル操作は Jobs 行のボタンへ移設された。
+        進捗ポップアップ廃止に伴い、キャンセル操作は同期ジョブ行のボタンへ移設された。
 
         Args:
             job_id: 台帳の job_id (= worker_id)。

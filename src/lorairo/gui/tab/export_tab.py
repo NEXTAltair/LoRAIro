@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
-from PySide6.QtCore import QSettings, Qt, QThread, Slot
+from PySide6.QtCore import QSettings, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QShowEvent
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -71,6 +71,9 @@ class ExportTabWidget(QWidget):
     ステージング集合へ自治同期する。初期対象は注入された ``StagingStateManager``
     から読み、以降は ``staged_images_changed`` 購読でライブ更新する (#896)。
     """
+
+    # アノテーション点検ダイアログを開く要求 (#1682)。MainWindow がダイアログを表示する。
+    annotation_review_requested = Signal()
 
     def __init__(
         self,
@@ -162,6 +165,15 @@ class ExportTabWidget(QWidget):
         # 取り込んだ Kohya データセットの版の書き出し (Issue #1456)。ステージング集合とは独立の操作
         kohya_row = QHBoxLayout()
         kohya_row.setContentsMargins(6, 4, 6, 4)
+        # アノテーション点検 (Clef) のタグ編集補助 (#1682、旧結果タブから移設)。
+        # ステージング集合を対象に点検ダイアログを開く (本体は MainWindow が所有する)。
+        self._annotation_review_button = QPushButton("アノテーション点検…")
+        self._annotation_review_button.setObjectName("annotationReviewButton")
+        self._annotation_review_button.setToolTip(
+            "ステージング中の画像のアノテーションを点検し、タグの修正候補を確認する"
+        )
+        self._annotation_review_button.clicked.connect(self.annotation_review_requested)
+        kohya_row.addWidget(self._annotation_review_button)
         kohya_row.addStretch(1)
         self._kohya_export_button = QPushButton("Kohya 版を書き出す…")
         self._kohya_export_button.setObjectName("kohyaVersionExportButton")

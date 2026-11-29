@@ -5,9 +5,10 @@ from unittest.mock import Mock
 
 import pytest
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QStatusBar, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QMainWindow, QTabWidget, QWidget
 
 from lorairo.gui.state.staging_state import StagingStateManager
+from lorairo.gui.widgets.annotation_review_dialog import AnnotationReviewDialog
 from lorairo.gui.window.main_window import MainWindow
 
 
@@ -57,29 +58,33 @@ def test_warning_navigation_without_search_leaves_selection_unchanged() -> None:
 
 @pytest.mark.gui
 def test_review_target_controls_open_search_and_staging_without_starting(qtbot) -> None:
-    tabs = QTabWidget()
-    qtbot.addWidget(tabs)
-    search, annotation, results = QWidget(), QWidget(), QWidget()
-    QVBoxLayout(results)
+    """#1682: 点検はダイアログへ移設。エクスポートタブのボタンで開き、対象選択はタブ遷移で行う。"""
+    host = QMainWindow()
+    qtbot.addWidget(host)
+    tabs = QTabWidget(host)
+    host.setCentralWidget(tabs)
+    search, annotation, export = QWidget(), QWidget(), QWidget()
     tabs.addTab(search, "検索")
     tabs.addTab(annotation, "アノテーション")
-    tabs.addTab(results, "結果")
-    tabs.setCurrentWidget(results)
-    status_bar = QStatusBar(tabs)
-    window = SimpleNamespace(
-        tabResults=results,
-        tabWorkspace=search,
-        tabBatchTag=annotation,
-        tabWidgetMainMode=tabs,
-        db_manager=Mock(),
-        staging_state_manager=StagingStateManager(),
-        _open_annotation_review_image=Mock(),
-        _reload_results_annotation_review_service=Mock(),
-        _refresh_search_annotation_review=Mock(),
-        statusBar=lambda: status_bar,
-    )
-    MainWindow._setup_results_tab(window)
-    review = window.results_tab.annotation_review_widget
+    tabs.addTab(export, "エクスポート")
+    tabs.setCurrentWidget(export)
+    window = host
+    window.tabWorkspace = search
+    window.tabBatchTag = annotation
+    window.tabWidgetMainMode = tabs
+    window.db_manager = Mock()
+    window.staging_state_manager = StagingStateManager()
+    window._open_annotation_review_image = Mock()
+    window._reload_annotation_review_dialog_service = Mock()
+    window._refresh_search_annotation_review = Mock()
+    MainWindow._setup_annotation_review_dialog(window)
+    dialog = window.annotation_review_dialog
+    assert isinstance(dialog, AnnotationReviewDialog)
+    assert dialog.parent() is host
+    assert dialog.isHidden()
+    MainWindow._open_annotation_review_dialog(window)
+    assert dialog.isVisible()
+    review = dialog.annotation_review_widget
 
     review.select_targets_button.click()
     assert tabs.currentWidget() is search
@@ -87,7 +92,7 @@ def test_review_target_controls_open_search_and_staging_without_starting(qtbot) 
     state.get_image_by_id.return_value = {"stored_image_path": "/images/portrait.jpg"}
     window.staging_state_manager.set_dataset_state_manager(state)
     window.staging_state_manager.add_image_ids([42])
-    tabs.setCurrentWidget(results)
+    tabs.setCurrentWidget(export)
     review.target_list_button.click()
     assert tabs.currentWidget() is annotation
     assert review._inflight_id is None

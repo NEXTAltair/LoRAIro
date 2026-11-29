@@ -106,13 +106,15 @@ graph TD
 
 ### GUI アーキテクチャ(更新: Epic #867)
 
-GUI はタブ中心の設計と PySide6 ワーカーシステムを採用する。各タブは `src/lorairo/gui/tab/` 配下の専用合成ウィジェット(`search_tab.py`、`annotate_tab.py`、`results_tab.py`、`export_tab.py`、`jobs_tab.py`、`errors_tab.py`、`map_tab.py`、`cli_tab.py`)として実装し、`MainWindow` はそれらの接着剤として振る舞う。
+GUI はタブ中心の設計と PySide6 ワーカーシステムを採用する。各タブは `src/lorairo/gui/tab/` 配下の専用合成ウィジェット(`search_tab.py`、`annotate_tab.py`、`export_tab.py`、`map_tab.py`、`cli_tab.py`)として実装し、`MainWindow` はそれらの接着剤として振る舞う。
+
+アノテーションの進捗・Batch API ジョブ・エラーはタブではなくステータスバーへ集約する(#1682)。ステータスバーにはモデル単位の 1 行進捗と「中止」「内訳」を常設し、「内訳」パネル(`AnnotationRunDetailsDialog`)にモデル別状態・失敗分のやり直し・Batch API ジョブ(`BatchJobsPanel`)を、エラー通知バッジからエラー一覧ダイアログ(`ErrorListDialog`)を開く。アノテーション点検(`AnnotationReviewDialog`)はエクスポートタブのボタンから開く。
 
 ```mermaid
 graph TD
     A[MainWindow] --> B[SearchTabWidget]
     A --> C[AnnotateTabWidget]
-    A --> D[ResultsTabWidget]
+    A --> D[AnnotationRunDetailsDialog]
     A --> N[ExportTabWidget]
     A --> E[WorkerService]
     E --> F[WorkerManager]
@@ -132,7 +134,7 @@ graph TD
 - **ワーカー統合**: `QThread` と `moveToThread()` による非同期処理
 
 **ウィジェット構成の原則(必須)**:
-- **各タブと画面は専用の合成ウィジェットへ分割する。** 検索タブ、アノテタブ、結果タブなどの 1 タブを 1 ウィジェットとし、自身のレイアウト・子ウィジェット・Signal 配線・固有の振る舞いを所有させる。
+- **各タブと画面は専用の合成ウィジェットへ分割する。** 検索タブ、アノテタブ、エクスポートタブなどの 1 タブを 1 ウィジェットとし、自身のレイアウト・子ウィジェット・Signal 配線・固有の振る舞いを所有させる。
 - **`MainWindow` は接着剤(オーケストレーター)に徹する。** 責務は、タブウィジェットの配置、サービスの注入、トップレベル Signal の接続に限定する。ピッカー起動、プリセット配線、実行バー構築、パイプライン構成といったタブ固有のロジックを `MainWindow` へ直接書かない。
 - **再利用ウィジェットは `widgets/` に配置する。** 複数の画面で実際に共有されるものだけを切り出し(YAGNI)、`ds/` のような汎用部品ライブラリやサブパッケージを事前に作らない。
 - **デザインとコードの整合は独立して管理する。** 整合性の維持は `theme.py` のトークン一致(#782)と `docs/design/lorairo-design-system/`(Claude Design ミラー)が担う。Qt ウィジェットの配置構成はこれと独立させる。

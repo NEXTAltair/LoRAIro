@@ -60,13 +60,17 @@ from ..state.model_selection_state import ModelSelectionStateManager
 from ..state.staging_state import StagingStateManager
 from ..tab.annotate_tab import AnnotateTabWidget
 from ..tab.cli_tab import CliTabWidget
-from ..tab.errors_tab import ErrorsTabWidget
 from ..tab.export_tab import ExportTabWidget
-from ..tab.jobs_tab import JobsTabWidget
 from ..tab.map_tab import MapTabWidget
-from ..tab.results_tab import ResultsTabWidget
 from ..tab.search_tab import SearchTabWidget
 from ..watchdog import MainThreadWatchdog
+from ..widgets.annotation_review_dialog import AnnotationReviewDialog
+from ..widgets.annotation_run_details_dialog import (
+    AnnotationRunDetailsDialog,
+    collect_failed_image_paths,
+)
+from ..widgets.batch_jobs_panel import BatchJobsPanel
+from ..widgets.error_list_dialog import ErrorListDialog
 from ..widgets.error_notification_widget import ErrorNotificationWidget
 from ..widgets.import_dialog import ImportDialog
 from ..widgets.import_requests import ImportRequest
@@ -105,6 +109,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     # 3: Wireframes v11 Phase 5 · エクスポートタブ追加（7 タブ化）
     # 4: #863 アノテタブ1カラム化（splitterBatchTagMain 縦）· 旧 (横) 保存状態を破棄
     # 5: #869 検索タブ SearchTabWidget 化（tabWorkspace 空化）· splitter キー構成変更
+    # (#1682 でジョブ/結果/エラータブを廃止。タブ復元は objectName 優先のため版は据え置き)
     SETTINGS_VERSION = 5
 
     # サービス属性の型定義（初期化で設定）
@@ -134,15 +139,18 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         return ServiceContainer()
 
     # ウィジェット属性の型定義
-    jobs_tab: JobsTabWidget | None
+    # #1682: 旧ジョブタブ。ステータスバー「内訳」パネル (run_details_dialog) に載る
+    batch_jobs_panel: BatchJobsPanel | None
+    run_details_dialog: AnnotationRunDetailsDialog | None
 
     # Tab widget (programmatically created)
     tabWidgetMainMode: QTabWidget
 
     # Error handling UI components
     error_notification_widget: ErrorNotificationWidget | None
-    errors_tab: ErrorsTabWidget | None
-    results_tab: ResultsTabWidget | None
+    # #1682: 旧エラータブ / 旧結果タブのアノテーション点検。どちらもモードレスダイアログ
+    error_list_dialog: ErrorListDialog | None
+    annotation_review_dialog: AnnotationReviewDialog | None
 
     # Map tab
     map_tab: MapTabWidget | None
@@ -553,16 +561,16 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._setup_annotate_tab()
 
         self._setup_map_tab()
-        self._setup_jobs_tab()
-        self._setup_results_tab()
-        self._setup_errors_tab()
+        self._setup_run_details_panel()
+        self._setup_annotation_review_dialog()
+        self._setup_error_list_dialog()
         self._setup_export_tab()
         self._setup_cli_tab()
         self._setup_tab_shortcuts()
         self._setup_registration_summary_panel()
 
         # 全タブ構築後に async batch dispatch の協調オブジェクトを controller へ注入する
-        # (#896 PR4b)。controller 生成時点では annotate_tab / jobs_tab が未生成のため
+        # (#896 PR4b)。controller 生成時点では annotate_tab / batch_jobs_panel が未生成のため
         # setter injection で受ける。
         self._configure_async_dispatch_controller()
 
@@ -579,7 +587,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             db_manager=self.db_manager,
             staging_state_manager=self.staging_state_manager,
             annotate_tab=self.annotate_tab,
-            jobs_refresh=lambda: self.jobs_tab.refresh() if self.jobs_tab is not None else None,
+            jobs_refresh=lambda: (
+                self.batch_jobs_panel.refresh() if self.batch_jobs_panel is not None else None
+            ),
             status_callback=lambda message, timeout: self.statusBar().showMessage(message, timeout),
             is_annotate_tab_active=lambda: self.tabWidgetMainMode.currentWidget() is self.tabBatchTag,
         )
@@ -646,52 +656,74 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if self.dataset_state_manager is not None:
             self.dataset_state_manager.set_current_image(image_id)
 
-    def _setup_jobs_tab(self) -> None:
-        """ジョブタブに JobsTabWidget を埋め込む (Epic #867 / #874)。
+    def _setup_run_details_panel(self) -> None:
+        """ステータスバー「内訳」パネルと、その中の Batch API ジョブパネルを生成する (#1682)。
 
-        Wireframes v11 ナビ順（検索 / マップ / アノテーション / ジョブ / 結果 / エラー）
-        に従い、結果タブ (tabResults) の直前へ挿入する。Provider Batch ジョブの
-        監視・キャンセル・同期ジョブ台帳・Batch API 結果インポートを JobsTabWidget が
-        所有する (ADR 0076 §3: 作成入口は Annotate へ移管済み)。MainWindow は配置 +
-        サービス注入 + 共有サービスへの橋渡し (glue) だけを残す。
-
-        ジョブタブは必須機能ではないため、構築失敗時は graceful degradation
-        (jobs_tab=None) とし、検索タブのような致命的終了はしない。
+        旧ジョブタブ (JobsTabWidget, #874) の機能 — Provider Batch ジョブの監視・キャンセル・
+        同期ジョブ実行履歴・Batch API 結果インポート — は ``BatchJobsPanel`` として「内訳」
+        パネルへ移した。ジョブ一覧は必須機能ではないため、構築失敗時は縮退 (None) とし、
+        「内訳」パネル自体はモデル別状態とやり直しのために生成する。
         """
-        if not hasattr(self, "tabWidgetMainMode") or not self.tabWidgetMainMode:
-            logger.warning("tabWidgetMainMode not found - ジョブタブ skipped")
-            self.jobs_tab = None
-            return
-
         try:
-            widget = JobsTabWidget(
+            panel: BatchJobsPanel | None = BatchJobsPanel(
                 service_container=self.service_container,
                 db_manager=self.db_manager,
                 worker_service=self.worker_service,
-                parent=self.tabWidgetMainMode,
             )
-            self.jobs_tab = widget
-            self._connect_jobs_tab_signals()
-            insert_index = self.tabWidgetMainMode.indexOf(self.tabResults)
-            self.tabWidgetMainMode.insertTab(insert_index, widget, "ジョブ")
-            logger.info("✅ ジョブタブ (JobsTabWidget) initialized")
         except SERVICE_WIRING_ERRORS as e:
-            self.jobs_tab = None
-            MainWindow._record_startup_warning(self, "ジョブタブ", f"JobsTabWidget: {e}")
-            logger.opt(exception=True).error(f"❌ ジョブタブ initialization failed: {e}")
+            panel = None
+            MainWindow._record_startup_warning(self, "Batch API ジョブの一覧", f"BatchJobsPanel: {e}")
+            logger.opt(exception=True).error(f"❌ BatchJobsPanel initialization failed: {e}")
+        self.batch_jobs_panel = panel
+        if panel is not None:
+            panel.status_message_requested.connect(self.statusBar().showMessage)
+            panel.batch_import_error_occurred.connect(self._on_batch_import_error)
+            panel.batch_import_canceled.connect(self._on_batch_import_canceled)
 
-    def _connect_jobs_tab_signals(self) -> None:
-        """JobsTabWidget の glue シグナル接続を行う (#874)。
+        dialog = AnnotationRunDetailsDialog(batch_jobs_panel=panel, parent=self)
+        dialog.retry_failed_requested.connect(self._retry_failed_annotation)
+        dialog.open_errors_requested.connect(self._open_error_list_dialog)
+        self.run_details_dialog = dialog
+        logger.info("✅ 内訳パネル (AnnotationRunDetailsDialog) initialized")
 
-        共有サービス (statusbar / error_notification / ProgressStateService) への
-        作用はタブから Signal で受け、MainWindow が委譲する。
+    def _connect_annotation_run_status(self) -> None:
+        """ステータスバーのアノテーション 1 行 (中止・内訳) を配線する (#1682)。
+
+        ProgressStateService が生成する常設部品の「中止」を WorkerService のジョブ中止へ、
+        「内訳」を内訳パネルの表示へ、進捗更新を内訳パネルのモデル別状態へつなぐ。
         """
-        if self.jobs_tab is None:
+        service = getattr(self, "progress_state_service", None)
+        widget = service.annotation_status_widget if service is not None else None
+        if widget is None:
             return
-        self.jobs_tab.status_message_requested.connect(self.statusBar().showMessage)
-        self.jobs_tab.batch_import_error_occurred.connect(self._on_batch_import_error)
-        self.jobs_tab.batch_import_canceled.connect(self._on_batch_import_canceled)
-        logger.info("    ✅ JobsTabWidget シグナル接続完了")
+        widget.cancel_requested.connect(self._on_annotation_cancel_requested)
+        widget.details_requested.connect(self._open_run_details_dialog)
+        dialog = getattr(self, "run_details_dialog", None)
+        if dialog is not None:
+            widget.progress_changed.connect(dialog.set_progress)
+
+    @Slot(str)
+    def _on_annotation_cancel_requested(self, worker_id: str) -> None:
+        """ステータスバーの「中止」をジョブ中止へ委譲する (#1682)。"""
+        worker_service = getattr(self, "worker_service", None)
+        if worker_service is None:
+            return
+        if worker_service.cancel_job(worker_id):
+            self.statusBar().showMessage(
+                "アノテーションを中止しています (実行中のモデルの完了後に停止します)", 5000
+            )
+        else:
+            logger.warning(f"アノテーション中止要求に失敗: {worker_id}")
+
+    @Slot()
+    def _open_run_details_dialog(self) -> None:
+        """「内訳」パネルをモードレスで開く (#1682)。"""
+        dialog = getattr(self, "run_details_dialog", None)
+        if dialog is None:
+            return
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _setup_error_notification(self) -> None:
         """エラー通知Widget設定（StatusBar統合）"""
@@ -709,7 +741,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             # StatusBarに追加（permanent widget = 右端固定）
             self.statusBar().addPermanentWidget(self.error_notification_widget)
 
-            # クリックでエラータブへ遷移
+            # クリックでエラー一覧ダイアログを開く (#1682)
             self.error_notification_widget.clicked.connect(self._on_error_notification_clicked)
 
             # Dialog初期化（遅延生成）
@@ -746,8 +778,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         操作プロトタイプ (wireframes.html の NUM2KEY) の固定ショートカット契約に
         合わせ、Ctrl+N を視覚 index ではなく **タブ識別子** で割り当てる。
         restructureNav でナビの視覚順が変わっても番号はタブに固定されるため、
-        Ctrl+1=検索 / 2=マップ / 3=アノテーション / 4=ジョブ / 5=結果 / 6=エラー /
-        7=エクスポート / 8=CLI を保つ。DS AppShell ヘッダー (_top_nav_buttons) が
+        Ctrl+1=検索 / 2=アノテーション / 3=エクスポート / 4=マップ / 5=CLI を保つ
+        (#1682 でジョブ / 結果 / エラータブを廃止)。DS AppShell ヘッダー (_top_nav_buttons) が
         存在する場合は _TOP_NAV_ITEMS 順で _switch_top_nav を呼び、通常の QTabWidget
         構成では各アクションに Ctrl+N を割り当てる。
         """
@@ -757,12 +789,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # Ctrl+N の固定割当 (番号順、タブ識別子基準)。
         shortcut_tabs: list[QWidget | None] = [
             getattr(self, "tabWorkspace", None),
-            getattr(self, "tabMap", None),
             getattr(self, "tabBatchTag", None),
-            getattr(self, "jobs_tab", None),
-            getattr(self, "tabResults", None),
-            getattr(self, "tabErrors", None),
             getattr(self, "tabExport", None),
+            getattr(self, "tabMap", None),
             getattr(self, "cli_tab", None),
         ]
         navigate_menu = QMenu("移動", self)
@@ -792,7 +821,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._shortcut_escape = QShortcut(QKeySequence("Esc"), self)
         self._shortcut_escape.activated.connect(partial(MainWindow._handle_escape_shortcut, self))
 
-        logger.debug("移動メニュー・キーボードショートカット登録: Ctrl+1..8, Ctrl+F, F5, Esc")
+        logger.debug("移動メニュー・キーボードショートカット登録: Ctrl+1..5, Ctrl+F, F5, Esc")
 
     def _setup_keyboard_shortcuts(self) -> None:
         """キーボードショートカットを設定する (#1552 互換エイリアス)。"""
@@ -874,9 +903,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
 
         for tab_container, tab_obj in (
-            (getattr(self, "jobs_tab", None), getattr(self, "jobs_tab", None)),
-            (getattr(self, "tabResults", None), getattr(self, "results_tab", None)),
-            (getattr(self, "tabErrors", None), getattr(self, "errors_tab", None)),
             (getattr(self, "tabExport", None), getattr(self, "export_tab", None)),
         ):
             if current in (tab_container, tab_obj) and tab_obj is not None and hasattr(tab_obj, "refresh"):
@@ -922,70 +948,66 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if dsm is not None:
             dsm.clear_selection()
 
-    def _setup_results_tab(self) -> None:
-        """結果タブに ResultsTabWidget を埋め込む。
+    def _setup_annotation_review_dialog(self) -> None:
+        """アノテーション点検 (Clef) の補助ダイアログを生成する (#1682)。
 
-        Wireframes v11 Frame 5 · Results。Phase 1 のスタブラベルを除去し、
-        固有の振る舞いを持つ ResultsTabWidget を常設する。MainWindow は .ui の
-        tabResults コンテナへ埋め込み、依存を注入するだけ (glue, #870)。
+        旧結果タブ (ResultsTabWidget, #870) の accept / 取消 (ResultsWidget) は廃止し、同居して
+        いた点検 (AnnotationReviewBatchWidget) だけをエクスポートタブのボタンから開く
+        モードレスダイアログへ移した。点検の実行状況はステータスバーの常設ラベルに出す。
         """
-        container = getattr(self, "tabResults", None)
-        if container is None:
-            logger.warning("tabResults not found - results tab skipped")
-            self.results_tab = None
-            return
-
-        # Phase 1 スタブラベルを除去（setParent(None) で即座に tabResults から切り離す）
-        stub = getattr(self, "labelResultsStub", None)
-        if stub is not None:
-            container.layout().removeWidget(stub)
-            stub.setParent(None)
-            stub.deleteLater()
-
-        widget = ResultsTabWidget(
+        dialog = AnnotationReviewDialog(
             db_manager=self.db_manager,
             staging_state_manager=self.staging_state_manager,
-            parent=container,
+            parent=self,
         )
-        container.layout().addWidget(widget)
-        self.results_tab = widget
-        self._batch_review_status = QLabel(container)
+        self.annotation_review_dialog = dialog
+        self._batch_review_status = QLabel(self)
         self._batch_review_status.setTextFormat(Qt.TextFormat.PlainText)
         self.statusBar().addPermanentWidget(self._batch_review_status)
-        widget.running_status_changed.connect(self._batch_review_status.setText)
-        widget.running_status_changed.connect(
+        dialog.running_status_changed.connect(self._batch_review_status.setText)
+        dialog.running_status_changed.connect(
             lambda message: self._batch_review_status.setVisible(bool(message))
         )
         self._batch_review_status.setVisible(False)
-        widget.review_result_saved.connect(self._refresh_search_annotation_review)
-        widget.manual_review_requested.connect(self._open_annotation_review_image)
-        widget.review_target_selection_requested.connect(
+        dialog.review_result_saved.connect(self._refresh_search_annotation_review)
+        dialog.manual_review_requested.connect(self._open_annotation_review_image)
+        dialog.review_target_selection_requested.connect(
             partial(self.tabWidgetMainMode.setCurrentWidget, self.tabWorkspace)
         )
-        widget.review_target_list_requested.connect(
+        dialog.review_target_list_requested.connect(
             partial(self.tabWidgetMainMode.setCurrentWidget, self.tabBatchTag)
         )
-        self._reload_results_annotation_review_service()
-        logger.info("✅ 結果タブ (ResultsTabWidget) initialized")
+        self._reload_annotation_review_dialog_service()
+        logger.info("✅ アノテーション点検ダイアログ (AnnotationReviewDialog) initialized")
+
+    @Slot()
+    def _open_annotation_review_dialog(self) -> None:
+        """エクスポートタブの「アノテーション点検…」から点検ダイアログを開く (#1682)。"""
+        dialog = getattr(self, "annotation_review_dialog", None)
+        if dialog is None:
+            return
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _refresh_search_annotation_review(self, image_id: int) -> None:
         if self.search_tab is not None:
             self.search_tab.refresh_annotation_review(image_id)
 
-    def _reload_results_annotation_review_service(self) -> None:
-        """Bind saved Clef results and current configuration to the results tab."""
-        if self.results_tab is None or self.db_manager is None:
+    def _reload_annotation_review_dialog_service(self) -> None:
+        """保存済み Clef 結果と現在の設定を点検ダイアログへ結び付ける。"""
+        if self.annotation_review_dialog is None or self.db_manager is None:
             return
         from ...services.annotation_review_service import AnnotationReviewService
         from ...services.annotation_review_store import AnnotationReviewStore
 
         try:
-            self.results_tab.set_annotation_review_services(
+            self.annotation_review_dialog.set_annotation_review_services(
                 AnnotationReviewService(get_service_container().config_service, self.db_manager),
                 AnnotationReviewStore(self.db_manager),
             )
         except SERVICE_WIRING_ERRORS as error:
-            self.results_tab.set_annotation_review_unavailable_reason(str(error))
+            self.annotation_review_dialog.set_annotation_review_unavailable_reason(str(error))
             logger.warning("Clef results configuration could not be loaded: {}", error)
 
     def _open_annotation_review_image(self, image_id: int) -> None:
@@ -1005,24 +1027,33 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             preview_action.blockSignals(previously_blocked)
         self.tabWidgetMainMode.setCurrentWidget(self.tabWorkspace)
 
-    def _setup_errors_tab(self) -> None:
-        """エラータブに ErrorsTabWidget を埋め込む。
+    def _setup_error_list_dialog(self) -> None:
+        """エラー一覧ダイアログを生成する (#1682)。
 
-        Wireframes v11 Frame 4 · Errors。固有の振る舞いを持つ ErrorsTabWidget を
-        .ui の tabErrors コンテナへ埋め込み、依存を注入するだけ (glue, #871)。
-        resolve 時の statusBar 通知バッジ更新は errors_resolved シグナル経由で行う。
+        旧エラータブ (ErrorsTabWidget, #871) をメインタブから外し、グルーピング・フィルタ・
+        resolve・再ステージングを持つモードレスダイアログにした。ステータスバーのエラー
+        通知バッジと「内訳」パネルから開く。resolve 時は errors_resolved でバッジを更新する。
         """
-        container = getattr(self, "tabErrors", None)
-        if container is None:
-            logger.warning("tabErrors not found - errors tab skipped")
-            self.errors_tab = None
-            return
+        dialog = ErrorListDialog(
+            db_manager=self.db_manager,
+            staging_state_manager=self.staging_state_manager,
+            parent=self,
+        )
+        dialog.errors_resolved.connect(self._update_error_notification_count)
+        self.error_list_dialog = dialog
+        logger.info("✅ エラー一覧ダイアログ (ErrorListDialog) initialized")
 
-        widget = ErrorsTabWidget(db_manager=self.db_manager, parent=container)
-        widget.errors_resolved.connect(self._update_error_notification_count)
-        container.layout().addWidget(widget)
-        self.errors_tab = widget
-        logger.info("✅ エラータブ (ErrorsTabWidget) initialized")
+    @Slot()
+    def _open_error_list_dialog(self) -> None:
+        """エラー一覧ダイアログをモードレスで開く (#1682)。"""
+        dialog = getattr(self, "error_list_dialog", None)
+        if dialog is None:
+            return
+        if dialog.isVisible():
+            dialog.refresh()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _update_error_notification_count(self) -> None:
         """statusBar のエラー通知バッジ件数を再計算する。"""
@@ -1051,6 +1082,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         )
         container.layout().addWidget(widget)
         self.export_tab = widget
+        # アノテーション点検 (旧結果タブから移設, #1682) はエクスポートタブのボタンから開く
+        widget.annotation_review_requested.connect(self._open_annotation_review_dialog)
         logger.info("✅ エクスポートタブ (ExportTabWidget) initialized")
 
     def _setup_cli_tab(self) -> None:
@@ -1188,8 +1221,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         logger.info("✅ アノテーションタブ (AnnotateTabWidget) initialized")
 
     def _on_error_notification_clicked(self) -> None:
-        """エラー通知 / メニュー操作でエラータブへ遷移する。"""
-        self.tabWidgetMainMode.setCurrentWidget(self.tabErrors)
+        """エラー通知バッジ / メニュー操作でエラー一覧ダイアログを開く (#1682)。"""
+        MainWindow._open_error_list_dialog(self)
 
     def _show_tag_management_dialog(self) -> None:
         """タグ管理ダイアログを表示（オンデマンド）"""
@@ -1434,7 +1467,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             拒否理由 (ユーザー向け文言)。切替可能なら None。
         """
         running_count = MainWindow._get_running_job_count(self)
-        running_count += MainWindow._count_active_cancel_runners(getattr(self, "jobs_tab", None))
+        running_count += MainWindow._count_active_cancel_runners(getattr(self, "batch_jobs_panel", None))
         annotate_tab = getattr(self, "annotate_tab", None)
         if annotate_tab is not None and annotate_tab.has_pending_batch_tag_writes():
             running_count += 1
@@ -1718,14 +1751,22 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         controller 初期化が縮退した起動 (``_setup_other_custom_widgets`` の except 経路)
         でも実行ボタンが無反応にならないよう、薄い wrapper で受けて未初期化を警告する。
-        実行が実際に開始できた場合のみ sync / batch_api どちらも Jobs タブへ遷移し、
-        進捗を確認しやすくする (#1102: 同期は SyncJobLedger、batch は Provider Batch
-        セクションで監視)。開始前に拒否された場合 (ステージング空・モデル未選択・
-        射影/preflight 失敗等) は遷移しない (Codex P2: 「Jobs に飛んだが何も動いていない」
-        を防ぐ)。
+        #1682: 実行開始時にタブは移動しない。進捗はステータスバーの 1 行、モデル別状態・
+        Batch API ジョブは「内訳」パネルで確認する。開始できた場合は「内訳」の前回分の
+        失敗画像をクリアする。
 
         Args:
             dispatch_mode: 押下した実行ボタンが指定する送信方式 ("sync" / "batch_api")。
+        """
+        MainWindow._start_annotation_guarded(self, dispatch_mode, None)
+
+    def _start_annotation_guarded(self, dispatch_mode: str, image_paths: list[str] | None) -> None:
+        """連打ガードと「内訳」のリセットを伴ってアノテーションを開始する。
+
+        Args:
+            dispatch_mode: 送信方式 ("sync" / "batch_api")。
+            image_paths: 対象画像を明示する場合のパス (失敗分やり直し, #1682)。None なら
+                アノテーションタブのステージングを対象にする (従来どおり)。
         """
         if self.annotation_workflow_controller is None:
             show_warning(
@@ -1744,24 +1785,18 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # 開始成功時の再有効化は worker 終端シグナル / async dispatch thread 終了で行う。
         started = False
         try:
-            started = self.annotation_workflow_controller.start_annotation(dispatch_mode)
+            if image_paths is None:
+                started = self.annotation_workflow_controller.start_annotation(dispatch_mode)
+            else:
+                started = self.annotation_workflow_controller.start_annotation(
+                    dispatch_mode, image_paths=image_paths
+                )
         finally:
             if self.annotate_tab is not None:
                 self.annotate_tab.set_execution_running(started)
-        if started:
-            self._navigate_to_jobs_tab()
-
-    def _navigate_to_jobs_tab(self) -> None:
-        """アノテーション実行後に Jobs タブへ遷移する (#1102)。
-
-        Jobs タブが縮退起動で未生成 (None) / 未挿入の場合は何もしない。
-        """
-        tab_widget = getattr(self, "tabWidgetMainMode", None)
-        if tab_widget is None or self.jobs_tab is None:
-            return
-        if tab_widget.indexOf(self.jobs_tab) < 0:
-            return
-        tab_widget.setCurrentWidget(self.jobs_tab)
+        dialog = getattr(self, "run_details_dialog", None)
+        if started and dialog is not None:
+            dialog.start_new_run()
 
     def _on_annotate_configure_key_requested(self, provider: str) -> None:
         """アノテタブの ``○ needs key`` チップ → 設定の該当プロバイダ欄へ誘導する (#755/#868)。
@@ -1809,6 +1844,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             logger.info("  - イベント接続開始...")
             self._connect_menu_actions()
             self._setup_worker_pipeline_signals()
+            self._connect_annotation_run_status()
             self._connect_batch_tag_signals()
             self._connect_settings_signals()
             self._connect_panel_toggle_actions()
@@ -1874,7 +1910,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
 
         # Verify WorkerService has required signals
-        # batch_import_finished/error/canceled は JobsTabWidget が self-wire するため
+        # batch_import_finished/error/canceled は BatchJobsPanel が self-wire するため
         # ここでは検証・接続しない (#874)。
         required_signals = [
             "batch_registration_started",
@@ -1909,9 +1945,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.worker_service.dataset_import_finished.connect(self._on_dataset_import_finished)
         self.worker_service.dataset_import_error.connect(self._on_dataset_import_error)
 
-        # Batch import の完了/エラー/キャンセルは JobsTabWidget が self-wire し所有する (#874)。
-        # MainWindow は JobsTabWidget からの glue シグナル経由で error_notification /
-        # ProgressStateService へ委譲する (_connect_jobs_tab_signals)。
+        # Batch import の完了/エラー/キャンセルは BatchJobsPanel が self-wire し所有する (#874)。
+        # MainWindow は BatchJobsPanel からの glue シグナル経由で error_notification /
+        # ProgressStateService へ委譲する (_setup_run_details_panel)。
 
         # Annotation connections
         self.worker_service.enhanced_annotation_finished.connect(self._on_annotation_finished)
@@ -2080,10 +2116,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """同期ジョブ開始の statusbar 通知 (ADR 0066 §4: ポップアップ代替)。
 
         Args:
-            worker_id: 開始したワーカーID。進捗・キャンセルはジョブタブで扱う。
+            worker_id: 開始したワーカーID。進捗・中止はステータスバー、詳細は「内訳」で扱う。
         """
         self.statusBar().showMessage(
-            "処理を開始しました（進捗の確認とキャンセルはジョブタブで行えます）", 8000
+            "処理を開始しました（詳細はステータスバーの「内訳」で確認できます）", 8000
         )
         logger.debug(f"同期ジョブ開始通知: {worker_id}")
 
@@ -2113,33 +2149,29 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             logger.warning(f"ResultHandlerService未初期化 - {method_name}スキップ")
 
     def _on_annotation_finished(self, result: "AnnotationExecutionResult") -> None:
-        """アノテーション完了ハンドラ（サマリーダイアログ + キャッシュ更新）
+        """アノテーション完了ハンドラ（内訳パネル更新 + キャッシュ更新）
+
+        #1682: 完了時はモーダルを出さない。完了表示はステータスバーの 1 行
+        (ProgressStateService) が担い、失敗画像のやり直しと実行状況の補足は「内訳」パネルへ渡す。
 
         Args:
             result: AnnotationWorker.execute() が返す実行結果サマリー。
-
-        Note:
-            - Phase 1: サマリーダイアログ表示
-            - Phase 2: 検索結果キャッシュ更新（選択中画像の詳細パネル反映）
         """
-        from lorairo.gui.widgets.annotation_summary_dialog import AnnotationSummaryDialog
-
         if self._closing:
             return
 
         # #1156: 同期アノテ完了で実行ボタンを再有効化する (連打ガード解除)
         self._reset_annotation_execute_buttons()
 
-        # Phase 1: サマリーダイアログ表示
-        dialog = AnnotationSummaryDialog(result, parent=self)
-        dialog.open_results_requested.connect(self._on_summary_open_results)
-        dialog.open_errors_requested.connect(self._on_summary_open_errors)
-        dialog.restage_failed_requested.connect(self._restage_failed_annotation_paths)
-        dialog.exec()
+        dialog = getattr(self, "run_details_dialog", None)
+        if dialog is not None:
+            dialog.set_run_result(
+                collect_failed_image_paths(result),
+                list(result.execution_notes),
+                result.model_errors,
+            )
 
-        # exec() のネストしたイベントループ中に終了要求が届く場合がある。
-        # 終了後は DB 取得を開始しない。
-        if self._closing or not self.dataset_state_manager or not self.db_manager:
+        if not self.dataset_state_manager or not self.db_manager:
             return
 
         if result.results:
@@ -2149,16 +2181,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 logger.opt(exception=True).error(
                     f"アノテーション保存後の画面更新開始失敗（保存結果とは別）: {e}"
                 )
-
-    def _on_summary_open_results(self) -> None:
-        """アノテーションサマリーダイアログから結果タブへの遷移要求ハンドラ (#1557)。"""
-        if hasattr(self, "tabWidgetMainMode") and hasattr(self, "tabResults"):
-            self.tabWidgetMainMode.setCurrentWidget(self.tabResults)
-
-    def _on_summary_open_errors(self) -> None:
-        """アノテーションサマリーダイアログからエラータブへの遷移要求ハンドラ (#1557)。"""
-        if hasattr(self, "tabWidgetMainMode") and hasattr(self, "tabErrors"):
-            self.tabWidgetMainMode.setCurrentWidget(self.tabErrors)
 
     def _resolve_failed_image_id(self, path_str: str) -> int | None:
         """失敗パスまたは文字列IDから画像IDを解決する。"""
@@ -2188,10 +2210,16 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             except Exception as e:
                 logger.debug(f"Failed to resolve metadata for image {img_id}: {e}")
 
-    def _restage_failed_annotation_paths(self, failed_paths: list[str]) -> None:
-        """アノテーション失敗画像をステージングへ再登録する (#1557, Codex P2 #4532613341)。"""
+    def _restage_failed_annotation_paths(self, failed_paths: list[str]) -> list[int]:
+        """アノテーション失敗画像をステージングへ再登録する (#1557, Codex P2 #4532613341)。
+
+        #1682: タブは移動しない (やり直しは「内訳」パネルから続けて実行する)。
+
+        Returns:
+            再ステージング対象として解決できた画像 ID。
+        """
         if not failed_paths or self.staging_state_manager is None:
-            return
+            return []
         image_ids: list[int] = []
         for path_str in failed_paths:
             img_id = MainWindow._resolve_failed_image_id(self, path_str)
@@ -2201,9 +2229,31 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         if image_ids:
             self.staging_state_manager.add_image_ids(image_ids)
-            if hasattr(self, "tabWidgetMainMode") and hasattr(self, "tabBatchTag"):
-                self.tabWidgetMainMode.setCurrentWidget(self.tabBatchTag)
             self.statusBar().showMessage(f"{len(image_ids)} 件の失敗画像を再ステージングしました", 3000)
+        return image_ids
+
+    @Slot(list)
+    def _retry_failed_annotation(self, failed_paths: list[str]) -> None:
+        """「内訳」の「失敗分をやり直す」: 失敗画像を再ステージングして同期実行を始める (#1682)。
+
+        旧完了サマリーの「失敗分を再ステージング」→ 手動で再実行、の 2 手を 1 クリックにする。
+        再実行の対象は失敗画像の解決済みパスだけを明示して渡す。アクティブなタブや検索の
+        選択には依存しない (Codex P2: アノテーションタブ非表示時に検索の選択を対象にしない)。
+
+        Args:
+            failed_paths: 失敗画像のパス (または image_id 文字列)。
+        """
+        image_ids = MainWindow._restage_failed_annotation_paths(self, failed_paths)
+        if not image_ids:
+            self.statusBar().showMessage("やり直す画像をステージングへ戻せませんでした", 5000)
+            return
+        annotate_tab = getattr(self, "annotate_tab", None)
+        id_paths = annotate_tab.staged_id_path_map() if annotate_tab is not None else {}
+        retry_paths = [id_paths[image_id] for image_id in image_ids if image_id in id_paths]
+        if not retry_paths:
+            self.statusBar().showMessage("やり直す画像のファイルが見つかりませんでした", 5000)
+            return
+        MainWindow._start_annotation_guarded(self, "sync", retry_paths)
 
     def _on_annotation_error(self, error_msg: str) -> None:
         # #1156: 同期アノテ失敗で実行ボタンを再有効化する
@@ -2415,8 +2465,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         if self.search_tab is not None:
             self.search_tab.reload_annotation_review_service()
-        if getattr(self, "results_tab", None) is not None:
-            self._reload_results_annotation_review_service()
+        if getattr(self, "annotation_review_dialog", None) is not None:
+            self._reload_annotation_review_dialog_service()
 
         if self.annotate_tab is None:
             return
@@ -2561,9 +2611,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         dispatch: list[tuple[QWidget | None, str, Callable[[], None]]] = [
             (getattr(self, "tabWorkspace", None), "Search", self._refresh_search_tab),
             (getattr(self, "tabBatchTag", None), "Annotate", self._refresh_batch_tag_staging),
-            (self.jobs_tab, "Jobs", self._refresh_jobs_tab),
-            (getattr(self, "tabResults", None), "Results", self._refresh_results_tab),
-            (getattr(self, "tabErrors", None), "Errors", self._refresh_errors_tab),
             (getattr(self, "tabExport", None), "Export", self._refresh_export_tab),
         ]
         for widget, label, handler in dispatch:
@@ -2576,21 +2623,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """検索タブ表示時の再計算をタブへ委譲する (#869)。"""
         if self.search_tab is not None:
             self.search_tab.refresh()
-
-    def _refresh_jobs_tab(self) -> None:
-        """ジョブタブ表示時の再計算をタブへ委譲する (#874)。"""
-        if self.jobs_tab is not None:
-            self.jobs_tab.refresh()
-
-    def _refresh_results_tab(self) -> None:
-        """結果タブ表示時の再計算をタブへ委譲する。"""
-        if self.results_tab is not None:
-            self.results_tab.refresh()
-
-    def _refresh_errors_tab(self) -> None:
-        """エラータブ表示時の再計算をタブへ委譲する。"""
-        if self.errors_tab is not None:
-            self.errors_tab.refresh()
 
     def _refresh_export_tab(self) -> None:
         """エクスポートタブ表示時の再読込をタブへ委譲する (ADR 0055 安全網, #896)。"""
@@ -2678,7 +2710,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.statusBar().showMessage("タグDBを準備できませんでした (翻訳とタグ補完は無効です)", 10000)
             late_warnings.append(("タグの翻訳表示とタグ補完", str(result)))
         # 失敗時も peek ベースなので、各タブは未準備のまま (補完なし) で整合する。
-        for tab in (self.search_tab, self.annotate_tab, self.results_tab, self.export_tab):
+        for tab in (self.search_tab, self.annotate_tab, self.annotation_review_dialog, self.export_tab):
             if tab is not None:
                 tab.on_tag_db_ready()
         # モーダルダイアログでタブ更新を遅らせないよう、通知はタブ反映の後に出す
@@ -2701,11 +2733,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         return False
 
     @staticmethod
-    def _count_active_collect_runners(jobs_tab: Any) -> int:
+    def _count_active_collect_runners(batch_jobs_panel: Any) -> int:
         """Provider Batch 結果回収 (_collect_runners) の実行中スレッド数を返す (#1556 Codex P2)。"""
-        if jobs_tab is None:
+        if batch_jobs_panel is None:
             return 0
-        widget = getattr(jobs_tab, "provider_batch_job_widget", None)
+        widget = getattr(batch_jobs_panel, "provider_batch_job_widget", None)
         collect_runners = getattr(widget, "_collect_runners", None)
         if not isinstance(collect_runners, dict):
             return 0
@@ -2719,11 +2751,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         return count
 
     @staticmethod
-    def _count_active_cancel_runners(jobs_tab: Any) -> int:
+    def _count_active_cancel_runners(batch_jobs_panel: Any) -> int:
         """Provider Batch キャンセル (_cancel_runners) の実行中スレッド数を返す (#1547)。"""
-        if jobs_tab is None:
+        if batch_jobs_panel is None:
             return 0
-        widget = getattr(jobs_tab, "provider_batch_job_widget", None)
+        widget = getattr(batch_jobs_panel, "provider_batch_job_widget", None)
         cancel_runners = getattr(widget, "_cancel_runners", None)
         if not isinstance(cancel_runners, dict):
             return 0
@@ -2751,7 +2783,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 running_count += 1
         if MainWindow._is_async_dispatch_running(getattr(self, "annotation_workflow_controller", None)):
             running_count += 1
-        running_count += MainWindow._count_active_collect_runners(getattr(self, "jobs_tab", None))
+        running_count += MainWindow._count_active_collect_runners(getattr(self, "batch_jobs_panel", None))
         return running_count
 
     def _confirm_close_if_jobs_running(self) -> bool:
@@ -2773,14 +2805,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # 実行中のエクスポート thread と検索/結果/アノテーションタブの worker を1回ずつ停止する
         # (埋め込み widget の closeEvent は親ウィンドウ閉鎖で発火しないため明示的に呼ぶ、
         # #931 / #949 / #961 / #1355 / #1399)。
-        for tab_name in ("export_tab", "search_tab", "results_tab", "annotate_tab"):
+        for tab_name in ("export_tab", "search_tab", "annotation_review_dialog", "annotate_tab"):
             tab = getattr(self, tab_name, None)
             if tab is not None:
                 tab.shutdown()
         # Provider Batch 結果回収 worker を停止する (#1158 Codex P2)。
-        jobs_tab = getattr(self, "jobs_tab", None)
-        if jobs_tab is not None:
-            jobs_tab.provider_batch_job_widget.shutdown()
+        batch_jobs_panel = getattr(self, "batch_jobs_panel", None)
+        if batch_jobs_panel is not None:
+            batch_jobs_panel.provider_batch_job_widget.shutdown()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """ウィンドウ閉鎖時に実行中ジョブの確認・キャンセルとレイアウト状態の保存を行う (#1556)。
@@ -2978,19 +3010,19 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.search_tab.toggle_preview_panel()
 
     def _start_batch_import(self) -> None:
-        """Batch APIインポートを起動する (File メニュー → JobsTabWidget へ委譲, #874)。
+        """Batch APIインポートを起動する (File メニュー → BatchJobsPanel へ委譲, #874/#1682)。
 
-        実ロジック (ファイル選択 / Dry-Run 選択 / worker 起動) は JobsTabWidget が所有する。
-        メニューアクションは MainWindow 初期化フェーズで配線するため、タブ生成後に
-        jobs_tab が存在する場合のみ委譲する。
+        実ロジック (ファイル選択 / Dry-Run 選択 / worker 起動) は BatchJobsPanel が所有する。
+        メニューアクションは MainWindow 初期化フェーズで配線するため、パネル生成後に
+        batch_jobs_panel が存在する場合のみ委譲する。
         """
-        if self.jobs_tab is None:
-            show_warning(self, "エラー", "ジョブタブが初期化されていません")
+        if self.batch_jobs_panel is None:
+            show_warning(self, "エラー", "Batch API ジョブの一覧が初期化されていません")
             return
-        self.jobs_tab.start_batch_import()
+        self.batch_jobs_panel.start_batch_import()
 
     def _on_batch_import_error(self, error_message: str) -> None:
-        """バッチインポートエラーハンドラ (JobsTabWidget からの glue, #874)。"""
+        """バッチインポートエラーハンドラ (BatchJobsPanel からの glue, #874)。"""
         show_critical(
             self, "バッチインポートエラー", f"インポート中にエラーが発生しました:\n\n{error_message}"
         )
@@ -2998,5 +3030,5 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.error_notification_widget.update_error_count()
 
     def _on_batch_import_canceled(self, worker_id: str) -> None:
-        """バッチインポートキャンセルハンドラ (JobsTabWidget からの glue, #874)。"""
+        """バッチインポートキャンセルハンドラ (BatchJobsPanel からの glue, #874)。"""
         self._delegate_to_progress_state("on_batch_import_canceled", worker_id)

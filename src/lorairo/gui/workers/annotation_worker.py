@@ -21,7 +21,12 @@ from lorairo.services.annotation_execution_policy import (
     AnnotationExecutionSettings,
     is_memory_error_code,
 )
-from lorairo.services.annotation_progress import AnnotationPhase, AnnotationProgress
+from lorairo.services.annotation_progress import (
+    AnnotationPhase,
+    AnnotationProgress,
+    ModelRunState,
+    ModelRunStatus,
+)
 from lorairo.services.annotation_save_service import (
     AnnotationSaveResult,
     AnnotationSaveService,
@@ -251,6 +256,8 @@ class AnnotationWorker(LoRAIroWorkerBase["AnnotationExecutionResult"]):
         self._inferred_model_ids: set[str] = set()
         # 完了済みを外したモデルの保存先 image_id 集合 (最終保存の再試行でも同じ範囲に限る)
         self._model_save_scopes: dict[str, set[int]] = {}
+        # #1682: 今回の実行のモデル別状態 (選択順)。ステータスバーと「内訳」パネルへ渡す。
+        self._model_run_states: dict[str, ModelRunState] = {}
 
         logger.info(
             f"AnnotationWorker初期化 - Images: {len(self.image_paths)}, "
@@ -274,6 +281,7 @@ class AnnotationWorker(LoRAIroWorkerBase["AnnotationExecutionResult"]):
             monotonic() if phase.is_terminal else None,
             self._annotation_result_summary,
             note,
+            tuple(self._model_run_states.values()),
         )
         # cancel() may be called by the GUI while execute() blocks the worker thread.
         # Emit directly so a GUI-originated snapshot is never queued behind that API call
@@ -1001,17 +1009,62 @@ class AnnotationWorker(LoRAIroWorkerBase["AnnotationExecutionResult"]):
         # 未起動モデルを 100% と誤表示しないよう processed_count=0 で出し、完了は
         # completed_keys 経由で 100% にする (Codex P2)。
         stage_inputs = self._build_stage_model_inputs()
-        self._report_annotation_phase(AnnotationPhase.RUNNING)
+        self._init_model_run_states(stage_inputs)
         self._emit_stage_progress(stage_inputs, processed_count=0, progress_unknown=True)
 
         for model_idx, litellm_model_id in enumerate(self.litellm_model_ids):
             self._check_cancellation()
+            # #1682: モデルの境目ごとに「何番目のモデルを実行中か」を確定進捗として通知する。
+            # 最後のモデルの完了は直後の SAVING 通知が運ぶため、ここでは開始時だけ通知する。
+            self._set_model_run_status(litellm_model_id, ModelRunStatus.RUNNING)
+            self._report_annotation_phase(AnnotationPhase.RUNNING)
             self._run_single_model(model_idx, litellm_model_id, state)
+            self._finish_model_run_state(litellm_model_id, state)
             self._emit_model_stage_progress(stage_inputs, state.completed_keys, state.errored_keys)
 
         self._check_cancellation()
         logger.debug(f"モデル単位実行完了: 最終結果={len(state.merged_results)}件")
         return state.merged_results, state.model_errors
+
+    def _init_model_run_states(self, stage_inputs: list[StageModelInput]) -> None:
+        """選択順に全モデルを「待機中」で登録する (#1682)。"""
+        names = {model.key: model.model_name or model.key for model in stage_inputs}
+        self._model_run_states = {
+            model_id: ModelRunState(model_id, names.get(model_id, model_id))
+            for model_id in self.litellm_model_ids
+        }
+
+    def _set_model_run_status(
+        self, litellm_model_id: str, status: ModelRunStatus, failed_images: int = 0
+    ) -> None:
+        """1 モデルの状態を更新する (#1682)。未登録のモデルは表示名を ID で補う。"""
+        current = self._model_run_states.get(litellm_model_id)
+        name = current.display_name if current is not None else litellm_model_id
+        self._model_run_states[litellm_model_id] = ModelRunState(
+            litellm_model_id, name, status, failed_images
+        )
+
+    def _finish_model_run_state(self, litellm_model_id: str, state: _ModelLoopState) -> None:
+        """1 モデルの終了を完了 / 失敗として確定する (#1682)。
+
+        lib が例外を投げた・メモリ不足で見送った・結果にエラーを含んだモデルを失敗とし、
+        失敗した画像数 (重複除去) を併せて記録する。
+        """
+        if litellm_model_id in state.errored_keys:
+            failed_images = {
+                error.raw_image_path or error.image_path
+                for error in state.model_errors
+                if error.model_name == litellm_model_id
+            }
+            self._set_model_run_status(litellm_model_id, ModelRunStatus.FAILED, len(failed_images))
+        else:
+            self._set_model_run_status(litellm_model_id, ModelRunStatus.COMPLETED)
+
+    def _settle_running_model_states(self, status: ModelRunStatus) -> None:
+        """中止・失敗の終端で「実行中」のまま残ったモデルを確定状態へ寄せる (#1682)。"""
+        for model_id, run_state in list(self._model_run_states.items()):
+            if run_state.status is ModelRunStatus.RUNNING:
+                self._set_model_run_status(model_id, status)
 
     def _admit_model(self, litellm_model_id: str, target_paths: list[str], state: _ModelLoopState) -> bool:
         """ローカル ML モデルの受付判定。見送る場合は理由を記録して False を返す。"""
@@ -1179,6 +1232,7 @@ class AnnotationWorker(LoRAIroWorkerBase["AnnotationExecutionResult"]):
         self._completed_model_count = 0
         self._inferred_model_ids = set()
         self._model_save_scopes = {}
+        self._model_run_states = {}
 
         # Issue #803 (Codex P1): dry-run は実推論・送信・DB保存を一切行わず件数のみ算出する。
         # RunSettings 契約は「実際に推論せずジョブ件数・推定コストだけを検証する」であり、
@@ -1264,11 +1318,13 @@ class AnnotationWorker(LoRAIroWorkerBase["AnnotationExecutionResult"]):
                 self.partial_results_persisted.emit(set(self._persisted_phashes))
             # ADR 0109: 中止はモデルの境目で効き、完了したモデルの結果は保存済みで残る。
             self._annotation_result_summary = self._canceled_summary()
+            self._settle_running_model_states(ModelRunStatus.WAITING)
             self._report_annotation_phase(AnnotationPhase.CANCELED)
             logger.info("アノテーション処理がキャンセルされました")
             raise
 
         except Exception as e:
+            self._settle_running_model_states(ModelRunStatus.FAILED)
             self._report_annotation_phase(AnnotationPhase.FAILED)
             logger.opt(exception=True).error(f"アノテーション処理エラー: {e}")
             self._save_error_records(e, self.image_paths, model_name=None, error_type=self._ERROR_TYPE_L3)
