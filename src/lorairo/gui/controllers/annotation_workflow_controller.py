@@ -479,7 +479,7 @@ class AnnotationWorkflowController(QObject):
         """アノテーション実行フローに必要な協調オブジェクトを注入する (#896 PR4b/PR4c)。
 
         MainWindow が全タブ構築後に呼ぶ。controller 生成時点では annotate_tab /
-        jobs_tab が未生成のため、constructor injection でなく setter injection で
+        batch_jobs_panel が未生成のため、constructor injection でなく setter injection で
         受ける。
 
         Args:

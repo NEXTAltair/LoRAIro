@@ -29,6 +29,7 @@ if TYPE_CHECKING:
         DatabaseRegistrationResult,
         RegistrationDetailItem,
     )
+    from lorairo.services.dataset_import_service import DatasetImportResult
 
 # 内訳行に出す outcome（重複 / 別版のみ。新規は通常ケースなので出さない）。
 _DETAIL_OUTCOMES = (RegistrationOutcome.DUPLICATE, RegistrationOutcome.VARIANT)
@@ -128,10 +129,15 @@ class RegistrationSummaryWidget(QWidget):
                 f"✓ 登録完了 — {directory_name} · {total}枚 · {result.total_processing_time:.1f}s"
             )
             self._cancel_note_label.setVisible(False)
-        self._counts_label.setText(
+        counts_text = (
             f"新規 {result.registered_count} · 別版 {result.variant_count} · "
             f"skip {result.skipped_count} · エラー {result.error_count}"
         )
+        # #1680: 全画像タグとサブフォルダ共通タグで実際に付いた件数
+        common_tag_total = result.folder_tag_added_count + result.all_image_tag_added_count
+        if common_tag_total > 0:
+            counts_text += f" · 共通タグ +{common_tag_total}"
+        self._counts_label.setText(counts_text)
 
         self._rebuild_detail(result.detail)
         # 内訳が無ければトグル自体を隠す
@@ -139,6 +145,26 @@ class RegistrationSummaryWidget(QWidget):
         self._toggle_button.setVisible(has_detail)
         self._detail_container.setVisible(False)
 
+        self.setVisible(True)
+
+    def show_dataset_import_result(self, result: DatasetImportResult, dataset_name: str) -> None:
+        """学習データセットの取り込み結果を表示する (#1680)。
+
+        画像とテキストの取り込みと同じ欄に出す。重複 / 別版の内訳と中断の注記は無いので隠す。
+
+        Args:
+            result: 取り込み結果。
+            dataset_name: 表示するデータセット名。
+        """
+        self._header_label.setText(f"✓ 取り込み完了 — {dataset_name} · {result.image_count}枚")
+        self._counts_label.setText(
+            f"フォルダ {result.folder_count} · skip {result.skipped_images} · "
+            f"テキスト無し {result.images_without_text} · 学習設定 {len(result.training_config_ids)}"
+        )
+        self._cancel_note_label.setVisible(False)
+        self._rebuild_detail([])
+        self._toggle_button.setVisible(False)
+        self._detail_container.setVisible(False)
         self.setVisible(True)
 
     def _rebuild_detail(self, detail: list[RegistrationDetailItem]) -> None:

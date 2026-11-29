@@ -19,13 +19,11 @@ worker dispatch・PipelineControlService 所有・staging fan-out・タブ間遷
     - ``stage_to_annotation_requested = Signal(list)`` — 選択画像をアノテへステージ
     - ``status_message = Signal(str)`` — statusBar 表示要求 (quick tag 書込結果など、#896)
     - ``export_requested = Signal()`` — エクスポートタブ遷移
-    - ``dataset_selection_requested = Signal()`` — データセット選択+登録 dispatch
-    - ``settings_requested = Signal()`` — 設定ダイアログ
+    - ``import_requested = Signal()`` — 取り込みダイアログ (画像とテキスト / 学習データセット)
     - ``search_error_occurred = Signal(str)`` — pipeline エラー (error_notification 更新用)
 - スロット (MainWindow → タブ):
     - ``refresh() -> None`` — タブ表示時の再計算
     - ``set_db_info(text: str, tooltip: str = "") -> None`` — DB 状態バー更新
-    - ``set_dataset_path(path: str) -> None`` — データセットパス表示更新
     - ``set_export_target_count(count: int) -> None`` — エクスポート対象件数ラベル
     - ``load_images_from_db() -> None`` — 起動時/再読込時の検索開始
     - ``toggle_filter_panel() -> None`` / ``toggle_preview_panel() -> None`` —
@@ -98,8 +96,7 @@ class SearchTabWidget(QWidget, Ui_SearchTab):
     stage_to_annotation_requested = Signal(list)
     status_message = Signal(str)  # statusBar 表示要求 (quick tag 書込結果など、#896)
     export_requested = Signal()
-    dataset_selection_requested = Signal()
-    settings_requested = Signal()
+    import_requested = Signal()
     search_error_occurred = Signal(str)
     review_running_status_changed = Signal(str)
 
@@ -868,22 +865,16 @@ class SearchTabWidget(QWidget, Ui_SearchTab):
         self.selection_review_widget.set_image_names(names)
 
     def _connect_entry_signals(self) -> None:
-        """データセット選択 / 設定 / ステージ / エクスポートの入口を上方 Signal へ橋渡しする。"""
-        self.pushButtonSelectDataset.clicked.connect(self._on_select_dataset_clicked)
-        self.pushButtonSettings.clicked.connect(self._on_settings_clicked)
+        """取り込み / ステージ / エクスポートの入口を上方 Signal へ橋渡しする。"""
+        self.pushButtonImport.clicked.connect(self._on_import_clicked)
         self.pushButtonStageToBatchTag.clicked.connect(self._on_stage_to_annotation_clicked)
         self.btnExportData.clicked.connect(self._on_export_clicked)
         logger.debug("検索タブ 入口 Signal 接続完了")
 
     @Slot()
-    def _on_select_dataset_clicked(self) -> None:
-        """データセット選択ボタン → MainWindow へ選択+登録 dispatch を要求する。"""
-        self.dataset_selection_requested.emit()
-
-    @Slot()
-    def _on_settings_clicked(self) -> None:
-        """設定ボタン → MainWindow へ設定ダイアログ表示を要求する。"""
-        self.settings_requested.emit()
+    def _on_import_clicked(self) -> None:
+        """「取り込み…」ボタン → MainWindow へ取り込みダイアログの表示を要求する。"""
+        self.import_requested.emit()
 
     @Slot()
     def _on_stage_to_annotation_clicked(self) -> None:
@@ -1138,11 +1129,6 @@ class SearchTabWidget(QWidget, Ui_SearchTab):
         """DB 状態バーのテキストとツールチップを更新する。"""
         self.labelDbInfo.setText(text)
         self.labelDbInfo.setToolTip(tooltip)
-
-    @Slot(str)
-    def set_dataset_path(self, path: str) -> None:
-        """データセットパス表示を更新する。"""
-        self.lineEditDatasetPath.setText(path)
 
     @Slot(int)
     def set_export_target_count(self, count: int) -> None:

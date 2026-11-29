@@ -67,6 +67,19 @@ class TestWorkerService:
         service.worker_manager = mock_worker_manager  # 明示的に設定
         return service
 
+    def test_start_batch_registration_passes_all_image_tags(self, worker_service, tmp_path, monkeypatch):
+        """全画像に付けるタグを登録 worker へ渡す (#1680)。"""
+        created = {}
+
+        def fake_worker(directory, db_manager, fsm, folder_tags=None, all_image_tags=()):
+            created["all_image_tags"] = tuple(all_image_tags)
+            return Mock()
+
+        monkeypatch.setattr("lorairo.gui.services.worker_service.DatabaseRegistrationWorker", fake_worker)
+        worker_service.worker_manager.start_worker = Mock(return_value=True)
+        worker_service.start_batch_registration_with_fsm(tmp_path, Mock(), all_image_tags=("mychar",))
+        assert created["all_image_tags"] == ("mychar",)
+
     def test_initialization(self, worker_service, mock_db_manager, mock_fsm):
         """初期化テスト"""
         assert worker_service.db_manager == mock_db_manager
@@ -124,12 +137,12 @@ class TestWorkerService:
         directory = Path("/test/directory")
 
         # バッチ登録開始
-        worker_id = worker_service.start_batch_registration(directory)
+        worker_id = worker_service.start_batch_registration_with_fsm(directory, worker_service.fsm)
 
         # ワーカー作成確認
-        # folder_tags 未指定時は共通タグなし (Issue #1409)
+        # folder_tags / all_image_tags 未指定時は共通タグなし (Issue #1409 / #1680)
         mock_worker_class.assert_called_once_with(
-            directory, worker_service.db_manager, worker_service.fsm, folder_tags=None
+            directory, worker_service.db_manager, worker_service.fsm, folder_tags=None, all_image_tags=()
         )
 
         # ワーカーマネージャー呼び出し確認
@@ -157,7 +170,7 @@ class TestWorkerService:
 
         # 例外発生確認
         with pytest.raises(RuntimeError, match="ワーカー開始失敗"):
-            worker_service.start_batch_registration(directory)
+            worker_service.start_batch_registration_with_fsm(directory, worker_service.fsm)
 
         assert worker_service.current_registration_worker_id == "batch_reg_existing"
 
@@ -197,7 +210,9 @@ class TestWorkerService:
         mock_worker_class.return_value = fake_worker
         worker_service.worker_manager.start_worker.return_value = True
         worker_service.worker_manager.request_cancel_worker.return_value = True
-        worker_id = worker_service.start_batch_registration(Path("/test/directory"))
+        worker_id = worker_service.start_batch_registration_with_fsm(
+            Path("/test/directory"), worker_service.fsm
+        )
         fake_worker.progress_updated.emit(WorkerProgress(52, "登録中: a.png", "/x/a.png", 6, 10))
         progress_mock = Mock()
         worker_service.worker_progress_updated.connect(progress_mock)
@@ -269,11 +284,11 @@ class TestWorkerService:
 
     # 注: 旧start_annotation()テストは削除済み（新API: start_enhanced_batch_annotation）
 
-    def test_cancel_annotation(self, worker_service):
-        """アノテーションキャンセルテスト"""
+    def test_cancel_job_requests_worker_cancel(self, worker_service):
+        """ジョブキャンセルは worker へキャンセル要求を出す (旧 cancel_annotation は #1680 で削除)"""
         worker_service.worker_manager.cancel_worker.return_value = True
 
-        result = worker_service.cancel_annotation("test_worker_id")
+        result = worker_service.cancel_job("test_worker_id")
 
         assert result is True
         worker_service.worker_manager.cancel_worker.assert_called_once_with("test_worker_id")
@@ -1180,7 +1195,7 @@ class TestWorkerService:
         worker_service.worker_manager.start_worker.return_value = True
 
         # バッチ登録開始
-        worker_service.start_batch_registration(Path("/test"))
+        worker_service.start_batch_registration_with_fsm(Path("/test"), worker_service.fsm)
 
         # 進捗シグナル接続確認
         mock_worker.progress_updated.connect.assert_called()
@@ -1597,7 +1612,7 @@ class TestGpuSerialQueue:
             image_paths=["/img/b.jpg"], litellm_model_ids=[_LOCAL_MODEL_ID]
         )
 
-        assert worker_service.cancel_annotation(second_id) is True
+        assert worker_service.cancel_job(second_id) is True
 
         worker_service.worker_manager.cancel_worker.assert_not_called()
         canceled_mock.assert_called_once_with(second_id)

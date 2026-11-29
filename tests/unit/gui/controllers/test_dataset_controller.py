@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from lorairo.gui.controllers.dataset_controller import DatasetController
+from lorairo.gui.widgets.import_requests import KohyaImportRequest, PairImportRequest
 
 
 @pytest.fixture
@@ -86,7 +87,7 @@ class TestDatasetController:
         """正常系:ディレクトリ選択→バッチ登録開始"""
         # Arrange
         selected_dir = Path("/test/dataset")
-        mock_dialog_callback = Mock(return_value=selected_dir)
+        mock_dialog_callback = Mock(return_value=PairImportRequest(selected_dir))
 
         # Act
         controller.select_and_register_images(mock_dialog_callback)
@@ -99,7 +100,7 @@ class TestDatasetController:
 
         # Assert: WorkerServiceが呼ばれる
         mock_worker_service.start_batch_registration_with_fsm.assert_called_once_with(
-            selected_dir, mock_file_system_manager, folder_tags={}
+            selected_dir, mock_file_system_manager, folder_tags={}, all_image_tags=()
         )
 
     def test_select_and_register_images_user_cancel(self, controller):
@@ -128,7 +129,7 @@ class TestDatasetController:
             parent=mock_parent,
         )
         selected_dir = Path("/test/dataset")
-        mock_dialog_callback = Mock(return_value=selected_dir)
+        mock_dialog_callback = Mock(return_value=PairImportRequest(selected_dir))
 
         # Act
         controller.select_and_register_images(mock_dialog_callback)
@@ -153,7 +154,7 @@ class TestDatasetController:
             parent=mock_parent,
         )
         selected_dir = Path("/test/dataset")
-        mock_dialog_callback = Mock(return_value=selected_dir)
+        mock_dialog_callback = Mock(return_value=PairImportRequest(selected_dir))
 
         # Act
         controller.select_and_register_images(mock_dialog_callback)
@@ -195,7 +196,7 @@ class TestDatasetController:
         """Worker投入が正しく行われることを確認"""
         # Arrange
         selected_dir = Path("/test/dataset")
-        mock_dialog_callback = Mock(return_value=selected_dir)
+        mock_dialog_callback = Mock(return_value=PairImportRequest(selected_dir))
         worker_id = "test-worker-id"
         mock_worker_service.start_batch_registration_with_fsm.return_value = worker_id
 
@@ -204,7 +205,7 @@ class TestDatasetController:
 
         # Assert: Worker IDが返される
         mock_worker_service.start_batch_registration_with_fsm.assert_called_once_with(
-            selected_dir, mock_file_system_manager, folder_tags={}
+            selected_dir, mock_file_system_manager, folder_tags={}, all_image_tags=()
         )
 
     @patch("lorairo.gui.controllers.dataset_controller.show_warning")
@@ -217,7 +218,7 @@ class TestDatasetController:
         """Worker投入失敗時のハンドリング (#1569: 警告ダイアログも表示する)"""
         # Arrange
         selected_dir = Path("/test/dataset")
-        mock_dialog_callback = Mock(return_value=selected_dir)
+        mock_dialog_callback = Mock(return_value=PairImportRequest(selected_dir))
         mock_worker_service.start_batch_registration_with_fsm.return_value = None  # 失敗
 
         # Act
@@ -239,7 +240,7 @@ class TestDatasetController:
         """例外発生時のエラーハンドリング (#1569: detail に例外文字列を渡す)"""
         # Arrange
         selected_dir = Path("/test/dataset")
-        mock_dialog_callback = Mock(return_value=selected_dir)
+        mock_dialog_callback = Mock(return_value=PairImportRequest(selected_dir))
         mock_file_system_manager.initialize_from_dataset_selection.side_effect = Exception("Test error")
 
         # Act
@@ -268,7 +269,7 @@ class TestDatasetController:
             None,  # 親なし
         )
         selected_dir = Path("/test/dataset")
-        mock_dialog_callback = Mock(return_value=selected_dir)
+        mock_dialog_callback = Mock(return_value=PairImportRequest(selected_dir))
 
         # Act
         controller.select_and_register_images(mock_dialog_callback)
@@ -287,7 +288,7 @@ class TestDatasetController:
         # Arrange
         selected_dir = Path("/test/dataset")
         expected_output_dir = Path("/test/lorairo_data/project_001")
-        mock_dialog_callback = Mock(return_value=selected_dir)
+        mock_dialog_callback = Mock(return_value=PairImportRequest(selected_dir))
         mock_file_system_manager.initialize_from_dataset_selection.return_value = expected_output_dir
 
         # Act
@@ -298,111 +299,83 @@ class TestDatasetController:
 
         # Assert: 初期化されたFileSystemManagerがWorkerに渡される
         mock_worker_service.start_batch_registration_with_fsm.assert_called_once_with(
-            selected_dir, mock_file_system_manager, folder_tags={}
+            selected_dir, mock_file_system_manager, folder_tags={}, all_image_tags=()
         )
 
 
-class TestDatasetControllerKohyaImport:
-    """設定JSONの有無による分岐と完了/失敗ポップアップ"""
+class TestDatasetControllerImportRequests:
+    """取り込み要求の型による経路の分岐 (#1680)"""
 
-    def _selection(self, configs):
-        from lorairo.gui.widgets.dataset_select_dialog import DatasetSelection
-
-        return DatasetSelection(
-            directory=Path("/data/set"),
-            config_files=tuple(configs),
-            dataset_name="ds",
-            version_name="v1",
-            kohya_import=True,
+    def test_pair_request_starts_registration_with_all_image_tags(
+        self, controller, mock_worker_service, mock_file_system_manager, tmp_path
+    ):
+        request = PairImportRequest(tmp_path, all_image_tags=("mychar",), folder_tags={Path("sub"): ("a",)})
+        controller.select_and_register_images(lambda: request)
+        mock_worker_service.start_batch_registration_with_fsm.assert_called_once_with(
+            tmp_path,
+            mock_file_system_manager,
+            folder_tags={Path("sub"): ("a",)},
+            all_image_tags=("mychar",),
         )
-
-    def test_selection_without_json_uses_plain_registration(self, controller, mock_worker_service):
-        from lorairo.gui.widgets.dataset_select_dialog import DatasetSelection
-
-        sel = DatasetSelection(directory=Path("/data/set"))
-        controller.select_and_register_images(Mock(return_value=sel))
-        mock_worker_service.start_batch_registration_with_fsm.assert_called_once()
         mock_worker_service.start_dataset_import.assert_not_called()
 
-    def test_selection_without_json_passes_folder_tags(
-        self, controller, mock_worker_service, mock_file_system_manager
+    def test_kohya_request_starts_dataset_import_once(
+        self, controller, mock_worker_service, mock_file_system_manager, tmp_path
     ):
-        from lorairo.gui.widgets.dataset_select_dialog import DatasetSelection
-
-        sel = DatasetSelection(directory=Path("/data/set"), folder_tags={Path("chara_a"): ("chara a",)})
-        controller.select_and_register_images(Mock(return_value=sel))
-        mock_worker_service.start_batch_registration_with_fsm.assert_called_once_with(
-            Path("/data/set"), mock_file_system_manager, folder_tags={Path("chara_a"): ("chara a",)}
-        )
-
-    def test_selection_with_json_starts_dataset_import(
-        self, controller, mock_worker_service, mock_file_system_manager
-    ):
-        cfg = Path("/cfg/a.json")
-        controller.select_and_register_images(Mock(return_value=self._selection([cfg])))
-        mock_worker_service.start_batch_registration_with_fsm.assert_not_called()
+        request = KohyaImportRequest(tmp_path, dataset_name="mychar", parent_version_id=7)
+        controller.select_and_register_images(lambda: request)
         mock_worker_service.start_dataset_import.assert_called_once_with(
-            Path("/data/set"), "ds", "v1", [cfg], mock_file_system_manager, None
+            tmp_path, "mychar", "", [], mock_file_system_manager, None, parent_version_id=7
         )
+        mock_worker_service.start_batch_registration_with_fsm.assert_not_called()
 
-    def test_kohya_selection_without_json_starts_dataset_import_with_overrides(
+    def test_kohya_request_passes_configs_and_overrides(
         self, controller, mock_worker_service, mock_file_system_manager
     ):
-        """設定 JSON なしでも Kohya 取り込みを選べば取り込みに進み、確定値を渡す (#1453 / #1452)。"""
-        from dataclasses import replace
-
+        """設定 JSON と確定値を渡し、親の版が無ければ None を渡す (#1453 / #1452)。"""
         from lorairo.services.dataset_import_service import FolderOverride
 
         override = FolderOverride("10_a", include=True, num_repeats=3, trigger_word="trig")
-        sel = replace(self._selection([]), folder_overrides=(override,))
-        controller.select_and_register_images(Mock(return_value=sel))
-        mock_worker_service.start_batch_registration_with_fsm.assert_not_called()
-        mock_worker_service.start_dataset_import.assert_called_once_with(
-            Path("/data/set"), "ds", "v1", [], mock_file_system_manager, [override]
+        cfg = Path("/cfg/a.json")
+        request = KohyaImportRequest(
+            Path("/data/set"),
+            dataset_name="ds",
+            version_name="v1",
+            config_files=(cfg,),
+            folder_overrides=(override,),
         )
+        controller.select_and_register_images(Mock(return_value=request))
+        mock_worker_service.start_dataset_import.assert_called_once_with(
+            Path("/data/set"),
+            "ds",
+            "v1",
+            [cfg],
+            mock_file_system_manager,
+            [override],
+            parent_version_id=None,
+        )
+
+    def test_cancelled_dialog_starts_nothing(self, controller, mock_worker_service):
+        controller.select_and_register_images(lambda: None)
+        mock_worker_service.start_batch_registration_with_fsm.assert_not_called()
+        mock_worker_service.start_dataset_import.assert_not_called()
+
+    def test_controller_does_not_subscribe_to_import_results(self, controller, mock_worker_service):
+        """完了・失敗の受け取りは MainWindow (ResultHandlerService) が持つ (#1680)。"""
+        mock_worker_service.dataset_import_finished.connect.assert_not_called()
+        mock_worker_service.dataset_import_error.connect.assert_not_called()
 
     def test_dataset_import_start_failure_shows_critical(self, controller, mock_worker_service):
         mock_worker_service.start_dataset_import.side_effect = RuntimeError("boom")
         with patch("lorairo.gui.controllers.dataset_controller.show_critical") as crit:
-            controller.select_and_register_images(Mock(return_value=self._selection([Path("/cfg/a.json")])))
+            controller.select_and_register_images(
+                Mock(return_value=KohyaImportRequest(Path("/data/set"), dataset_name="ds"))
+            )
         crit.assert_called_once_with(
             controller.parent,
             "データセット取り込みエラー",
             "データセット取り込みの開始に失敗しました。",
             detail="boom",
-        )
-
-    def test_finished_shows_result_popup(self, controller):
-        from lorairo.services.dataset_import_service import DatasetImportResult
-
-        result = DatasetImportResult(1, 7, 2, 10, 1, [3, 4], images_without_text=5)
-        with patch("lorairo.gui.controllers.dataset_controller.show_information") as info:
-            controller._on_dataset_import_finished(result)
-        text = info.call_args.args[2]
-        assert "7" in text and "10" in text and "1" in text and "2" in text
-        assert "学習テキストの無い画像数: 5" in text
-
-    def test_error_shows_warning_popup(self, controller):
-        with patch("lorairo.gui.controllers.dataset_controller.show_warning") as warn:
-            controller._on_dataset_import_error("failed")
-        assert warn.call_args.args[2] == "failed"
-
-    def test_selection_with_parent_version_passes_parent_version_id(
-        self, controller, mock_worker_service, mock_file_system_manager
-    ):
-        """選択結果に親の版 ID があれば start_dataset_import へ渡す (#1478)。"""
-        from dataclasses import replace
-
-        sel = replace(self._selection([]), parent_version_id=42)
-        controller.select_and_register_images(Mock(return_value=sel))
-        mock_worker_service.start_dataset_import.assert_called_once_with(
-            Path("/data/set"),
-            "ds",
-            "v1",
-            [],
-            mock_file_system_manager,
-            None,
-            parent_version_id=42,
         )
 
     def test_get_parent_versions_by_dataset_groups_repository_versions(self, controller, mock_db_manager):
@@ -424,31 +397,22 @@ class TestDatasetControllerKohyaImport:
             "ds_b": [(3, "v01")],
         }
 
-    def test_batch_registration_finished_updates_status_bar(self, controller, mock_parent):
-        """登録完了時にステータスバーへ次ステップ案内を表示する (#1550)。"""
-        controller._on_batch_registration_finished()
-        mock_parent.statusBar.return_value.showMessage.assert_called_once()
-        msg = mock_parent.statusBar.return_value.showMessage.call_args.args[0]
-        assert "画像の登録が完了しました" in msg
+    def test_get_dataset_name_looks_up_versions(self, controller, mock_db_manager):
+        """取り込み完了の表示用に、データセット ID から名前を引く (#1680)。"""
+        from lorairo.database.repository.dataset import VersionSummary
 
-    def test_cancelled_batch_registration_reports_interruption(self, controller, mock_parent):
-        """中断した登録を「完了」と案内せず、処理済み件数と再登録の案内を出す (#1621)。"""
-        from lorairo.gui.workers.registration_worker import DatabaseRegistrationResult
+        mock_db_manager.image_repo.session_factory = lambda: None
+        with patch("lorairo.gui.controllers.dataset_controller.DatasetRepository") as repo_cls:
+            repo_cls.return_value.list_versions.return_value = [
+                VersionSummary(1, "v01", 10, "ds_a", None, None, 1, 5)
+            ]
+            assert controller.get_dataset_name(10) == "ds_a"
+            assert controller.get_dataset_name(99) is None
 
-        result = DatabaseRegistrationResult(
-            registered_count=2,
-            skipped_count=0,
-            error_count=0,
-            processed_paths=[],
-            total_processing_time=1.0,
-            cancelled=True,
-            total_count=5,
-        )
-        controller._on_batch_registration_finished(result)
+    def test_get_dataset_name_returns_none_on_db_error(self, controller, mock_db_manager):
+        from sqlalchemy.exc import SQLAlchemyError
 
-        msg = mock_parent.statusBar.return_value.showMessage.call_args.args[0]
-        assert "完了しました" not in msg
-        assert (
-            msg
-            == "画像の登録を中断しました（2/5 件処理済み。同じフォルダを再登録すると残りを登録できます）"
-        )
+        mock_db_manager.image_repo.session_factory = lambda: None
+        with patch("lorairo.gui.controllers.dataset_controller.DatasetRepository") as repo_cls:
+            repo_cls.return_value.list_versions.side_effect = SQLAlchemyError("boom")
+            assert controller.get_dataset_name(10) is None
