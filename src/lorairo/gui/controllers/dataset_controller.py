@@ -12,18 +12,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import QWidget
+from sqlalchemy.exc import SQLAlchemyError
 
 from ...database.repository.dataset import DatasetRepository
 from ...utils.log import logger
-from ..message_box import show_critical, show_information, show_warning
-from ..services.result_handler_service import registration_status_message
-from ..widgets.dataset_select_dialog import DatasetSelection
+from ..message_box import show_critical, show_warning
+from ..widgets.import_requests import ImportRequest, KohyaImportRequest, PairImportRequest
 
 if TYPE_CHECKING:
     from ...database.db_manager import ImageDatabaseManager
     from ...filesystem import FileSystemManager
     from ...gui.services.worker_service import WorkerService
-    from ...services.dataset_import_service import DatasetImportResult
 
 
 class DatasetController:
@@ -47,49 +46,31 @@ class DatasetController:
         self.file_system_manager = file_system_manager
         self.worker_service = worker_service
         self.parent = parent
-
-        # Kohya 取り込みの完了/失敗をポップアップで通知する (WorkerService は GUI スレッドで配信)
-        if worker_service is not None:
-            worker_service.dataset_import_finished.connect(self._on_dataset_import_finished)
-            worker_service.dataset_import_error.connect(self._on_dataset_import_error)
+        # 取り込みの完了・失敗は MainWindow が ResultHandlerService で受け取る (#1680)
 
     def select_and_register_images(
         self,
-        dialog_callback: Callable[[], DatasetSelection | Path | None],
+        dialog_callback: Callable[[], ImportRequest | None],
     ) -> None:
-        """データセット選択→登録処理（統合メソッド）
-
-        MainWindowのselect_and_process_dataset()から呼ばれる統合メソッド。
+        """取り込みダイアログを開き、選んだ作業の取り込みを始める。
 
         Args:
-            dialog_callback: MainWindowでダイアログを実行するcallback関数。
-                Kohya 取り込みを選んだ DatasetSelection ならKohya取り込み、それ以外の
-                DatasetSelection または Path なら従来の画像登録を行う。
+            dialog_callback: MainWindow で取り込みダイアログを実行する関数。
+                ``KohyaImportRequest`` なら学習データセットの取り込み、``PairImportRequest`` なら
+                画像とテキストの登録を始める。キャンセル時は None。
         """
-        logger.info("統合ワークフロー: データセット選択と自動処理開始")
-
-        # 1. ディレクトリ選択（MainWindowでQFileDialog実行）
-        selection = dialog_callback()
-
-        if not selection:
-            logger.info("ディレクトリ選択がキャンセルされました")
+        request = dialog_callback()
+        if request is None:
+            logger.info("取り込みダイアログがキャンセルされました")
             return
 
-        if isinstance(selection, DatasetSelection):
-            if selection.is_kohya_import:
-                logger.info(f"Kohya取り込み選択完了: {selection.directory}")
-                self._start_dataset_import(selection)
-                return
-            directory = selection.directory
-            folder_tags = dict(selection.folder_tags)
-        else:
-            directory = selection
-            folder_tags = {}
-
-        logger.info(f"ディレクトリ選択完了: {directory}")
-
-        # 2. バッチ登録処理開始
-        self._start_batch_registration(directory, folder_tags)
+        if isinstance(request, KohyaImportRequest):
+            logger.info(f"学習データセットの取り込みを選択: {request.directory}")
+            self._start_dataset_import(request)
+            return
+        if isinstance(request, PairImportRequest):
+            logger.info(f"画像とテキストの取り込みを選択: {request.directory}")
+            self._start_batch_registration(request.directory, request.folder_tags, request.all_image_tags)
 
     def get_parent_versions_by_dataset(self) -> dict[str, list[tuple[int, str]]]:
         """既存データセットごとの版一覧 `(version_id, version_name)` を取得する。
@@ -114,11 +95,36 @@ class DatasetController:
             )
         return by_dataset
 
-    def _start_dataset_import(self, selection: DatasetSelection) -> None:
-        """Kohya データセット取り込みを開始する（内部メソッド）。
+    def get_dataset_name(self, dataset_id: int) -> str | None:
+        """データセット ID からデータセット名を引く (取り込み完了の表示用、#1680)。
 
         Args:
-            selection: Kohya 取り込みの選択結果 (設定JSONは 0 個でもよい)
+            dataset_id: `datasets.id`。
+
+        Returns:
+            データセット名。引けなければ None。
+        """
+        image_repo = getattr(self.db_manager, "image_repo", None) if self.db_manager is not None else None
+        session_factory = getattr(image_repo, "session_factory", None) if image_repo is not None else None
+        if not callable(session_factory):
+            return None
+        try:
+            versions = DatasetRepository(session_factory=session_factory).list_versions()
+        except SQLAlchemyError:
+            logger.opt(exception=True).warning(
+                f"データセット名の取得に失敗しました: dataset_id={dataset_id}"
+            )
+            return None
+        for version in versions:
+            if version.dataset_id == dataset_id:
+                return version.dataset_name
+        return None
+
+    def _start_dataset_import(self, request: KohyaImportRequest) -> None:
+        """学習データセットの取り込みを開始する（内部メソッド）。
+
+        Args:
+            request: 学習データセットの取り込み要求 (設定JSONは 0 個でもよい)
         """
         if not self._validate_services():
             return
@@ -129,28 +135,18 @@ class DatasetController:
             assert file_system_manager is not None
             assert worker_service is not None
 
-            file_system_manager.initialize_from_dataset_selection(selection.directory)
-            overrides = list(selection.folder_overrides) if selection.folder_overrides is not None else None
-            if selection.parent_version_id is not None:
-                worker_id = worker_service.start_dataset_import(
-                    selection.directory,
-                    selection.dataset_name or selection.directory.name,
-                    selection.version_name,
-                    list(selection.config_files),
-                    file_system_manager,
-                    overrides,
-                    parent_version_id=selection.parent_version_id,
-                )
-            else:
-                worker_id = worker_service.start_dataset_import(
-                    selection.directory,
-                    selection.dataset_name or selection.directory.name,
-                    selection.version_name,
-                    list(selection.config_files),
-                    file_system_manager,
-                    overrides,
-                )
-            logger.info(f"Kohya取り込み開始: worker_id={worker_id}, directory={selection.directory}")
+            file_system_manager.initialize_from_dataset_selection(request.directory)
+            overrides = list(request.folder_overrides) if request.folder_overrides is not None else None
+            worker_id = worker_service.start_dataset_import(
+                request.directory,
+                request.dataset_name or request.directory.name,
+                request.version_name,
+                list(request.config_files),
+                file_system_manager,
+                overrides,
+                parent_version_id=request.parent_version_id,
+            )
+            logger.info(f"Kohya取り込み開始: worker_id={worker_id}, directory={request.directory}")
         except (RuntimeError, OSError, ValueError) as e:
             error_msg = f"データセット取り込みの開始に失敗しました: {e}"
             logger.opt(exception=True).error(error_msg)
@@ -162,34 +158,6 @@ class DatasetController:
                     detail=str(e),
                 )
 
-    def _on_dataset_import_finished(self, result: DatasetImportResult) -> None:
-        """取り込み完了ポップアップを表示する (#1550)。
-
-        Args:
-            result: 取り込み結果
-        """
-        if not self.parent:
-            return
-        status_bar_fn = getattr(self.parent, "statusBar", None)
-        if callable(status_bar_fn):
-            bar = status_bar_fn()
-            if bar is not None:
-                bar.showMessage(
-                    "画像の登録が完了しました（検索タブで一覧を確認・ステージングできます）", 8000
-                )
-        show_information(
-            self.parent,
-            "データセット取り込み完了",
-            (
-                f"版 ID: {result.version_id}\n"
-                f"画像数: {result.image_count}\n"
-                f"スキップ数: {result.skipped_images}\n"
-                f"学習テキストの無い画像数: {result.images_without_text}\n"
-                f"学習設定数: {len(result.training_config_ids)}\n\n"
-                "画像の登録が完了しました（検索タブで一覧を確認・ステージングできます）"
-            ),
-        )
-
     def _show_status_message(self, message: str, timeout_ms: int = 8000) -> None:
         """親ウィンドウのステータスバーへメッセージを表示する (#1569)。"""
         status_bar_fn = getattr(self.parent, "statusBar", None) if self.parent else None
@@ -197,29 +165,6 @@ class DatasetController:
             bar = status_bar_fn()
             if bar is not None:
                 bar.showMessage(message, timeout_ms)
-
-    def _on_batch_registration_finished(self, result: object = None) -> None:
-        """バッチ登録終了時にステータスバーへ次ステップの案内を表示する (#1550)。
-
-        キャンセルで中断した結果なら、完了ではなく中断と処理済み件数を示す (#1621)。
-        """
-        if not self.parent:
-            return
-        status_bar_fn = getattr(self.parent, "statusBar", None)
-        if callable(status_bar_fn):
-            bar = status_bar_fn()
-            if bar is not None:
-                bar.showMessage(registration_status_message(result), 8000)
-
-    def _on_dataset_import_error(self, error_message: str) -> None:
-        """取り込み失敗の警告ポップアップを表示する。
-
-        Args:
-            error_message: エラーメッセージ
-        """
-        if not self.parent:
-            return
-        show_warning(self.parent, "データセット取り込みエラー", error_message)
 
     def _validate_services(self) -> bool:
         """必須サービスの検証
@@ -251,12 +196,18 @@ class DatasetController:
 
         return True
 
-    def _start_batch_registration(self, directory: Path, folder_tags: dict[Path, tuple[str, ...]]) -> None:
+    def _start_batch_registration(
+        self,
+        directory: Path,
+        folder_tags: dict[Path, tuple[str, ...]],
+        all_image_tags: tuple[str, ...] = (),
+    ) -> None:
         """バッチ登録処理を開始（内部メソッド）
 
         Args:
             directory: 選択されたデータセットディレクトリ
             folder_tags: サブフォルダ (directory からの相対パス) → 共通タグ (Issue #1409)
+            all_image_tags: 直下・サブフォルダを問わず全画像に付けるタグ (#1680)
         """
         # Step 1: サービス検証
         if not self._validate_services():
@@ -274,7 +225,7 @@ class DatasetController:
 
             # バッチ登録開始（初期化済みFileSystemManagerを渡す）
             worker_id = worker_service.start_batch_registration_with_fsm(
-                directory, file_system_manager, folder_tags=folder_tags
+                directory, file_system_manager, folder_tags=folder_tags, all_image_tags=all_image_tags
             )
 
             if worker_id:

@@ -1298,3 +1298,70 @@ class TestFolderCommonTags:
         assert result.error_count == 0
         assert result.folder_tag_added_count == 1
         db.save_error_record.assert_called_once()
+
+
+# --- 全画像に付けるタグ (#1680) ---
+
+
+def _registration_worker(tmp_path, monkeypatch, *, folder_tags=None, all_image_tags=()):
+    """画像 3 枚 (直下 1、sub 2) を ID 1..3 として登録したことにする worker を作る。"""
+    paths = [tmp_path / "a.png", tmp_path / "sub" / "b.png", tmp_path / "sub" / "c.png"]
+    db_manager = Mock()
+    db_manager.add_verbatim_manual_tag_batch.side_effect = lambda ids, tag: len(ids)
+    fsm = Mock()
+    fsm.get_image_files.return_value = paths
+    worker = DatabaseRegistrationWorker(
+        tmp_path, db_manager, fsm, folder_tags=folder_tags, all_image_tags=all_image_tags
+    )
+    monkeypatch.setattr(worker, "_preload_associated_annotations", lambda files: {})
+    monkeypatch.setattr(worker, "_build_tag_id_cache", lambda annotations: {})
+    ids = iter([1, 2, 3])
+    monkeypatch.setattr(worker, "_process_single_image_in_batch", lambda *a, **k: next(ids))
+    return worker, db_manager
+
+
+def test_all_image_tags_are_added_to_root_and_subfolder_images(tmp_path, monkeypatch):
+    worker, db_manager = _registration_worker(tmp_path, monkeypatch, all_image_tags=("mychar", "1girl"))
+    result = worker.execute()
+    assert db_manager.add_verbatim_manual_tag_batch.call_args_list == [
+        call([1, 2, 3], "mychar"),
+        call([1, 2, 3], "1girl"),
+    ]
+    assert result.all_image_tag_added_count == 6
+    assert result.folder_tag_added_count == 0
+
+
+def test_blank_all_image_tags_add_nothing(tmp_path, monkeypatch):
+    worker, db_manager = _registration_worker(tmp_path, monkeypatch, all_image_tags=("", "  "))
+    result = worker.execute()
+    db_manager.add_verbatim_manual_tag_batch.assert_not_called()
+    assert result.all_image_tag_added_count == 0
+
+
+def test_tag_in_both_all_and_folder_is_counted_once(tmp_path, monkeypatch):
+    worker, db_manager = _registration_worker(
+        tmp_path, monkeypatch, folder_tags={Path("sub"): ("mychar",)}, all_image_tags=("mychar",)
+    )
+    # 2 回目の同じタグは DB 側が「既に持っている」として 0 を返す
+    db_manager.add_verbatim_manual_tag_batch.side_effect = [3, 0]
+    result = worker.execute()
+    assert result.all_image_tag_added_count + result.folder_tag_added_count == 3
+
+
+def test_cancelled_registration_adds_no_all_image_tags(tmp_path, monkeypatch):
+    worker, db_manager = _registration_worker(tmp_path, monkeypatch, all_image_tags=("mychar",))
+    worker.cancel()
+    result = worker.execute()
+    assert result.cancelled is True
+    db_manager.add_verbatim_manual_tag_batch.assert_not_called()
+
+
+def test_all_image_tag_save_failure_keeps_registration_result(tmp_path, monkeypatch):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    worker, db_manager = _registration_worker(tmp_path, monkeypatch, all_image_tags=("mychar",))
+    db_manager.add_verbatim_manual_tag_batch.side_effect = SQLAlchemyError("boom")
+    result = worker.execute()
+    assert result.cancelled is False
+    assert result.all_image_tag_added_count == 0
+    db_manager.save_error_record.assert_called_once()

@@ -189,3 +189,46 @@ def test_completed_result_hides_cancel_note(qtbot, result):
 
     assert widget.findChild(QLabel, "registrationSummaryHeader").text().startswith("✓ 登録完了")
     assert widget.findChild(QLabel, "registrationSummaryCancelNote").isHidden()
+
+
+def test_counts_label_shows_common_tag_total(qtbot):
+    """全画像タグとサブフォルダ共通タグの合計を件数欄に出す (#1680)。"""
+    widget = RegistrationSummaryWidget()
+    qtbot.addWidget(widget)
+    result = DatabaseRegistrationResult(3, 0, 0, [], 1.0, directory=Path("d"))
+    result.folder_tag_added_count = 2
+    result.all_image_tag_added_count = 6
+    widget.show_result(result)
+    assert widget._counts_label.text().endswith(" · 共通タグ +8")
+
+
+def test_counts_label_omits_common_tags_when_zero(qtbot):
+    widget = RegistrationSummaryWidget()
+    qtbot.addWidget(widget)
+    widget.show_result(DatabaseRegistrationResult(3, 0, 0, [], 1.0, directory=Path("d")))
+    assert "共通タグ" not in widget._counts_label.text()
+
+
+def test_shows_dataset_import_result(qtbot):
+    """学習データセットの取り込み結果も同じサマリー欄に出す (#1680)。"""
+    from lorairo.services.dataset_import_service import DatasetImportResult
+
+    widget = RegistrationSummaryWidget()
+    qtbot.addWidget(widget)
+    widget.show()
+    result = DatasetImportResult(
+        dataset_id=1,
+        version_id=3,
+        folder_count=3,
+        image_count=132,
+        skipped_images=1,
+        training_config_ids=[9],
+        images_without_text=14,
+    )
+    widget.show_dataset_import_result(result, "mychar")
+    assert widget.isVisible()
+    assert widget._header_label.text() == "✓ 取り込み完了 — mychar · 132枚"
+    assert widget._counts_label.text() == "フォルダ 3 · skip 1 · テキスト無し 14 · 学習設定 1"
+    assert not widget._detail_container.isVisibleTo(widget)
+    assert not widget._toggle_button.isVisibleTo(widget)
+    assert not widget._cancel_note_label.isVisibleTo(widget)

@@ -4,15 +4,21 @@ Worker/Service実行結果の処理とUI通知を担当。
 MainWindowの結果ハンドラメソッドから抽出（Phase 2.4 Stage 2）。
 """
 
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
-from PySide6.QtCore import SignalInstance
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QStatusBar, QWidget
 
 from ..message_box import show_critical, show_information, show_warning
 
-_REGISTRATION_DONE_MESSAGE = "画像の登録が完了しました（検索タブで一覧を確認・ステージングできます）"
+if TYPE_CHECKING:
+    from ...services.dataset_import_service import DatasetImportResult
+    from ..widgets.registration_summary_widget import RegistrationSummaryWidget
+
+IMPORT_DONE_MESSAGE = "取り込みが完了しました（検索タブで一覧を確認・ステージングできます）"
+IMPORT_ERROR_TITLE = "取り込みエラー"
 
 
 def registration_status_message(result: object) -> str:
@@ -34,7 +40,7 @@ def registration_status_message(result: object) -> str:
             f"画像の登録を中断しました（{processed}/{result.total_count} 件処理済み。"
             "同じフォルダを再登録すると残りを登録できます）"
         )
-    return _REGISTRATION_DONE_MESSAGE
+    return IMPORT_DONE_MESSAGE
 
 
 class ResultHandlerService:
@@ -58,7 +64,6 @@ class ResultHandlerService:
         self,
         result: Any,
         status_bar: Any | None = None,
-        completion_signal: SignalInstance | None = None,
         summary_widget: Any | None = None,
     ) -> None:
         """バッチ登録完了処理
@@ -66,7 +71,6 @@ class ResultHandlerService:
         Args:
             result: バッチ登録結果（DatabaseRegistrationResult）
             status_bar: ステータスバー（showMessage()メソッドを持つ）
-            completion_signal: 完了シグナル（emit()で通知）
             summary_widget: 登録完了サマリパネル（show_result() を持つ）。
                 指定時はパネルへ委譲し、statusBar の 5 秒フラッシュは出さない
                 (Wireframes v11 Frame 1: パネルが statusBar 表示を置換)。
@@ -84,10 +88,6 @@ class ResultHandlerService:
                 variant = getattr(result, "variant_count", 0)
                 skipped = result.skipped_count
                 errors = result.error_count
-
-                # Emit completion signal for other components
-                if completion_signal:
-                    completion_signal.emit(registered)
 
                 # 登録完了サマリパネルがあればそちらへ委譲（statusBar フラッシュは出さない）
                 if summary_widget is not None:
@@ -119,6 +119,43 @@ class ResultHandlerService:
             # 非ブロッキング通知でUIクラッシュを防止
             if status_bar:
                 status_bar.showMessage(f"バッチ登録完了（結果表示エラー: {str(e)[:50]}）", 5000)
+
+    def handle_dataset_import_finished(
+        self,
+        result: DatasetImportResult,
+        dataset_name: str,
+        status_bar: QStatusBar | None = None,
+        summary_widget: RegistrationSummaryWidget | None = None,
+    ) -> None:
+        """学習データセットの取り込み完了処理 (#1680)。
+
+        画像とテキストの取り込みと同じく、結果はサマリー欄に出し、ステータスバーには完了を知らせる
+        (ポップアップは出さない)。
+
+        Args:
+            result: 取り込み結果。
+            dataset_name: 表示するデータセット名。
+            status_bar: ステータスバー。
+            summary_widget: 登録完了サマリパネル。
+        """
+        logger.info(
+            f"学習データセットの取り込み完了: dataset={dataset_name}, version_id={result.version_id}, "
+            f"画像={result.image_count}, skip={result.skipped_images}"
+        )
+        if summary_widget is not None:
+            summary_widget.show_dataset_import_result(result, dataset_name)
+        if status_bar is not None:
+            status_bar.showMessage(IMPORT_DONE_MESSAGE, 8000)
+
+    def handle_import_error(self, title: str, error_message: str) -> None:
+        """取り込みの失敗を 2 経路で同じ形のダイアログにして知らせる (#1680)。
+
+        Args:
+            title: ダイアログの題。
+            error_message: 失敗の詳細。
+        """
+        logger.error(f"取り込みに失敗: {error_message}")
+        show_critical(self.parent, title, "取り込みに失敗しました。", detail=error_message)
 
     def handle_batch_annotation_finished(self, result: Any, status_bar: Any | None = None) -> None:
         """バッチアノテーション完了処理

@@ -142,7 +142,9 @@ class TestWorkerSystemCoordination:
             patch("lorairo.gui.services.worker_service.AnnotationWorker"),
         ):
             # 複数種類のワーカーを並行実行
-            registration_id = worker_service.start_batch_registration(Path("/test"))
+            registration_id = worker_service.start_batch_registration_with_fsm(
+                Path("/test"), worker_service.fsm
+            )
             search_id = worker_service.start_search(
                 SearchConditions(search_type="tags", keywords=["test"], tag_logic="and")
             )
