@@ -1143,6 +1143,8 @@ class SearchTabWidget(QWidget, Ui_SearchTab):
         その結果は worker イベント → MainWindow の PipelineControlService 経由で
         サムネイルへ反映される (タブは pipeline を所有しない)。
         """
+        # 取り込み・版の作成・統合の後にも呼ばれるため、データセットの版などの選択肢を読み直す (#1681)
+        self._filter_search_panel.refresh_search_facets()
         # 検索トリガは filterSearchPanel が一手に持つ (条件構築は UI 状態に依存するため)。
         if hasattr(self._filter_search_panel, "_on_search_requested"):
             self._filter_search_panel._on_search_requested()

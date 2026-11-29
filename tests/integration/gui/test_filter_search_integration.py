@@ -102,7 +102,9 @@ class TestFilterSearchIntegration:
         assert isinstance(filter_panel.date_range_slider, CustomRangeSlider)
         # Issue #1106 項目1: 重複除外フィルタは配線復活し表示される
         assert filter_panel.ui.checkboxExcludeDuplicates.isHidden() is False
-        assert filter_panel.ui.checkboxIncludeNSFW.isHidden() is True
+        # Issue #1681: 常に非表示だった NSFW チェックと「未設定を含める」は削除済み
+        assert not hasattr(filter_panel.ui, "checkboxIncludeNSFW")
+        assert not hasattr(filter_panel.ui, "checkboxIncludeUnrated")
 
     def test_service_layer_integration(self, integrated_services, mock_dependencies):
         """サービス層統合テスト"""
@@ -165,7 +167,9 @@ class TestFilterSearchIntegration:
         filter_panel.ui.checkboxTags.setChecked(False)
         filter_panel.ui.checkboxCaption.setChecked(True)
         filter_panel.ui.radioOr.setChecked(True)
-        filter_panel.ui.comboResolution.setCurrentText("1024x1024")
+        filter_panel.ui.comboMinResolution.setCurrentIndex(
+            filter_panel.ui.comboMinResolution.findData(1024)
+        )
         filter_panel._set_date_filter_state(True)  # ADR 0100: 旧 checkboxDateFilter の代わり
         filter_panel.ui.checkboxOnlyUntagged.setChecked(True)
 
@@ -183,14 +187,14 @@ class TestFilterSearchIntegration:
             keywords=keywords,
             excluded_keywords=excluded_keywords,
             tag_logic="or",
-            resolution_filter="1024x1024",
+            min_resolution=1024,
             only_untagged=True,
         )
 
         assert conditions.search_type == "caption"
         assert conditions.keywords == ["test", "keyword"]
         assert conditions.tag_logic == "or"
-        assert conditions.resolution_filter == "1024x1024"
+        assert conditions.min_resolution == 1024
         assert conditions.only_untagged is True
 
     def test_search_preview_integration(self, filter_panel):
@@ -202,8 +206,7 @@ class TestFilterSearchIntegration:
             search_type="tags",
             keywords=["anime", "1girl"],
             tag_logic="and",
-            resolution_filter="1024x1024",
-            aspect_ratio_filter="正方形 (1:1)",
+            min_resolution=1024,
             date_filter_enabled=True,
             # ADR 0100: naive UTC の半開区間 (終了は翌日 00:00)。表示はローカル暦日に戻す
             date_range_start=to_utc_bounds(LocalDayRange(date(2023, 1, 1), date(2023, 12, 31)))[0],
@@ -219,8 +222,7 @@ class TestFilterSearchIntegration:
         # プレビューに期待される要素が含まれることを確認
         assert "anime" in preview
         assert "1girl" in preview
-        assert "1024x1024" in preview
-        assert "正方形" in preview
+        assert "短辺 1024px 以上" in preview
         assert "2023-01-01" in preview
         assert "2023-12-31" in preview
 
@@ -231,7 +233,7 @@ class TestFilterSearchIntegration:
         # 有効な入力
         valid_inputs = {
             "keywords": ["test"],
-            "resolution_filter": "1024x1024",
+            "min_resolution": 1024,
             "date_filter_enabled": True,
             "date_range_start": datetime(2023, 1, 1),
             "date_range_end": datetime(2023, 12, 31),
@@ -347,7 +349,7 @@ class TestServiceLayerIntegration:
         processor = service_integration["criteria_processor"]
 
         conditions = SearchConditions(
-            search_type="tags", keywords=["anime", "girl"], tag_logic="and", resolution_filter="1024x1024"
+            search_type="tags", keywords=["anime", "girl"], tag_logic="and", min_resolution=1024
         )
 
         # 統合検索実行
@@ -446,7 +448,9 @@ class TestEndToEndIntegration:
         filter_panel.ui.lineEditSearch.setText("anime, 1girl")
         filter_panel.ui.checkboxTags.setChecked(True)
         filter_panel.ui.radioAnd.setChecked(True)
-        filter_panel.ui.comboResolution.setCurrentText("1024x1024")
+        filter_panel.ui.comboMinResolution.setCurrentIndex(
+            filter_panel.ui.comboMinResolution.findData(1024)
+        )
 
         # 2. 検索実行
         results_received = []

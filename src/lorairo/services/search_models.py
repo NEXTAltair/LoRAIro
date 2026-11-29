@@ -29,8 +29,9 @@ class SearchConditions:
     search_tags: bool | None = None
     search_caption: bool | None = None
     excluded_keywords: list[str] | None = None
-    resolution_filter: str | None = None
-    aspect_ratio_filter: str | None = None
+    # Issue #1681: 元画像の最低解像度 (低解像度の除外)。None は指定なし。
+    min_resolution: int | None = None
+    min_resolution_side: str = "short"  # "short" (短辺) | "long" (長辺)
     date_filter_enabled: bool = False
     # 登録日 (Image.created_at) の範囲 (ADR 0100)。lorairo.domain.registration_date_range.to_utc_bounds
     # が作る naive UTC の半開区間: start は含む、end は含まない (終了日の翌日 00:00)。
@@ -46,13 +47,13 @@ class SearchConditions:
     annotation_function_filter: list[str] | None = None  # ["caption", "tags", "scores"]
 
     # Rating Filter Extensions
-    include_nsfw: bool = True  # NSFWコンテンツを含むか（デフォルト: True for 後方互換性）
+    # Issue #1681: GUI の検索はレーティング条件が無いとき R / X / XXX も含めてすべて表示する。
+    # NSFW 除外と未評価除外の切替は持たない (CLI / 公開 API の既定 include_nsfw=False とは別)。
     # Issue #811: マルチセレクト chip 対応で単一値 (str) / 複数値 (list[str]) を受ける。
     # 複数値は選択集合の OR。
     rating_filter: str | list[str] | None = None  # 手動Rating値でフィルタ ('PG', 'PG-13', 'R', 'X', 'XXX')
     ai_rating_filter: str | list[str] | None = None  # AI評価Rating値 (多数決) でフィルタ
     rating_combine: str = "and"  # manual / AI レーティングの組合せ ("and" | "or")
-    include_unrated: bool = True  # 未評価画像を含むか (Either: 手動またはAI評価のいずれか1つ以上)
 
     # Score Filter Extensions
     score_min: float | None = None  # 最小スコア値（0.0-10.0）
@@ -71,6 +72,10 @@ class SearchConditions:
     generation_model: str | None = None
     generation_lora: str | None = None
     generation_prompt: str | None = None
+
+    # Issue #1681: 取り込んだデータセット / 版 (名前)。版は dataset_name と組で使う。
+    dataset_name: str | None = None
+    dataset_version_name: str | None = None
 
     def is_tag_search_enabled(self) -> bool:
         """タグを検索対象にするか。search_tags 未指定時は search_type から導出 (後方互換)。"""
@@ -128,14 +133,19 @@ class SearchConditions:
             excluded_tags=self.excluded_keywords if tag_search else None,
             caption=None,
             keyword_groups=keyword_groups,
-            resolution=self._resolve_resolution(),
+            # 検索結果は元画像で返す (処理済み画像の解像度で絞らない)
+            resolution=0,
+            min_short_side=self.min_resolution if self.min_resolution_side == "short" else None,
+            min_long_side=self.min_resolution if self.min_resolution_side == "long" else None,
+            dataset_name=self.dataset_name or None,
+            dataset_version_name=(self.dataset_version_name or None) if self.dataset_name else None,
             use_and=self.tag_logic == "and",
             include_untagged=self.only_untagged,
             start_date=self.date_range_start.isoformat() if self.date_range_start else None,
             # date_range_end は排他境界 (ADR 0100)。CLI 互換の inclusive な end_date とは別に渡す
             end_date_exclusive=self.date_range_end.isoformat() if self.date_range_end else None,
-            include_nsfw=self.include_nsfw,
-            include_unrated=self.include_unrated,
+            include_nsfw=True,
+            include_unrated=True,
             manual_rating_filter=self.rating_filter,
             ai_rating_filter=self.ai_rating_filter,
             rating_combine=self.rating_combine,
@@ -154,16 +164,6 @@ class SearchConditions:
             # tags/captions/scores 等はサムネ選択 → プレビュー表示時に遅延取得する。
             include_annotations=False,
         )
-
-    def _resolve_resolution(self) -> int:
-        """解像度条件を長辺値に変換"""
-        if self.resolution_filter and "x" in self.resolution_filter:
-            try:
-                w, h = map(int, self.resolution_filter.split("x"))
-                return max(w, h)
-            except (ValueError, AttributeError):
-                return 0
-        return 0
 
 
 @dataclass

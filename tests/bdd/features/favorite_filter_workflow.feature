@@ -14,7 +14,7 @@
     dict ⇄ SearchConditions の変換はステップ定義内で明示的に組む。
   - SearchConditions の datetime フィールド（date_range_start/end）は JSON 直列化
     できないため、本 feature のシナリオ対象外とする。保存する filter_dict は
-    キーワード・タグロジック・アスペクト比・bool フラグに限定する。
+    キーワード・タグロジック・最低解像度・bool フラグに限定する。
   - 保存先 Path.home() はテストで tmp_path にリダイレクトし、実ユーザー設定を
     汚染しない。
 

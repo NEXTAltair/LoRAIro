@@ -1,42 +1,48 @@
 # src/lorairo/gui/widgets/filter_search_panel.py
 """FilterSearchPanel: 統合検索・フィルタパネル (mediator)。
 
-ADR 0036 に基づき、以下 4 つの sub-component を composition で保持する mediator:
+ADR 0036 に基づき、以下の sub-component を composition で保持する mediator:
 
 - `PipelineStateMachine` (Qt-free): 6 状態の遷移ロジック
 - `TagSuggestionWidget`: タグオートコンプリート + 非同期タスク
 - `CountEstimateWidget`: 件数見積もり + 非同期タスク
 - `FavoriteFilterPanel`: お気に入りフィルタの保存・読込・削除
+- `SearchFacetsSidebar`: 手動編集・レビュー・エラー・使用モデル・登録日ヒストグラムのファセット
 
-`FilterSearchPanel` 本体は以下を担当する:
-- 日付・解像度・レーティング・スコアフィルタの UI 構築
-- sub-component とのコールバック / signal 連携 (mediator)
-- WorkerService と SearchFilterService の依存注入と検索フロー
+画面の並び (Issue #1681) は ``FilterSearchPanel.ui`` の 1 か所で決まる:
+
+1. キーワード・タグ (常設、折りたたまない) とお気に入り
+2. 効いている条件の一覧 (× で個別に外す)
+3. 折りたためるまとまり (画像の状態 / レーティングとスコア / 解像度 / 登録日 / データセット /
+   使用モデル / 生成メタデータ)
+4. 該当件数・クリア・検索実行 (スクロール位置によらず常に見える)
+
+コードで作る部品は、.ui の名前付きの置き場 (``*Host``) に入れるだけで並びを変えない。
+条件は「検索実行」を押すか、キーワード欄で Enter を押したときだけ検索に反映する。
 
 Signal/Slot 流通ルール (ADR 0036 §3):
 - Sub-widget 同士の直接接続禁止
 - Sub-widget → Parent はコールバック / シグナル経由
 - Parent (mediator) が他 sub-widget や Service を呼ぶ
-
 """
 
+from dataclasses import dataclass, replace
 from datetime import date, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
-from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
-    QBoxLayout,
     QButtonGroup,
     QComboBox,
-    QFormLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLayout,
-    QLineEdit,
+    QLayoutItem,
+    QProgressBar,
     QPushButton,
-    QScrollArea,
+    QToolButton,
     QWidget,
 )
 
@@ -56,13 +62,17 @@ from ...domain.registration_date_range import (
 )
 from ...gui.designer.FilterSearchPanel_ui import Ui_FilterSearchPanel
 from ...gui.services.operation_events import OperationOutcome, OperationType, WorkerOperationEvent
+from ...services import search_condition_summary as summary
+from ...services.search_condition_summary import describe_search_conditions
+from ...services.search_models import SearchConditions
 from ...utils.log import logger
 from .. import theme
 from ..workers.manager import WorkerManager
 from ..workers.search_facets_worker import SearchFacetsResult, SearchFacetsWorker
 from .count_estimate import CountEstimateWidget
 from .custom_range_slider import CustomRangeSlider
-from .ds_no_scroll_combo_box import DsNoScrollComboBox, install_no_scroll_wheel_guard
+from .ds_no_scroll_combo_box import install_no_scroll_wheel_guard
+from .ds_removable_chip import RemovableChip
 from .ds_segmented_control import DsSegmentedControl
 from .favorite_filter import FavoriteFilterPanel
 from .pipeline_state import PipelineState, PipelineStateMachine
@@ -75,31 +85,23 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ...database.filter_criteria import ImageFilterCriteria
-    from ...services.search_models import SearchConditions
+    from ...database.repository.dataset import VersionSummary
     from ...services.tag_suggestion_service import TagSuggestionService
     from ..services.search_filter_service import SearchFilterService
     from ..services.worker_service import WorkerService
 
 
-# レーティング chip の選択肢 (filter_value, 表示ラベル)。
-# 番兵 UNRATED は手動行で「なし」、AI 行で「未設定」と表示し分ける (Issue #811)。
-_MANUAL_RATING_OPTIONS: list[tuple[str, str]] = [
+# レーティング chip の選択肢 (filter_value, 表示ラベル)。番兵 UNRATED は手動・AI とも「未設定」と
+# 表示し、その行のレーティングが無い画像だけを選ぶ (Issue #811 / #1681)。
+_RATING_OPTIONS: list[tuple[str, str]] = [
     ("PG", "PG"),
     ("PG-13", "PG-13"),
     ("R", "R"),
     ("X", "X"),
     ("XXX", "XXX"),
-    ("UNRATED", "なし"),
+    ("UNRATED", summary.RATING_VALUE_LABELS["UNRATED"]),
 ]
-_AI_RATING_OPTIONS: list[tuple[str, str]] = [
-    ("PG", "PG"),
-    ("PG-13", "PG-13"),
-    ("R", "R"),
-    ("X", "X"),
-    ("XXX", "XXX"),
-    ("UNRATED", "未設定"),
-]
-_RATING_COMBINE_OPTIONS: list[tuple[str, str]] = [("and", "AND"), ("or", "OR")]
+_RATING_COMBINE_OPTIONS: list[tuple[str, str]] = [("and", "両方に一致"), ("or", "どちらかに一致")]
 
 # 登録日のクイック選択 (単一選択チップ, ADR 0100)。「すべて」= 登録日フィルタなし。
 _DATE_PRESET_OPTIONS: list[tuple[str, str]] = [
@@ -111,6 +113,11 @@ _DATE_PRESET_OPTIONS: list[tuple[str, str]] = [
     (PRESET_CUSTOM, "カスタム"),
 ]
 
+# 最低解像度 (Issue #1681)。データは None (指定なし) / int (px) / _CUSTOM_MIN_RESOLUTION (任意指定)。
+_CUSTOM_MIN_RESOLUTION = "custom"
+_MIN_RESOLUTION_PRESETS: list[int] = [512, 768, 1024, 1536]
+_MIN_RESOLUTION_SIDE_OPTIONS: list[tuple[str, str]] = list(summary.MIN_RESOLUTION_SIDE_LABELS.items())
+
 _GENERATION_STATUS_OPTIONS: list[tuple[str | None, str]] = [
     (None, "全て"),
     ("none", "生成メタデータなし (none)"),
@@ -119,38 +126,48 @@ _GENERATION_STATUS_OPTIONS: list[tuple[str | None, str]] = [
     ("unsupported", "未対応形式 (unsupported)"),
     ("failed", "解析失敗 (failed)"),
 ]
-
 _GENERATION_TOOL_OPTIONS: list[tuple[str | None, str]] = [
     (None, "全て"),
     ("a1111", "A1111 / SD WebUI"),
     ("comfyui", "ComfyUI"),
     ("unknown", "不明 (unknown)"),
 ]
+# 保存済みお気に入りに残る旧表記 → 現行の値 (Issue #1483 / #1567)
+_GENERATION_VALUE_ALIASES: dict[str, str] = {"no_metadata": "none", "sd_webui": "a1111"}
 
+# 「効いている条件」のチップ本文の最大表示幅 (px)。超える部分は省略し、全文はツールチップに出す。
+_ACTIVE_CHIP_TEXT_MAX_WIDTH = 200
 
-class _ValueComboBox(DsNoScrollComboBox):
-    """表示ラベルと内部 userData のどちらでも選択できる QComboBox (Issue #1483 / #1567)。"""
-
-    def setCurrentText(self, text: str) -> None:
-        normalized = (text or "").strip()
-        if not normalized or normalized == "全て":
-            self.setCurrentIndex(0)
-            return
-        for i in range(self.count()):
-            if self.itemText(i) == normalized:
-                self.setCurrentIndex(i)
-                return
-        lower = normalized.lower()
-        if lower == "no_metadata":
-            lower = "none"
-        elif lower == "sd_webui":
-            lower = "a1111"
-        for i in range(self.count()):
-            data = self.itemData(i)
-            if isinstance(data, str) and data.lower() == lower:
-                self.setCurrentIndex(i)
-                return
-        super().setCurrentText(text)
+# 「効いている条件」の key → 属するまとまり (Issue #1681)。まとまりの見出しの件数に使う。
+_SECTION_KEYS: dict[str, frozenset[str]] = {
+    "image_state": frozenset(
+        {
+            summary.KEY_ONLY_UNTAGGED,
+            summary.KEY_ONLY_UNCAPTIONED,
+            summary.KEY_EXCLUDE_DUPLICATES,
+            summary.KEY_MANUAL_EDIT,
+            summary.KEY_REVIEWED,
+            summary.KEY_REVIEW_WARNINGS,
+            summary.KEY_ERROR_STATE,
+        }
+    ),
+    "rating_score": frozenset(
+        {summary.KEY_MANUAL_RATING, summary.KEY_AI_RATING, summary.KEY_RATING_COMBINE, summary.KEY_SCORE}
+    ),
+    "resolution": frozenset({summary.KEY_MIN_RESOLUTION}),
+    "date": frozenset({summary.KEY_DATE}),
+    "dataset": frozenset({summary.KEY_DATASET, summary.KEY_DATASET_VERSION}),
+    "model": frozenset({summary.KEY_MODEL}),
+    "generation": frozenset(
+        {
+            summary.KEY_GENERATION_STATUS,
+            summary.KEY_GENERATION_TOOL,
+            summary.KEY_GENERATION_MODEL,
+            summary.KEY_GENERATION_LORA,
+            summary.KEY_GENERATION_PROMPT,
+        }
+    ),
+}
 
 
 def _rating_chip_qss(active: bool) -> str:
@@ -187,7 +204,7 @@ class RatingChipToggleRow(QWidget):
 
     checkable な flat ``QPushButton`` を ``QButtonGroup`` で束ねる。``exclusive=False``
     でマルチセレクト (レーティング選択集合 = OR)、``exclusive=True`` で単一選択
-    (AND/OR 結合トグル) として使う。選択変更時に :data:`changed` を emit する。
+    として使う。選択変更時に :data:`changed` を emit する。
     """
 
     changed = Signal()
@@ -227,6 +244,7 @@ class RatingChipToggleRow(QWidget):
             self._group.addButton(button)
             self._buttons[value] = button
             layout.addWidget(button)
+        layout.addStretch()
 
     def _make_toggle_handler(self, button: QPushButton) -> "Callable[[bool], None]":
         """chip の checked 状態に応じて QSS を更新し changed を emit するハンドラを返す。"""
@@ -258,16 +276,92 @@ class RatingChipToggleRow(QWidget):
             button.setChecked(False)
 
 
-class FilterSearchPanel(QScrollArea):
+class _FlowLayout(QLayout):
+    """子を左から右へ並べ、幅が足りなければ折り返すレイアウト (Qt の Flow Layout Example と同じ形)。
+
+    「効いている条件」のチップを並べるのに使う。高さは幅から決まる (heightForWidth)。
+    """
+
+    def __init__(self, parent: QWidget | None = None, spacing: int = 4) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._spacing = spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), apply=False)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, apply=True)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        return size
+
+    def _do_layout(self, rect: QRect, *, apply: bool) -> int:
+        """子を折り返し配置し、必要な高さを返す。"""
+        x, y, line_height = rect.x(), rect.y(), 0
+        for item in self._items:
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._spacing
+            if next_x - self._spacing > rect.right() + 1 and line_height > 0:
+                x = rect.x()
+                y += line_height + self._spacing
+                next_x = x + hint.width() + self._spacing
+                line_height = 0
+            if apply:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_height = max(line_height, hint.height())
+        return y + line_height - rect.y()
+
+
+@dataclass(frozen=True)
+class _FilterSection:
+    """折りたためるまとまり 1 つ (見出しのトグルと中身)。"""
+
+    key: str
+    title: str
+    toggle: QToolButton
+    body: QWidget
+
+
+class FilterSearchPanel(QWidget):
     """統合検索・フィルターパネル (mediator)。
 
-    タグ検索、キャプション検索、解像度フィルター、日付範囲フィルターを統合。
-    Sub-component (Tag/Count/Favorite/Pipeline) を composition で保持する。
+    キーワード・タグ検索と、折りたためる絞り込み条件のまとまりを持つ。
+    Sub-component (Tag/Count/Favorite/Pipeline/Facets) を composition で保持する。
     """
 
     # お気に入りフィルター保存スキーマの版数 (#1060)。
+    # 3 (Issue #1681): 最低解像度とデータセット / 版を追加し、解像度の固定サイズ・アスペクト比・
+    # 「未設定を含める」を廃止した。2 以前の保存はこれらの新しい条件なしとして読む。
     # 旧形式 (version キー無し) は _migrate_legacy_conditions で変換する。
-    CONDITIONS_SCHEMA_VERSION = 2
+    CONDITIONS_SCHEMA_VERSION = 3
 
     # シグナル
     filter_cleared = Signal()
@@ -275,6 +369,9 @@ class FilterSearchPanel(QScrollArea):
     search_cancel_requested = Signal()
     # ファセット取得 worker (背景スレッド) から GUI スレッドへ結果を渡す内部 Signal (#1438)。
     _facets_loaded = Signal(int, object)  # generation, SearchFacetsResult | None
+
+    # 大量検索結果の警告閾値 (#1064)
+    LARGE_RESULT_WARNING_THRESHOLD = 10000
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -291,25 +388,36 @@ class FilterSearchPanel(QScrollArea):
         self._count_estimate = CountEstimateWidget(self)
         self._favorite_filter = FavoriteFilterPanel(self)
         self._search_facets_sidebar = SearchFacetsSidebar(self)
-        self._facet_values: dict[str, object] = {}
 
         # 現在の SearchWorker の ID
         self._current_search_worker_id: str | None = None
         self._search_in_progress: bool = False
 
-        # ファセット (最近使ったモデル / 作成日ヒストグラム) の背景取得 (#1438)
+        # ファセット (最近使ったモデル / 作成日ヒストグラム / データセットの版) の背景取得 (#1438)
         self._facets_manager: WorkerManager | None = None
         self._facets_generation = 0
         self._facets_loaded.connect(self._on_facets_loaded)
 
+        # データセットの版 (確定済み) の一覧 (Issue #1681)
+        self._dataset_versions: list[VersionSummary] = []
+        # 版の一覧は背景で取得する。取得前にお気に入りなどで復元したデータセット / 版は、
+        # 「存在しない」と捨てずに名前のまま保留し、一覧が届いたときに確かめる (PR #1690 Codex P2)。
+        self._dataset_versions_loaded = False
+        self._pending_dataset: tuple[str, str | None] | None = None
+        # 最後に実行した検索の条件 (検索に渡す全条件)。未反映の変更の判定に使う。
+        self._applied_conditions: dict[str, Any] | None = None
+        # 「効いている条件」の表示中の内容 (同じなら作り直さない)
+        self._shown_condition_labels: list[summary.ConditionLabel] = []
+
         # === UI 設定 ===
         self.ui = Ui_FilterSearchPanel()
         self.ui.setupUi(self)
-        self.ui.lineEditSearch.setPlaceholderText("タグやキャプションを入力（カンマ区切り、-tag で除外）")
-        self.ui.lineEditSearch.setToolTip("タグやキャプションを入力（カンマ区切り、-tag で除外）")
-        self.setup_custom_widgets()
+        self._setup_custom_widgets()
+        self._sections = self._setup_sections()
+        self._removal_actions = self._build_removal_actions()
         self._setup_sub_components()
         self.connect_signals()
+        self._refresh_condition_state()
 
         logger.debug("FilterSearchPanel initialized")
 
@@ -317,191 +425,209 @@ class FilterSearchPanel(QScrollArea):
     # ===  UI セットアップ
     # ============================================================
 
-    def setup_custom_widgets(self) -> None:
-        """Qt DesignerのUIに日付範囲スライダー、スコア範囲スライダー、進捗表示、QButtonGroupを追加。"""
-        from PySide6.QtWidgets import (
-            QBoxLayout,
-            QButtonGroup,
-            QGroupBox,
-            QHBoxLayout,
-            QLabel,
-            QProgressBar,
-            QVBoxLayout,
-        )
+    @staticmethod
+    def _put_in_host(host: QWidget, widget: QWidget) -> None:
+        """.ui の置き場 (``*Host``) に部品を入れる。並びは .ui が決める。"""
+        layout = host.layout()
+        if layout is not None:
+            layout.addWidget(widget)
 
-        # 登録日フィルタ (ADR 0100): 状態は「有効か」と「スライダーの暦日範囲」の 2 つだけ。
-        # クイック選択チップとヒストグラムはスライダーの値を書き換えるだけで、独自の範囲を持たない。
-        self.date_range_slider = CustomRangeSlider()
-        self.date_range_slider.set_date_range()
-        self._replace_placeholder(self.ui.dateRangeSliderPlaceholder, self.date_range_slider)
-        self._date_filter_enabled = False
-        self._applying_date_state = False
-        self._date_preset_control = DsSegmentedControl(_DATE_PRESET_OPTIONS, value=PRESET_ALL, size="small")
-        self._date_preset_control.setToolTip(
-            "画像を DB に登録した日付 (created_at、ローカル時刻の暦日) で絞り込みます"
+    def _setup_custom_widgets(self) -> None:
+        """コードで作る部品を .ui の置き場へ入れ、選択肢と見た目を設定する。"""
+        ui = self.ui
+        ui.frameKeyword.setStyleSheet(
+            f"QFrame#frameKeyword {{ background: {theme.CARD}; border-bottom: 1px solid {theme.LINE}; }}"
         )
-        self._replace_placeholder(self.ui.datePresetPlaceholder, self._date_preset_control)
+        ui.frameActiveConditions.setStyleSheet(
+            f"QFrame#frameActiveConditions {{ background: {theme.PAPER_SHADE};"
+            f" border-bottom: 1px solid {theme.LINE}; }}"
+        )
+        ui.frameFooter.setStyleSheet(
+            f"QFrame#frameFooter {{ background: {theme.CARD}; border-top: 1px solid {theme.LINE}; }}"
+        )
+        hint_qss = f"color: {theme.INK_MUTED}; font-size: {theme.FONT_SIZE_SMALL}px;"
+        for hint in (
+            ui.labelActiveConditionsTitle,
+            ui.labelNoActiveConditions,
+            ui.labelRatingHint,
+            ui.labelResolutionHint,
+            ui.labelDatasetHint,
+        ):
+            hint.setStyleSheet(hint_qss)
+        ui.labelPendingChanges.setStyleSheet(f"color: {theme.WARN}; font-size: {theme.FONT_SIZE_SMALL}px;")
+        # スクロール領域の外の枠は、中身の最小幅をパネルへ伝えない (伝わるとウィンドウを押し広げる)。
+        # 中身が収まらない幅では、はみ出した分を切り詰める (PR #1690)
+        for frame in (ui.frameKeyword, ui.frameActiveConditions, ui.frameFooter):
+            frame.setMinimumWidth(1)
 
+        # キーワード欄の下: お気に入り
+        self._put_in_host(ui.favoriteFilterHost, self._favorite_filter)
+
+        # 効いている条件: チップを折り返して並べる
+        self._active_conditions_container = QWidget(ui.activeConditionsHost)
+        self._active_conditions_layout = _FlowLayout(self._active_conditions_container)
+        self._put_in_host(ui.activeConditionsHost, self._active_conditions_container)
+
+        # 画像の状態: 手動編集 / レビュー / 要確認 / エラー (ファセット)
+        self._put_in_host(ui.imageStateFacetsHost, self._search_facets_sidebar.status_section)
+
+        # レーティング (Issue #811 chip / #1681 呼び名を「未設定」に統一) とスコア
+        self._rating_chips = RatingChipToggleRow(_RATING_OPTIONS, exclusive=False)
+        self._ai_rating_chips = RatingChipToggleRow(_RATING_OPTIONS, exclusive=False)
+        # AND/OR 結合トグルは排他 (単一選択) のため DS 公式部品 DsSegmentedControl (#1105)
+        self._rating_combine_toggle = DsSegmentedControl(_RATING_COMBINE_OPTIONS, value="and", size="small")
+        self._put_in_host(ui.manualRatingHost, self._rating_chips)
+        self._put_in_host(ui.aiRatingHost, self._ai_rating_chips)
+        self._put_in_host(ui.ratingCombineHost, self._rating_combine_toggle)
         # スコア範囲スライダー (内部値 0-1000、表示 0.00-10.00)
         self.score_range_slider = CustomRangeSlider(min_value=0, max_value=1000)
         self.score_range_slider.set_score_mode()
+        self._put_in_host(ui.scoreRangeHost, self.score_range_slider)
 
-        score_group = QGroupBox("スコア範囲")
-        score_layout = QVBoxLayout()
-        score_layout.addWidget(self.score_range_slider)
-        score_group.setLayout(score_layout)
+        # 解像度: 短辺 / 長辺 の最低サイズ (Issue #1681)
+        self._min_resolution_side_control = DsSegmentedControl(
+            _MIN_RESOLUTION_SIDE_OPTIONS, value="short", size="small"
+        )
+        self._put_in_host(ui.minResolutionSideHost, self._min_resolution_side_control)
+        ui.comboMinResolution.addItem("指定なし", None)
+        for px in _MIN_RESOLUTION_PRESETS:
+            ui.comboMinResolution.addItem(f"{px}px 以上", px)
+        ui.comboMinResolution.addItem("任意…", _CUSTOM_MIN_RESOLUTION)
+        self._set_custom_min_resolution_visible(False)
 
-        if hasattr(self.ui, "filterGroup"):
-            filter_layout = self.ui.filterGroup.layout()
-            if isinstance(filter_layout, QBoxLayout):
-                filter_layout.addWidget(score_group)
+        # 登録日 (ADR 0100): 状態は「有効か」と「スライダーの暦日範囲」の 2 つだけ。
+        # クイック選択チップとヒストグラムはスライダーの値を書き換えるだけで、独自の範囲を持たない。
+        self._date_preset_control = DsSegmentedControl(_DATE_PRESET_OPTIONS, value=PRESET_ALL, size="small")
+        self._put_in_host(ui.datePresetHost, self._date_preset_control)
+        self.date_range_slider = CustomRangeSlider()
+        self.date_range_slider.set_date_range()
+        self._put_in_host(ui.dateRangeSliderHost, self.date_range_slider)
+        self._put_in_host(ui.dateHistogramHost, self._search_facets_sidebar.date_section)
+        self._date_filter_enabled = False
+        self._applying_date_state = False
 
-        # QButtonGroup (論理演算子)
-        self.logic_button_group = QButtonGroup(self)
-        self.logic_button_group.addButton(self.ui.radioAnd)
-        self.logic_button_group.addButton(self.ui.radioOr)
-        self.ui.radioAnd.setChecked(True)
+        # データセット / 版 (Issue #1681)
+        ui.comboDataset.addItem("指定なし", None)
+        ui.comboDatasetVersion.addItem("すべての版", None)
+        ui.comboDatasetVersion.setEnabled(False)
 
-        # Issue #1567: スクロール中の意図しない値変更を防ぐホイールガード
-        install_no_scroll_wheel_guard(self.ui.comboResolution)
-        install_no_scroll_wheel_guard(self.ui.comboAspectRatio)
+        # 使用モデル (ファセット)
+        self._put_in_host(ui.modelFacetsHost, self._search_facets_sidebar.model_section)
+        # ファセットの区画はすべて各まとまりへ移したので、サイドバー本体は表示しない
+        self._search_facets_sidebar.hide()
 
-        # 進捗表示 UI
+        # 生成メタデータ (Issue #1483)
+        for value, label in _GENERATION_STATUS_OPTIONS:
+            ui.comboGenerationStatus.addItem(label, value)
+        for value, label in _GENERATION_TOOL_OPTIONS:
+            ui.comboGenerationTool.addItem(label, value)
+
+        # フッター: 該当件数と進捗
+        self._put_in_host(ui.countEstimateHost, self._count_estimate)
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
         self.progress_bar.setMaximum(100)
-
-        # ステータスラベル
         self._status_label = QLabel()
-        self._status_label.setStyleSheet(f"color: {theme.ERR}; font-size: 11px;")
+        self._status_label.setStyleSheet(f"color: {theme.ERR}; font-size: {theme.FONT_SIZE_SMALL}px;")
+        self._status_label.setWordWrap(True)
         self._status_label.setVisible(False)
+        self._put_in_host(ui.progressHost, self.progress_bar)
+        self._put_in_host(ui.progressHost, self._status_label)
 
-        # 進捗表示レイアウト
-        self.progress_layout = QHBoxLayout()
-        self.progress_layout.addWidget(self.progress_bar)
-        self.progress_layout.addWidget(self._status_label)
+        # QButtonGroup (論理演算子)
+        self.logic_button_group = QButtonGroup(self)
+        self.logic_button_group.addButton(ui.radioAnd)
+        self.logic_button_group.addButton(ui.radioOr)
 
-        # 検索グループの最後に件数表示と進捗 UI を追加
-        main_layout = self.ui.searchGroup.layout()
-        if isinstance(main_layout, QBoxLayout):
-            main_layout.addWidget(self._count_estimate)
-            main_layout.addLayout(self.progress_layout)
+        # Issue #1567: スクロール中の意図しない値変更を防ぐホイールガード
+        for combo in (
+            ui.comboMinResolution,
+            ui.spinMinResolution,
+            ui.comboDataset,
+            ui.comboDatasetVersion,
+            ui.comboGenerationStatus,
+            ui.comboGenerationTool,
+        ):
+            install_no_scroll_wheel_guard(combo)
 
-        # レーティング chip トグル群 (Issue #811: dropdown → マルチセレクト chip)
-        self._setup_rating_chips()
+    def _setup_sections(self) -> list[_FilterSection]:
+        """折りたためるまとまりを .ui のトグルと中身から作る (並びは .ui のとおり)。"""
+        ui = self.ui
+        sections = [
+            _FilterSection("image_state", "画像の状態", ui.toggleImageState, ui.bodyImageState),
+            _FilterSection(
+                "rating_score", "レーティングとスコア", ui.toggleRatingScore, ui.bodyRatingScore
+            ),
+            _FilterSection("resolution", "解像度", ui.toggleResolution, ui.bodyResolution),
+            _FilterSection("date", "登録日", ui.toggleDate, ui.bodyDate),
+            _FilterSection("dataset", "データセット", ui.toggleDataset, ui.bodyDataset),
+            _FilterSection("model", "使用モデル", ui.toggleModel, ui.bodyModel),
+            _FilterSection("generation", "生成メタデータ", ui.toggleGeneration, ui.bodyGeneration),
+        ]
+        toggle_qss = (
+            f"QToolButton {{ border: none; text-align: left; padding: 4px 2px;"
+            f" font-size: {theme.FONT_SIZE_SMALL}px; font-weight: {theme.FONT_WEIGHT_BOLD};"
+            f" color: {theme.INK}; }}"
+            f" QToolButton:hover {{ color: {theme.ACCENT_HOVER}; }}"
+        )
+        for section in sections:
+            section.toggle.setStyleSheet(toggle_qss)
+            section.toggle.toggled.connect(partial(self._on_section_toggled, section))
+            self._apply_section_expanded(section, section.toggle.isChecked())
+        return sections
 
-        # 生成メタデータフィルター群 (Issue #1483)
-        self._setup_generation_metadata_filters()
-
-        # 廃止フラグ (レーティング選択から自動判定)
-        self.ui.checkboxIncludeNSFW.setChecked(False)
-        self.ui.checkboxIncludeNSFW.setVisible(False)
-
-        # お気に入りフィルター UI をメインレイアウトに追加
-        # Phase 4: Search サイドバー（フィルター UI の最後に追加）
-        # 末尾の Expanding spacer (verticalSpacer) が余剰スペースを最下部で吸収するよう、
-        # favorite_filter / search_facets_sidebar は spacer の手前に挿入して spacer を最後尾に留める (Issue #1095)
-        contents_layout = self.ui.scrollAreaWidgetContents.layout()
-        if isinstance(contents_layout, QBoxLayout):
-            spacer_index = contents_layout.count() - 1
-            contents_layout.insertWidget(spacer_index, self._favorite_filter)
-            contents_layout.insertWidget(spacer_index + 1, self._search_facets_sidebar)
-
-    def _setup_rating_chips(self) -> None:
-        """レーティング dropdown を chip トグル群へ置き換える (Issue #811)。
-
-        手動 / AI それぞれをマルチセレクト chip 行に、両者の組合せ (AND/OR) を
-        単一選択トグルに置き換え、Qt Designer の placeholder と差し替える。
-        """
-        self._rating_chips = RatingChipToggleRow(_MANUAL_RATING_OPTIONS, exclusive=False)
-        self._ai_rating_chips = RatingChipToggleRow(_AI_RATING_OPTIONS, exclusive=False)
-        # AND/OR 結合トグルは排他 (単一選択) のため DS 公式部品 DsSegmentedControl へ統一 (#1105)。
-        # 複数選択の手動/AI chip 行は RatingChipToggleRow のまま (排他部品では表現できない)。
-        self._rating_combine_toggle = DsSegmentedControl(_RATING_COMBINE_OPTIONS, value="and", size="small")
-
-        self._replace_placeholder(self.ui.ratingChipPlaceholder, self._rating_chips)
-        self._replace_placeholder(self.ui.aiRatingChipPlaceholder, self._ai_rating_chips)
-        self._replace_placeholder(self.ui.ratingCombinePlaceholder, self._rating_combine_toggle)
-
-    def _setup_generation_metadata_filters(self) -> None:
-        """生成メタデータのコンパクトなフィルター入力群を構築して配置する (Issue #1483)。"""
-        self.generation_metadata_group = QGroupBox("生成メタデータ", self)
-        form = QFormLayout(self.generation_metadata_group)
-        form.setContentsMargins(8, 8, 8, 8)
-        form.setSpacing(4)
-
-        self.combo_generation_status = _ValueComboBox(self.generation_metadata_group)
-        for value, label in _GENERATION_STATUS_OPTIONS:
-            self.combo_generation_status.addItem(label, value)
-
-        self.combo_generation_tool = _ValueComboBox(self.generation_metadata_group)
-        for value, label in _GENERATION_TOOL_OPTIONS:
-            self.combo_generation_tool.addItem(label, value)
-
-        self.line_edit_generation_model = QLineEdit(self.generation_metadata_group)
-        self.line_edit_generation_model.setPlaceholderText("モデル名 (部分一致)...")
-
-        self.line_edit_generation_lora = QLineEdit(self.generation_metadata_group)
-        self.line_edit_generation_lora.setPlaceholderText("LoRA名 (部分一致)...")
-
-        self.line_edit_generation_prompt = QLineEdit(self.generation_metadata_group)
-        self.line_edit_generation_prompt.setPlaceholderText("プロンプト (部分一致)...")
-
-        form.addRow(QLabel("状態:"), self.combo_generation_status)
-        form.addRow(QLabel("ツール:"), self.combo_generation_tool)
-        form.addRow(QLabel("モデル:"), self.line_edit_generation_model)
-        form.addRow(QLabel("LoRA:"), self.line_edit_generation_lora)
-        form.addRow(QLabel("プロンプト:"), self.line_edit_generation_prompt)
-
-        # UI / テストから別名でもアクセスできるようにエイリアスを設定
-        self.edit_generation_model = self.line_edit_generation_model
-        self.edit_generation_lora = self.line_edit_generation_lora
-        self.edit_generation_prompt = self.line_edit_generation_prompt
-        self.ui.comboGenerationStatus = self.combo_generation_status  # type: ignore[attr-defined]
-        self.ui.comboGenerationTool = self.combo_generation_tool  # type: ignore[attr-defined]
-        self.ui.lineEditGenerationModel = self.line_edit_generation_model  # type: ignore[attr-defined]
-        self.ui.lineEditGenerationLora = self.line_edit_generation_lora  # type: ignore[attr-defined]
-        self.ui.lineEditGenerationPrompt = self.line_edit_generation_prompt  # type: ignore[attr-defined]
-
-        if hasattr(self.ui, "filterGroup"):
-            filter_layout = self.ui.filterGroup.layout()
-            if isinstance(filter_layout, QBoxLayout):
-                filter_layout.addWidget(self.generation_metadata_group)
+    def _on_section_toggled(self, section: _FilterSection, expanded: bool) -> None:
+        self._apply_section_expanded(section, expanded)
 
     @staticmethod
-    def _replace_placeholder(placeholder: QWidget, widget: QWidget) -> None:
-        """Qt Designer の placeholder widget をレイアウト上で実 widget に差し替える。
+    def _apply_section_expanded(section: _FilterSection, expanded: bool) -> None:
+        section.body.setVisible(expanded)
+        section.toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
 
-        placeholder が parent widget のトップレベルレイアウトではなく
-        ネストした子レイアウト (例: QGroupBox の QVBoxLayout 内の QHBoxLayout) に
-        属していても、その実レイアウトを再帰探索して同じ位置に差し替える。
+    def set_section_expanded(self, key: str, expanded: bool) -> None:
+        """まとまり 1 つを開く / 閉じる。
+
+        Args:
+            key: まとまりの key (``image_state`` / ``rating_score`` / ``resolution`` / ``date`` /
+                ``dataset`` / ``model`` / ``generation``)。
+            expanded: 開くなら True。
         """
-        parent_widget = placeholder.parentWidget()
-        if parent_widget is None:
-            return
-        target = FilterSearchPanel._find_box_layout_containing(parent_widget.layout(), placeholder)
-        if target is None:
-            return
-        index = target.indexOf(placeholder)
-        target.removeWidget(placeholder)
-        placeholder.deleteLater()
-        target.insertWidget(index, widget)
+        for section in self._sections:
+            if section.key == key:
+                section.toggle.setChecked(expanded)
+                self._apply_section_expanded(section, expanded)
 
-    @staticmethod
-    def _find_box_layout_containing(layout: QLayout | None, widget: QWidget) -> QBoxLayout | None:
-        """widget を直接保持する QBoxLayout を (ネストした子レイアウト含め) 再帰探索する。"""
-        if layout is None:
-            return None
-        for i in range(layout.count()):
-            item = layout.itemAt(i)
-            if item is None:
-                continue
-            if item.widget() is widget:
-                return layout if isinstance(layout, QBoxLayout) else None
-            found = FilterSearchPanel._find_box_layout_containing(item.layout(), widget)
-            if found is not None:
-                return found
-        return None
+    def is_section_expanded(self, key: str) -> bool:
+        """まとまりが開いているかを返す。未知の key は False。"""
+        return any(section.key == key and section.toggle.isChecked() for section in self._sections)
+
+    def _build_removal_actions(self) -> "dict[str, Callable[[], None]]":
+        """「効いている条件」の key → その条件をパネルから外す操作 (Issue #1681)。"""
+        ui = self.ui
+        facets = self._search_facets_sidebar
+        return {
+            summary.KEY_ONLY_UNTAGGED: partial(ui.checkboxOnlyUntagged.setChecked, False),
+            summary.KEY_ONLY_UNCAPTIONED: partial(ui.checkboxOnlyUncaptioned.setChecked, False),
+            summary.KEY_EXCLUDE_DUPLICATES: partial(ui.checkboxExcludeDuplicates.setChecked, False),
+            summary.KEY_MANUAL_EDIT: partial(facets.reset_facet, "manual_edit_filter"),
+            summary.KEY_REVIEWED: partial(facets.reset_facet, "reviewed_at_filter"),
+            summary.KEY_REVIEW_WARNINGS: partial(facets.reset_facet, "annotation_review_warnings_only"),
+            summary.KEY_ERROR_STATE: partial(facets.reset_facet, "error_state_filter"),
+            summary.KEY_MODEL: partial(facets.reset_facet, "model_filter"),
+            summary.KEY_MANUAL_RATING: self._rating_chips.clear,
+            summary.KEY_AI_RATING: self._ai_rating_chips.clear,
+            summary.KEY_RATING_COMBINE: partial(self._rating_combine_toggle.set_value, "and"),
+            summary.KEY_SCORE: partial(self._reset_range_slider, self.score_range_slider),
+            summary.KEY_MIN_RESOLUTION: partial(ui.comboMinResolution.setCurrentIndex, 0),
+            summary.KEY_DATE: self._clear_date_filter,
+            summary.KEY_DATASET: self._clear_dataset_condition,
+            summary.KEY_DATASET_VERSION: self._clear_dataset_version_condition,
+            summary.KEY_GENERATION_STATUS: partial(ui.comboGenerationStatus.setCurrentIndex, 0),
+            summary.KEY_GENERATION_TOOL: partial(ui.comboGenerationTool.setCurrentIndex, 0),
+            summary.KEY_GENERATION_MODEL: ui.lineEditGenerationModel.clear,
+            summary.KEY_GENERATION_LORA: ui.lineEditGenerationLora.clear,
+            summary.KEY_GENERATION_PROMPT: ui.lineEditGenerationPrompt.clear,
+        }
 
     def _setup_sub_components(self) -> None:
         """Sub-component の依存と連携を設定する。"""
@@ -521,55 +647,59 @@ class FilterSearchPanel(QScrollArea):
         self._favorite_filter.set_conditions_applier(self.apply_conditions)
 
     def connect_signals(self) -> None:
-        """Qt Designer の UI コンポーネントにシグナルを接続する。"""
-        # 検索関連
-        self.ui.lineEditSearch.returnPressed.connect(self._on_search_requested)
-        self.ui.lineEditSearch.textEdited.connect(self._tag_suggestion.on_search_text_edited)
-        self.ui.checkboxTags.toggled.connect(self._on_search_type_changed)
-        self.ui.checkboxCaption.toggled.connect(self._on_search_type_changed)
+        """UI コンポーネントにシグナルを接続する。
 
-        # 解像度フィルター
-        self.ui.comboResolution.currentTextChanged.connect(self._on_resolution_changed)
+        検索に反映するのは「検索実行」とキーワード欄 (および生成メタデータの入力欄) の Enter だけ。
+        それ以外の値の変化は、件数の見積もりと「効いている条件」の表示だけを更新する (Issue #1681)。
+        """
+        ui = self.ui
+        # 検索の実行
+        ui.lineEditSearch.returnPressed.connect(self._on_search_requested)
+        ui.lineEditGenerationModel.returnPressed.connect(self._on_search_requested)
+        ui.lineEditGenerationLora.returnPressed.connect(self._on_search_requested)
+        ui.lineEditGenerationPrompt.returnPressed.connect(self._on_search_requested)
+        ui.buttonApply.clicked.connect(self._on_apply_clicked)
+        ui.buttonClear.clicked.connect(self._on_clear_clicked)
 
-        # 日付フィルター (ADR 0100)
+        # キーワード
+        ui.lineEditSearch.textEdited.connect(self._tag_suggestion.on_search_text_edited)
+        ui.checkboxTags.toggled.connect(self._on_search_type_changed)
+        ui.checkboxCaption.toggled.connect(self._on_search_type_changed)
+
+        # 解像度・登録日・データセット
+        ui.comboMinResolution.currentIndexChanged.connect(self._on_min_resolution_preset_changed)
         self._date_preset_control.value_changed.connect(self._on_date_preset_selected)
         self.date_range_slider.valueChanged.connect(self._on_date_range_changed)
         self._search_facets_sidebar.date_range_selected.connect(self._on_histogram_range_selected)
+        ui.comboDataset.currentIndexChanged.connect(self._on_dataset_changed)
 
-        # Rating フィルター (Issue #811: chip トグル群)
-        self._rating_chips.changed.connect(self._on_rating_changed)
-
-        # アクションボタン
-        self.ui.buttonApply.clicked.connect(self._on_apply_clicked)
-        self.ui.buttonClear.clicked.connect(self._on_clear_clicked)
-
-        # リアルタイム件数更新トリガー
-        self.ui.lineEditSearch.textChanged.connect(self._on_filter_value_changed)
-        self.ui.radioAnd.toggled.connect(self._on_filter_value_changed)
-        self.ui.radioOr.toggled.connect(self._on_filter_value_changed)
-        self.ui.comboResolution.currentTextChanged.connect(self._on_filter_value_changed)
-        self.ui.comboAspectRatio.currentTextChanged.connect(self._on_filter_value_changed)
-        self._rating_chips.changed.connect(self._on_filter_value_changed)
-        self._ai_rating_chips.changed.connect(self._on_filter_value_changed)
-        self._rating_combine_toggle.value_changed.connect(self._on_filter_value_changed)
-        self.ui.checkboxIncludeUnrated.toggled.connect(self._on_filter_value_changed)
-        self.ui.checkboxOnlyUntagged.toggled.connect(self._on_filter_value_changed)
-        self.ui.checkboxOnlyUncaptioned.toggled.connect(self._on_filter_value_changed)
-        self.date_range_slider.valueChanged.connect(self._on_filter_value_changed)
-        self.score_range_slider.valueChanged.connect(self._on_filter_value_changed)
-
-        # 生成メタデータフィルター (Issue #1483)
-        self.combo_generation_status.currentIndexChanged.connect(self._on_filter_value_changed)
-        self.combo_generation_tool.currentIndexChanged.connect(self._on_filter_value_changed)
-        self.line_edit_generation_model.textChanged.connect(self._on_filter_value_changed)
-        self.line_edit_generation_lora.textChanged.connect(self._on_filter_value_changed)
-        self.line_edit_generation_prompt.textChanged.connect(self._on_filter_value_changed)
-        self.line_edit_generation_model.returnPressed.connect(self._on_search_requested)
-        self.line_edit_generation_lora.returnPressed.connect(self._on_search_requested)
-        self.line_edit_generation_prompt.returnPressed.connect(self._on_search_requested)
-
-        # Phase 4: facets サイドバー
-        self._search_facets_sidebar.facets_changed.connect(self._on_facets_changed)
+        # 値の変化 → 件数の見積もりと「効いている条件」の更新
+        # _condition_kwargs() が読む入力は、すべてここ (または _set_date_filter_state /
+        # _on_min_resolution_preset_changed / _on_dataset_changed) を通って未反映の表示まで届く。
+        for signal in (
+            ui.lineEditSearch.textChanged,
+            ui.checkboxTags.toggled,
+            ui.checkboxCaption.toggled,
+            ui.radioAnd.toggled,
+            ui.radioOr.toggled,
+            ui.checkboxOnlyUntagged.toggled,
+            ui.checkboxOnlyUncaptioned.toggled,
+            ui.checkboxExcludeDuplicates.toggled,
+            self._rating_chips.changed,
+            self._ai_rating_chips.changed,
+            self._rating_combine_toggle.value_changed,
+            self.score_range_slider.valueChanged,
+            self._min_resolution_side_control.value_changed,
+            ui.spinMinResolution.valueChanged,
+            ui.comboDatasetVersion.currentIndexChanged,
+            ui.comboGenerationStatus.currentIndexChanged,
+            ui.comboGenerationTool.currentIndexChanged,
+            ui.lineEditGenerationModel.textChanged,
+            ui.lineEditGenerationLora.textChanged,
+            ui.lineEditGenerationPrompt.textChanged,
+            self._search_facets_sidebar.facets_changed,
+        ):
+            signal.connect(self._on_filter_value_changed)
 
     # ============================================================
     # ===  依存注入 setter (外部 API)
@@ -597,15 +727,7 @@ class FilterSearchPanel(QScrollArea):
         # 始め、準備完了後に refresh_tag_suggestion_reader() で後から有効化する (#1438)。
         self.refresh_tag_suggestion_reader()
 
-        # 基本メソッド存在確認 (DEBUG レベルに圧縮)
-        required_methods = ["create_search_conditions", "parse_search_input"]
-        missing = [m for m in required_methods if not hasattr(service, m)]
-        if missing:
-            logger.warning(f"SearchFilterService missing methods: {missing}")
-        else:
-            logger.debug("SearchFilterService method validation: OK")
-
-        # Phase 4: モデルリストとヒストグラムは背景で取得する (GUI スレッドで DB を叩かない, #1438)
+        # モデルリスト・ヒストグラム・データセットの版は背景で取得する (GUI スレッドで DB を叩かない, #1438)
         self.refresh_search_facets()
 
     def refresh_tag_suggestion_reader(self) -> None:
@@ -624,7 +746,10 @@ class FilterSearchPanel(QScrollArea):
             self.set_tag_suggestion_service(None)
 
     def refresh_search_facets(self) -> None:
-        """検索ファセット (モデル / ヒストグラム) を背景 worker で取得して反映する。"""
+        """検索ファセット (モデル / ヒストグラム / データセットの版) を背景 worker で取得して反映する。
+
+        取り込みや版の作成の完了後にも呼び、選択肢を読み直す (Issue #1681)。
+        """
         service = self.search_filter_service
         if service is None:
             return
@@ -669,6 +794,8 @@ class FilterSearchPanel(QScrollArea):
             self._search_facets_sidebar.update_models(result.model_ids)
         if result.histogram_bins is not None:
             self._search_facets_sidebar.update_histogram(result.histogram_bins)
+        if isinstance(result.dataset_versions, list):
+            self.set_dataset_versions(result.dataset_versions)
 
     @staticmethod
     def _resolve_tag_suggestion_reader(service: "SearchFilterService") -> Any:
@@ -699,7 +826,7 @@ class FilterSearchPanel(QScrollArea):
         return getattr(repository, "merged_reader", None)
 
     def set_tag_suggestion_service(self, service: "TagSuggestionService | None") -> None:
-        """TagSuggestionService を設定する (旧 API 互換)。"""
+        """TagSuggestionService を設定する (None でタグ補完を無効にする)。"""
         self._tag_suggestion.set_tag_suggestion_service(service)
 
     def set_worker_service(self, service: "WorkerService") -> None:
@@ -713,33 +840,8 @@ class FilterSearchPanel(QScrollArea):
         logger.debug("WorkerService set for FilterSearchPanel")
 
     def set_favorite_filters_service(self, service: Any) -> None:
-        """FavoriteFiltersService を設定する (旧 API 互換)。"""
+        """お気に入りフィルターの保存先 (FavoriteFiltersService) を設定する。"""
         self._favorite_filter.set_favorite_filters_service(service)
-
-    # ============================================================
-    # ===  旧 API 互換: TagSuggestion 関連メソッド (delegation)
-    # ============================================================
-
-    @staticmethod
-    def _extract_last_token(text: str) -> str:
-        """旧 API 互換: 静的ヘルパーを delegation 経由で提供。"""
-        return TagSuggestionWidget._extract_last_token(text)
-
-    def _on_search_text_edited(self, text: str) -> None:
-        """旧 API 互換: TagSuggestionWidget へ delegation。"""
-        self._tag_suggestion.on_search_text_edited(text)
-
-    def _update_tag_completions(self) -> None:
-        """旧 API 互換: TagSuggestionWidget へ delegation。"""
-        self._tag_suggestion._update_tag_completions()
-
-    def _clear_tag_suggestions(self) -> None:
-        """旧 API 互換: TagSuggestionWidget へ delegation。"""
-        self._tag_suggestion._clear_tag_suggestions()
-
-    def _on_tag_completion_activated(self, selected_tag: str) -> None:
-        """旧 API 互換: TagSuggestionWidget へ delegation。"""
-        self._tag_suggestion._on_tag_completion_activated(selected_tag)
 
     # ============================================================
     # ===  closeEvent
@@ -747,8 +849,6 @@ class FilterSearchPanel(QScrollArea):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """ウィジェット破棄時のクリーンアップ。"""
-        self._tag_suggestion.cleanup()
-        self._count_estimate.cleanup()
         self.shutdown()
         super().closeEvent(event)
 
@@ -886,8 +986,6 @@ class FilterSearchPanel(QScrollArea):
 
     def _show_status_message(self, message: str, auto_hide_ms: int = 0) -> None:
         """ステータスラベルにメッセージを表示する。"""
-        from PySide6.QtCore import QTimer
-
         self._status_label.setText(message)
         self._status_label.setVisible(True)
         if auto_hide_ms > 0:
@@ -900,32 +998,21 @@ class FilterSearchPanel(QScrollArea):
 
     def hide_progress_after_completion(self) -> None:
         """パイプライン完全完了後にプログレスバーを非表示にする。"""
-        if self._current_search_worker_id is not None or (
-            hasattr(self, "_pipeline")
-            and self._pipeline
-            and self._pipeline.current_state == PipelineState.SEARCHING
+        if (
+            self._current_search_worker_id is not None
+            or self._pipeline.current_state == PipelineState.SEARCHING
         ):
             logger.debug("Skipping progress hide while search phase is active")
             return
         logger.debug("Progress hiding (pipeline completion; statusbar 通知に集約済み)")
         self.set_search_in_progress(False)
-        if hasattr(self, "_pipeline") and self._pipeline:
-            if self._pipeline.current_state == PipelineState.LOADING_THUMBNAILS:
-                self._pipeline.transition_to(PipelineState.DISPLAYING)
-        if hasattr(self, "progress_bar") and self.progress_bar:
-            self.progress_bar.setVisible(False)
+        if self._pipeline.current_state == PipelineState.LOADING_THUMBNAILS:
+            self._pipeline.transition_to(PipelineState.DISPLAYING)
+        self.progress_bar.setVisible(False)
 
     # ============================================================
     # ===  Event handlers (filter UI)
     # ============================================================
-
-    def _on_resolution_changed(self, text: str) -> None:
-        """解像度選択変更処理。"""
-        del text  # 固定解像度のみのため処理不要
-
-    def _on_rating_changed(self) -> None:
-        """手動 Rating chip 選択変更処理。"""
-        logger.debug(f"Manual rating chips changed: {self._rating_chips.selected_values()}")
 
     def _set_date_filter_state(
         self, enabled: bool, day_range: LocalDayRange | None = None, preset: str | None = None
@@ -958,7 +1045,11 @@ class FilterSearchPanel(QScrollArea):
         # スライダーはカスタム選択時だけ表示する (#1440 A1)
         self.ui.frameDateRange.setVisible(chip == PRESET_CUSTOM)
         self._search_facets_sidebar.set_histogram_selection(current if enabled else None)
-        self._count_estimate.schedule_update()
+        self._on_filter_value_changed()
+
+    def _clear_date_filter(self) -> None:
+        """登録日フィルタを外し、スライダーを全範囲へ戻す。"""
+        self._set_date_filter_state(False, self.date_range_slider.full_day_range())
 
     def _on_date_preset_selected(self, preset: str) -> None:
         """クイック選択チップのクリック: スライダーの値を書き換える。"""
@@ -983,10 +1074,108 @@ class FilterSearchPanel(QScrollArea):
             return
         self._set_date_filter_state(True, LocalDayRange(min(start, end), max(start, end)), PRESET_CUSTOM)
 
+    def _on_min_resolution_preset_changed(self, index: int) -> None:
+        """最低解像度のプリセット変更: 「任意…」のときだけ px 入力欄を出す。"""
+        del index
+        self._set_custom_min_resolution_visible(
+            self.ui.comboMinResolution.currentData() == _CUSTOM_MIN_RESOLUTION
+        )
+        self._on_filter_value_changed()
+
+    def _set_custom_min_resolution_visible(self, visible: bool) -> None:
+        self.ui.spinMinResolution.setVisible(visible)
+        self.ui.labelMinResolutionCustom.setVisible(visible)
+
+    def _on_dataset_changed(self, index: int) -> None:
+        """データセットの選択変更: 版の選択肢をそのデータセットの確定済みの版で作り直す。"""
+        del index
+        self._pending_dataset = None
+        self._rebuild_version_combo(self._selected_dataset_name(), None)
+        self._on_filter_value_changed()
+
     def _on_filter_value_changed(self, *args: Any) -> None:
-        """フィルター変更時に件数更新をデバウンス実行する。"""
+        """条件の値が変わった: 件数の見積もりと「効いている条件」を更新する (検索はしない)。"""
         del args
         self._count_estimate.schedule_update()
+        self._refresh_condition_state()
+
+    # ============================================================
+    # ===  データセット / 版 (Issue #1681)
+    # ============================================================
+
+    def set_dataset_versions(self, versions: "list[VersionSummary]") -> None:
+        """絞り込みに使える確定済みの版を設定し、データセット / 版の選択肢を作り直す。
+
+        いまの選択は名前で保つ。選んでいたデータセットや版が一覧から消えた場合は「指定なし」に戻る。
+
+        Args:
+            versions: 確定済みの版の一覧 (作業中の版は呼び出し側で除く)。
+        """
+        self._dataset_versions = [v for v in versions if not v.is_working]
+        self._dataset_versions_loaded = True
+        pending = self._pending_dataset
+        self._pending_dataset = None
+        current_dataset = self._selected_dataset_name()
+        current_version = self._selected_dataset_version_name()
+        combo = self.ui.comboDataset
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("指定なし", None)
+            for name in sorted({v.dataset_name for v in self._dataset_versions}):
+                combo.addItem(name, name)
+            index = combo.findData(current_dataset) if current_dataset else 0
+            combo.setCurrentIndex(max(index, 0))
+        finally:
+            combo.blockSignals(False)
+        self._rebuild_version_combo(self._selected_dataset_name(), current_version)
+        if pending is not None:
+            # 一覧が届く前に復元したデータセット / 版を、ここで確かめて適用する
+            self._restore_dataset(*pending)
+        self._on_filter_value_changed()
+
+    def _clear_dataset_condition(self) -> None:
+        """データセット (と版) の条件を外す。保留中の復元も取り消す。"""
+        self._pending_dataset = None
+        self.ui.comboDataset.setCurrentIndex(0)
+
+    def _clear_dataset_version_condition(self) -> None:
+        """版の条件だけを外す (データセットは残す)。"""
+        if self._pending_dataset is not None:
+            self._pending_dataset = (self._pending_dataset[0], None)
+            return
+        self.ui.comboDatasetVersion.setCurrentIndex(0)
+
+    def _rebuild_version_combo(self, dataset_name: str | None, keep_version: str | None) -> None:
+        """版の選択肢を作り直す。keep_version が一覧にあれば選んだままにする。"""
+        combo = self.ui.comboDatasetVersion
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("すべての版", None)
+            if dataset_name:
+                for version in self._dataset_versions:
+                    if version.dataset_name == dataset_name:
+                        combo.addItem(
+                            f"{version.version_name} ({version.image_count} 枚)", version.version_name
+                        )
+            index = combo.findData(keep_version) if keep_version else 0
+            combo.setCurrentIndex(max(index, 0))
+            combo.setEnabled(dataset_name is not None)
+        finally:
+            combo.blockSignals(False)
+
+    def _selected_dataset_name(self) -> str | None:
+        if self._pending_dataset is not None:
+            return self._pending_dataset[0]
+        data = self.ui.comboDataset.currentData()
+        return data if isinstance(data, str) and data else None
+
+    def _selected_dataset_version_name(self) -> str | None:
+        if self._pending_dataset is not None:
+            return self._pending_dataset[1]
+        data = self.ui.comboDatasetVersion.currentData()
+        return data if isinstance(data, str) and data else None
 
     # ============================================================
     # ===  Helpers: UI 値の取り出し
@@ -1012,32 +1201,13 @@ class FilterSearchPanel(QScrollArea):
         return types
 
     def _get_primary_search_type(self) -> str:
-        """主要な検索タイプを取得 (従来 API 互換)。"""
+        """SearchConditions.search_type に渡す主検索タイプを返す。"""
         types = self._get_selected_search_types()
         if "tags" in types:
             return "tags"
         if "caption" in types:
             return "caption"
         return "tags"
-
-    def _get_rating_filter_value(self) -> list[str]:
-        """手動 Rating chip から選択された値リストを取得 (Issue #811)。
-
-        マルチセレクト chip の選択集合を返す。未選択時は空リスト (絞り込みなし)。
-        複数値はバックエンドで選択集合の OR として扱われる。
-        """
-        values = self._rating_chips.selected_values()
-        logger.debug(f"Manual rating filter values: {values}")
-        return values
-
-    def _get_ai_rating_filter_value(self) -> list[str]:
-        """AI Rating chip から選択された値リストを取得 (Issue #811)。
-
-        マルチセレクト chip の選択集合を返す。未選択時は空リスト (絞り込みなし)。
-        """
-        values = self._ai_rating_chips.selected_values()
-        logger.debug(f"AI rating filter values: {values}")
-        return values
 
     def _get_score_filter_values(self) -> tuple[float | None, float | None]:
         """スコアスライダーからフィルター値を取得。"""
@@ -1046,90 +1216,17 @@ class FilterSearchPanel(QScrollArea):
             return None, None
         return score_min_internal / 100.0, score_max_internal / 100.0
 
-    def _get_generation_status_value(self) -> str | None:
-        """生成状態フィルター値を取得 (Issue #1483)。"""
-        combo = getattr(self, "combo_generation_status", None)
-        if combo is None:
-            return None
-        data = combo.currentData()
-        if isinstance(data, str) and data.strip():
-            return data.strip()
-        if combo.currentIndex() > 0:
-            text = combo.currentText().strip()
-            return text or None
-        return None
-
-    def _get_generation_tool_value(self) -> str | None:
-        """生成ツールフィルター値を取得 (Issue #1483)。"""
-        combo = getattr(self, "combo_generation_tool", None)
-        if combo is None:
-            return None
-        data = combo.currentData()
-        if isinstance(data, str) and data.strip():
-            return data.strip()
-        if combo.currentIndex() > 0:
-            text = combo.currentText().strip()
-            return text or None
-        return None
-
-    def _get_generation_model_value(self) -> str | None:
-        """生成モデルフィルター値を取得 (Issue #1483)。"""
-        edit = getattr(self, "line_edit_generation_model", None)
-        if edit is None:
-            return None
-        return edit.text().strip() or None
-
-    def _get_generation_lora_value(self) -> str | None:
-        """生成LoRAフィルター値を取得 (Issue #1483)。"""
-        edit = getattr(self, "line_edit_generation_lora", None)
-        if edit is None:
-            return None
-        return edit.text().strip() or None
-
-    def _get_generation_prompt_value(self) -> str | None:
-        """生成プロンプトフィルター値を取得 (Issue #1483)。"""
-        edit = getattr(self, "line_edit_generation_prompt", None)
-        if edit is None:
-            return None
-        return edit.text().strip() or None
+    def _get_min_resolution_value(self) -> int | None:
+        """最低解像度 (px) を返す。指定なしは None。"""
+        data = self.ui.comboMinResolution.currentData()
+        if data == _CUSTOM_MIN_RESOLUTION:
+            return int(self.ui.spinMinResolution.value())
+        return data if isinstance(data, int) and data > 0 else None
 
     @staticmethod
-    def _normalize_rating_values(rating_filter: str | list[str] | None) -> list[str]:
-        """レーティングフィルタ値を非空文字列のリストへ正規化する (単一値/複数値/None 共通)。"""
-        if rating_filter is None:
-            return []
-        values = [rating_filter] if isinstance(rating_filter, str) else list(rating_filter)
-        return [v for v in values if v]
-
-    @classmethod
-    def _is_nsfw_rating(cls, rating_filter: str | list[str] | None) -> bool:
-        """NSFW レーティング値 (R/X/XXX) を含むか判定する (単一値/複数値対応)。"""
-        return any(v in {"R", "X", "XXX"} for v in cls._normalize_rating_values(rating_filter))
-
-    def _resolve_include_nsfw(
-        self,
-        rating_filter: str | list[str] | None,
-        ai_rating_filter: str | list[str] | None,
-    ) -> bool:
-        """レーティング選択から NSFW 含有フラグを決定する。
-
-        選択集合に NSFW レーティング (R/X/XXX) が含まれる、または「レーティング済み」
-        (RATED = レーティングがある画像すべて) が含まれる場合は NSFW 画像も含める
-        (Issue #561 / #811 マルチセレクト対応)。
-        """
-        manual_values = self._normalize_rating_values(rating_filter)
-        ai_values = self._normalize_rating_values(ai_rating_filter)
-        include_nsfw = (
-            self._is_nsfw_rating(manual_values)
-            or self._is_nsfw_rating(ai_values)
-            or "RATED" in manual_values
-            or "RATED" in ai_values
-        )
-        logger.debug(
-            f"NSFW include resolved from ratings: manual={manual_values}, "
-            f"ai={ai_values}, include_nsfw={include_nsfw}",
-        )
-        return include_nsfw
+    def _combo_value(combo: QComboBox) -> str | None:
+        data = combo.currentData()
+        return data.strip() if isinstance(data, str) and data.strip() else None
 
     def _on_search_type_changed(self) -> None:
         """検索タイプ変更時の処理 (チェックボックス対応)。"""
@@ -1138,21 +1235,13 @@ class FilterSearchPanel(QScrollArea):
         selected_types = self._get_selected_search_types()
         if not selected_types:
             self.ui.lineEditSearch.setPlaceholderText("検索タイプを選択してください...")
-        elif len(selected_types) == 1:
-            if "tags" in selected_types:
-                if self.ui.checkboxOnlyUntagged.isChecked():
-                    self.ui.lineEditSearch.setPlaceholderText("未タグ画像検索中(タグ入力無効)")
-                else:
-                    self.ui.lineEditSearch.setPlaceholderText(
-                        "タグやキャプションを入力（カンマ区切り、-tag で除外）",
-                    )
-            elif "caption" in selected_types:
-                if self.ui.checkboxOnlyUncaptioned.isChecked():
-                    self.ui.lineEditSearch.setPlaceholderText(
-                        "未キャプション画像検索中(キャプション入力無効)",
-                    )
-                else:
-                    self.ui.lineEditSearch.setPlaceholderText("キャプション検索キーワードを入力...")
+        elif selected_types == ["caption"]:
+            if self.ui.checkboxOnlyUncaptioned.isChecked():
+                self.ui.lineEditSearch.setPlaceholderText("未キャプション画像検索中(キャプション入力無効)")
+            else:
+                self.ui.lineEditSearch.setPlaceholderText("キャプション検索キーワードを入力...")
+        elif selected_types == ["tags"] and self.ui.checkboxOnlyUntagged.isChecked():
+            self.ui.lineEditSearch.setPlaceholderText("未タグ画像検索中(タグ入力無効)")
         else:
             self.ui.lineEditSearch.setPlaceholderText(
                 "タグやキャプションを入力（カンマ区切り、-tag で除外）"
@@ -1198,6 +1287,48 @@ class FilterSearchPanel(QScrollArea):
                 return False
         return True
 
+    def _condition_kwargs(self) -> dict[str, Any]:
+        """キーワード以外の検索条件を、SearchConditions の引数として返す。
+
+        「効いている条件」の一覧と検索の両方がここから条件を作る (同じ値を 2 か所で読まない)。
+        """
+        facets = self._search_facets_sidebar.get_facet_values()
+        date_range_start, date_range_end = self.get_date_range_from_slider()
+        score_min, score_max = self._get_score_filter_values()
+        dataset_name = self._selected_dataset_name()
+        return {
+            "search_type": self._get_primary_search_type(),
+            # #1093: タグ / キャプションを独立した検索対象として渡す。両方 ON は OR 結合。
+            "search_tags": self.ui.checkboxTags.isChecked(),
+            "search_caption": self.ui.checkboxCaption.isChecked(),
+            "tag_logic": "and" if self.ui.radioAnd.isChecked() else "or",
+            "min_resolution": self._get_min_resolution_value(),
+            "min_resolution_side": self._min_resolution_side_control.value() or "short",
+            "date_filter_enabled": self._date_filter_enabled,
+            "date_range_start": date_range_start,
+            "date_range_end": date_range_end,
+            "only_untagged": self.ui.checkboxOnlyUntagged.isChecked(),
+            "only_uncaptioned": self.ui.checkboxOnlyUncaptioned.isChecked(),
+            "exclude_duplicates": self.ui.checkboxExcludeDuplicates.isChecked(),
+            "rating_filter": self._rating_chips.selected_values(),
+            "ai_rating_filter": self._ai_rating_chips.selected_values(),
+            "rating_combine": self._rating_combine_toggle.value() or "and",
+            "score_min": score_min,
+            "score_max": score_max,
+            "manual_edit_filter": cast(bool | None, facets.get("manual_edit_filter")),
+            "reviewed_at_filter": cast(str | None, facets.get("reviewed_at_filter")),
+            "error_state_filter": cast(str | None, facets.get("error_state_filter")),
+            "model_filter": cast(list[str] | None, facets.get("model_filter")),
+            "annotation_review_warnings_only": bool(facets.get("annotation_review_warnings_only")),
+            "generation_status": self._combo_value(self.ui.comboGenerationStatus),
+            "generation_tool": self._combo_value(self.ui.comboGenerationTool),
+            "generation_model": self.ui.lineEditGenerationModel.text().strip() or None,
+            "generation_lora": self.ui.lineEditGenerationLora.text().strip() or None,
+            "generation_prompt": self.ui.lineEditGenerationPrompt.text().strip() or None,
+            "dataset_name": dataset_name,
+            "dataset_version_name": self._selected_dataset_version_name() if dataset_name else None,
+        }
+
     def _build_search_conditions_from_ui(self, *, show_status: bool = True) -> "SearchConditions | None":
         """UI 入力から SearchConditions を構築する。検証失敗時は None を返す。"""
         if self.search_filter_service is None:
@@ -1229,58 +1360,11 @@ class FilterSearchPanel(QScrollArea):
                 )
             return None
 
-        generation_status = self._get_generation_status_value()
-        generation_tool = self._get_generation_tool_value()
-        generation_model = self._get_generation_model_value()
-        generation_lora = self._get_generation_lora_value()
-        generation_prompt = self._get_generation_prompt_value()
-
-        date_range_start, date_range_end = self.get_date_range_from_slider()
-
-        rating_filter = self._get_rating_filter_value()
-        ai_rating_filter = self._get_ai_rating_filter_value()
-        include_nsfw = self._resolve_include_nsfw(rating_filter, ai_rating_filter)
-        score_min, score_max = self._get_score_filter_values()
-
         return self.search_filter_service.create_search_conditions(
-            search_type=self._get_primary_search_type(),
             keywords=keywords,
-            # #1093: タグ / キャプションを独立した検索対象として渡す。両方 ON は OR 結合。
-            search_tags=self.ui.checkboxTags.isChecked(),
-            search_caption=self.ui.checkboxCaption.isChecked(),
             excluded_keywords=excluded_keywords,
-            tag_logic="and" if self.ui.radioAnd.isChecked() else "or",
-            resolution_filter=self.ui.comboResolution.currentText(),
-            aspect_ratio_filter=self.ui.comboAspectRatio.currentText(),
-            date_filter_enabled=self._date_filter_enabled,
-            date_range_start=date_range_start,
-            date_range_end=date_range_end,
-            only_untagged=self.ui.checkboxOnlyUntagged.isChecked(),
-            only_uncaptioned=self.ui.checkboxOnlyUncaptioned.isChecked(),
-            exclude_duplicates=self.ui.checkboxExcludeDuplicates.isChecked(),
-            include_nsfw=include_nsfw,
-            rating_filter=rating_filter,
-            ai_rating_filter=ai_rating_filter,
-            rating_combine=self._rating_combine_toggle.value() or "and",
-            include_unrated=self.ui.checkboxIncludeUnrated.isChecked(),
-            score_min=score_min,
-            score_max=score_max,
-            manual_edit_filter=cast(bool | None, self._facet_values.get("manual_edit_filter")),
-            reviewed_at_filter=cast(str | None, self._facet_values.get("reviewed_at_filter")),
-            error_state_filter=cast(str | None, self._facet_values.get("error_state_filter")),
-            model_filter=cast(list[str] | None, self._facet_values.get("model_filter")),
-            annotation_review_warnings_only=bool(self._facet_values.get("annotation_review_warnings_only")),
-            generation_status=generation_status,
-            generation_tool=generation_tool,
-            generation_model=generation_model,
-            generation_lora=generation_lora,
-            generation_prompt=generation_prompt,
+            **self._condition_kwargs(),
         )
-
-    def _on_facets_changed(self, facets: dict[str, object]) -> None:
-        """Phase 4 facet 変化ハンドラ: facet 値を保存して検索を再実行する。"""
-        self._facet_values = facets
-        self._on_search_requested()
 
     def _on_search_requested(self) -> None:
         """検索要求処理: WorkerService 経由で非同期実行 (フォールバック: 同期)。"""
@@ -1312,6 +1396,7 @@ class FilterSearchPanel(QScrollArea):
             worker_id = self.worker_service.start_search(conditions)
             if worker_id:
                 self._current_search_worker_id = worker_id
+                self._mark_conditions_applied()
                 logger.debug(f"非同期検索開始: {worker_id}")
                 self.search_requested.emit({"conditions": conditions, "worker_id": worker_id})
             else:
@@ -1351,6 +1436,7 @@ class FilterSearchPanel(QScrollArea):
             )
 
             self.update_search_preview(count)
+            self._mark_conditions_applied()
 
             result_data = {"results": results, "count": count, "conditions": conditions}
             self.search_requested.emit(result_data)
@@ -1371,15 +1457,100 @@ class FilterSearchPanel(QScrollArea):
         self._on_clear_requested()
 
     # ============================================================
-    # ===  UI 状態の更新
+    # ===  効いている条件 / 未反映の変更 (Issue #1681)
+    # ============================================================
+
+    def active_condition_labels(self) -> list[summary.ConditionLabel]:
+        """パネルにいま入っている条件のうち、キーワード以外で既定値から変わっているものを返す。"""
+        conditions = SearchConditions(**self._condition_kwargs())
+        return [
+            item for item in describe_search_conditions(conditions) if item.key not in summary.KEYWORD_KEYS
+        ]
+
+    def remove_condition(self, key: str) -> None:
+        """「効いている条件」の 1 件をパネルから外す。検索はやり直さない。
+
+        Args:
+            key: 外す条件の key (``search_condition_summary.KEY_*``)。未知の key は無視する。
+        """
+        action = self._removal_actions.get(key)
+        if action is None:
+            logger.warning(f"外し方が定義されていない条件です: {key}")
+            return
+        action()
+        self._on_filter_value_changed()
+
+    def has_pending_changes(self) -> bool:
+        """パネルの条件が、最後に実行した検索の条件と違うか。まだ検索していなければ False。"""
+        return self._applied_conditions is not None and self._search_snapshot() != self._applied_conditions
+
+    def _search_snapshot(self) -> dict[str, Any]:
+        """検索に渡す全条件 (キーワード欄の文字列 + :meth:`_condition_kwargs`) を返す。
+
+        お気に入りの保存形式はファセット (手動編集・レビュー・エラー・使用モデル) を含まないため、
+        未反映の変更の判定には使わない。
+        """
+        return {"search_text": self.ui.lineEditSearch.text(), **self._condition_kwargs()}
+
+    def _mark_conditions_applied(self) -> None:
+        """いまのパネルの条件を「最後に実行した検索の条件」として記録する。"""
+        self._applied_conditions = self._search_snapshot()
+        self._refresh_condition_state()
+
+    def _refresh_condition_state(self) -> None:
+        """「効いている条件」の一覧・まとまりの見出し・未反映の表示を、いまの条件に合わせる。"""
+        labels = self.active_condition_labels()
+        if labels != self._shown_condition_labels:
+            self._rebuild_active_condition_chips(labels)
+            self._shown_condition_labels = labels
+            self._update_section_titles(labels)
+        self.ui.labelPendingChanges.setVisible(self.has_pending_changes())
+
+    def _rebuild_active_condition_chips(self, labels: list[summary.ConditionLabel]) -> None:
+        layout = self._active_conditions_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+        for condition in labels:
+            # 長い条件 (生成プロンプト・複数モデル等) でチップの最小幅がパネル外へ伝わり、
+            # ウィンドウを押し広げないよう本文を省略表示する。全文はツールチップに出す (PR #1690)
+            chip = RemovableChip(
+                condition.label,
+                remove_tooltip="この条件を外す",
+                max_text_width=_ACTIVE_CHIP_TEXT_MAX_WIDTH,
+                parent=self._active_conditions_container,
+            )
+            chip.setProperty("conditionKey", condition.key)
+            chip.removed.connect(partial(self.remove_condition, condition.key))
+            layout.addWidget(chip)
+        self.ui.labelNoActiveConditions.setVisible(not labels)
+        self._active_conditions_container.setVisible(bool(labels))
+        layout.invalidate()
+        self._active_conditions_container.updateGeometry()
+
+    def _update_section_titles(self, labels: list[summary.ConditionLabel]) -> None:
+        """まとまりの見出しに効いている条件の数を出し、条件が効いているまとまりを開く。"""
+        keys = [item.key for item in labels]
+        for section in self._sections:
+            count = sum(1 for key in keys if key in _SECTION_KEYS[section.key])
+            section.toggle.setText(f"{section.title} ({count})" if count else section.title)
+            if count and not section.toggle.isChecked():
+                self.set_section_expanded(section.key, True)
+
+    # ============================================================
+    # ===  UI 状態の更新 (お気に入り)
     # ============================================================
 
     def _update_ui_from_conditions(self, conditions: dict[str, Any]) -> None:
         """条件辞書から UI の検索条件を復元する (#1060)。
 
         現行スキーマ (``get_current_conditions`` と対、version キー付き) を全項目
-        復元する。version キーの無い旧形式 (search_type/keywords/resolution_filter 系)
-        は :meth:`_migrate_legacy_conditions` で best-effort 変換してから適用する。
+        復元する。version 2 以前の保存は、最低解像度とデータセット / 版を「条件なし」として読み、
+        廃止した固定解像度・アスペクト比・未設定を含める・NSFW の値は無視する (Issue #1681)。
+        version キーの無い旧形式は :meth:`_migrate_legacy_conditions` で変換してから適用する。
         """
         if "version" not in conditions:
             conditions = self._migrate_legacy_conditions(conditions)
@@ -1394,8 +1565,9 @@ class FilterSearchPanel(QScrollArea):
         self.ui.radioAnd.setChecked(use_and)
         self.ui.radioOr.setChecked(not use_and)
 
-        self._set_combo_text_if_choice(self.ui.comboResolution, conditions.get("resolution"))
-        self._set_combo_text_if_choice(self.ui.comboAspectRatio, conditions.get("aspect_ratio"))
+        self._restore_min_resolution(
+            conditions.get("min_resolution"), conditions.get("min_resolution_side")
+        )
 
         # 登録日: 保存されたスライダーの値 (暦日) から復元する (ADR 0100)。保存条件に無い・
         # 解釈できない場合は全範囲へ戻し、残留した旧スライダー値で絞り込みが効き続けるのを防ぐ
@@ -1411,7 +1583,6 @@ class FilterSearchPanel(QScrollArea):
         self._search_facets_sidebar.set_review_warnings_only(
             bool(conditions.get("annotation_review_warnings_only", False))
         )
-        self._facet_values = self._search_facets_sidebar.get_facet_values()
 
         # レーティング chip (#811) とスコア範囲も復元対象に含める
         self._rating_chips.clear()
@@ -1421,9 +1592,6 @@ class FilterSearchPanel(QScrollArea):
         for value in conditions.get("ai_rating_filter") or []:
             self._ai_rating_chips.set_value(str(value))
         self._rating_combine_toggle.set_value(str(conditions.get("rating_combine", "and")))
-        # include_unrated の既定は True (UI 既定・SearchConditions 既定と一致)。
-        # False に倒すと未評価画像が全件除外される (Codex P2)。
-        self.ui.checkboxIncludeUnrated.setChecked(bool(conditions.get("include_unrated", True)))
 
         score_range = conditions.get("score_range")
         if isinstance(score_range, list | tuple) and len(score_range) == 2:
@@ -1432,23 +1600,76 @@ class FilterSearchPanel(QScrollArea):
             self._reset_range_slider(self.score_range_slider)
 
         # 生成メタデータフィルター復元 (Issue #1483)
-        self._restore_generation_metadata_filters(conditions)
+        self._select_combo_data(self.ui.comboGenerationStatus, conditions.get("generation_status"))
+        self._select_combo_data(self.ui.comboGenerationTool, conditions.get("generation_tool"))
+        self.ui.lineEditGenerationModel.setText(str(conditions.get("generation_model") or ""))
+        self.ui.lineEditGenerationLora.setText(str(conditions.get("generation_lora") or ""))
+        self.ui.lineEditGenerationPrompt.setText(str(conditions.get("generation_prompt") or ""))
 
-        # 復元した条件で件数見積もりを更新する
-        self._count_estimate.schedule_update()
+        self._restore_dataset(conditions.get("dataset_name"), conditions.get("dataset_version_name"))
 
-    def _restore_generation_metadata_filters(self, conditions: dict[str, Any]) -> None:
-        """生成メタデータフィルターの入力状態を条件辞書から復元する (Issue #1483)。"""
-        if hasattr(self, "combo_generation_status"):
-            self.combo_generation_status.setCurrentText(str(conditions.get("generation_status") or ""))
-        if hasattr(self, "combo_generation_tool"):
-            self.combo_generation_tool.setCurrentText(str(conditions.get("generation_tool") or ""))
-        if hasattr(self, "line_edit_generation_model"):
-            self.line_edit_generation_model.setText(str(conditions.get("generation_model") or ""))
-        if hasattr(self, "line_edit_generation_lora"):
-            self.line_edit_generation_lora.setText(str(conditions.get("generation_lora") or ""))
-        if hasattr(self, "line_edit_generation_prompt"):
-            self.line_edit_generation_prompt.setText(str(conditions.get("generation_prompt") or ""))
+        # 復元した条件で件数見積もりと「効いている条件」を更新する
+        self._on_filter_value_changed()
+
+    def _restore_min_resolution(self, value: Any, side: Any) -> None:
+        """保存された最低解像度を復元する。プリセットに無い値は「任意…」で復元する。"""
+        self._min_resolution_side_control.set_value("long" if side == "long" else "short")
+        combo = self.ui.comboMinResolution
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            combo.setCurrentIndex(0)
+            return
+        index = combo.findData(value)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+            return
+        self.ui.spinMinResolution.setValue(value)
+        combo.setCurrentIndex(combo.findData(_CUSTOM_MIN_RESOLUTION))
+
+    def _restore_dataset(self, dataset_name: Any, version_name: Any) -> None:
+        """保存されたデータセット / 版を名前で復元する。見つからない条件は外して通知する。
+
+        版の一覧がまだ届いていない間は「見つからない」と判断できないため、名前のまま保留し、
+        :meth:`set_dataset_versions` で確かめる。保留中も検索条件には名前のまま入る。
+        """
+        self._pending_dataset = None
+        self.ui.comboDataset.setCurrentIndex(0)
+        if not dataset_name:
+            return
+        if not self._dataset_versions_loaded:
+            self._pending_dataset = (str(dataset_name), str(version_name) if version_name else None)
+            return
+        index = self.ui.comboDataset.findData(str(dataset_name))
+        if index < 0:
+            self._show_status_message(
+                f"データセット「{dataset_name}」が見つからないため、データセットの条件を外しました",
+                auto_hide_ms=8000,
+            )
+            return
+        self.ui.comboDataset.setCurrentIndex(index)
+        if not version_name:
+            return
+        version_index = self.ui.comboDatasetVersion.findData(str(version_name))
+        if version_index < 0:
+            self._show_status_message(
+                f"版「{version_name}」が見つからないため、版の条件を外しました", auto_hide_ms=8000
+            )
+            return
+        self.ui.comboDatasetVersion.setCurrentIndex(version_index)
+
+    @staticmethod
+    def _select_combo_data(combo: QComboBox, value: Any) -> None:
+        """保存値 (内部値・旧表記・表示ラベル) に一致する選択肢を選ぶ。無ければ先頭 (全て)。"""
+        text = str(value or "").strip()
+        if not text:
+            combo.setCurrentIndex(0)
+            return
+        normalized = _GENERATION_VALUE_ALIASES.get(text.lower(), text.lower())
+        for i in range(combo.count()):
+            data = combo.itemData(i)
+            if combo.itemText(i) == text or (isinstance(data, str) and data.lower() == normalized):
+                combo.setCurrentIndex(i)
+                return
+        combo.setCurrentIndex(0)
 
     @staticmethod
     def _coerce_saved_day_range(value: Any) -> LocalDayRange | None:
@@ -1469,20 +1690,13 @@ class FilterSearchPanel(QScrollArea):
         slider_widget.slider.setValue((slider_widget.slider.minimum(), slider_widget.slider.maximum()))
 
     @staticmethod
-    def _set_combo_text_if_choice(combo: QComboBox, text: Any) -> None:
-        """text が combo の既存選択肢に含まれる場合のみ setCurrentText する。"""
-        if not text:
-            return
-        if str(text) in [combo.itemText(i) for i in range(combo.count())]:
-            combo.setCurrentText(str(text))
-
-    @staticmethod
     def _migrate_legacy_conditions(conditions: dict[str, Any]) -> dict[str, Any]:
         """version キーの無い旧形式のお気に入り条件を現行スキーマへ写像する (#1060)。
 
         旧 ``get_current_conditions`` は「最後に実行した検索」の
-        search_type/keywords/excluded_keywords/resolution_filter 系キーで保存していた。
-        取り込めるキーだけ best-effort で変換し、空なら空辞書を返す。
+        search_type/keywords/excluded_keywords 系キーで保存していた。
+        取り込めるキーだけ best-effort で変換し、空なら空辞書を返す。廃止した固定解像度・
+        アスペクト比・未設定を含めるの値は取り込まない (Issue #1681)。
         """
         if not conditions:
             return {}
@@ -1490,8 +1704,6 @@ class FilterSearchPanel(QScrollArea):
         FilterSearchPanel._migrate_legacy_search_fields(conditions, migrated)
         for legacy_key, new_key in (
             ("tag_logic", "tag_logic"),
-            ("resolution_filter", "resolution"),
-            ("aspect_ratio_filter", "aspect_ratio"),
             ("date_filter_enabled", "date_filter_enabled"),
             ("only_untagged", "only_untagged"),
             ("only_uncaptioned", "only_uncaptioned"),
@@ -1502,18 +1714,12 @@ class FilterSearchPanel(QScrollArea):
                 migrated[new_key] = conditions[legacy_key]
         if "tag_logic" not in migrated and conditions.get("use_and") is not None:
             migrated["tag_logic"] = "and" if conditions["use_and"] else "or"
-        if "resolution" not in migrated and conditions.get("resolution"):
-            migrated["resolution"] = conditions["resolution"]
         # 旧形式の日付境界を date_range へ変換する (Codex P2)。変換できない場合は
         # date_range を落とし、有効フラグだけ引き継ぐ (誤った日付での検索を防ぐ)。
         start_ts = FilterSearchPanel._coerce_timestamp(conditions.get("date_range_start"))
         end_ts = FilterSearchPanel._coerce_timestamp(conditions.get("date_range_end"))
         if start_ts is not None and end_ts is not None:
             migrated["date_range"] = [start_ts, end_ts]
-        # 旧スキーマは include_unrated を保存しておらず、歴史的既定は True
-        # (SearchConditions 既定)。欠落を False 化すると未評価画像が全件除外される
-        # ため明示的に True を入れる (Codex P2)。
-        migrated["include_unrated"] = True
         return migrated
 
     @staticmethod
@@ -1569,10 +1775,10 @@ class FilterSearchPanel(QScrollArea):
         self.ui.checkboxCaption.setChecked(False)
         self.ui.radioAnd.setChecked(True)
 
-        self.ui.comboResolution.setCurrentIndex(0)
-        self.ui.comboAspectRatio.setCurrentIndex(0)
+        self.ui.comboMinResolution.setCurrentIndex(0)
+        self._min_resolution_side_control.set_value("short")
 
-        self._set_date_filter_state(False, self.date_range_slider.full_day_range())
+        self._clear_date_filter()
 
         self.ui.checkboxOnlyUntagged.setChecked(False)
         self.ui.checkboxOnlyUncaptioned.setChecked(False)
@@ -1582,24 +1788,22 @@ class FilterSearchPanel(QScrollArea):
             self._search_facets_sidebar.clear_all()
         finally:
             self._search_facets_sidebar.blockSignals(False)
-        self._facet_values = self._search_facets_sidebar.get_facet_values()
 
         # レーティング chip を全解除し、組合せトグルを既定 (AND) に戻す (Issue #811)
         self._rating_chips.clear()
         self._ai_rating_chips.clear()
         self._rating_combine_toggle.set_value("and")
+        self._reset_range_slider(self.score_range_slider)
+
+        self._clear_dataset_condition()
 
         # 生成メタデータフィルターをリセット (Issue #1483)
-        if hasattr(self, "combo_generation_status"):
-            self.combo_generation_status.setCurrentIndex(0)
-        if hasattr(self, "combo_generation_tool"):
-            self.combo_generation_tool.setCurrentIndex(0)
-        if hasattr(self, "line_edit_generation_model"):
-            self.line_edit_generation_model.clear()
-        if hasattr(self, "line_edit_generation_lora"):
-            self.line_edit_generation_lora.clear()
-        if hasattr(self, "line_edit_generation_prompt"):
-            self.line_edit_generation_prompt.clear()
+        self.ui.comboGenerationStatus.setCurrentIndex(0)
+        self.ui.comboGenerationTool.setCurrentIndex(0)
+        self.ui.lineEditGenerationModel.clear()
+        self.ui.lineEditGenerationLora.clear()
+        self.ui.lineEditGenerationPrompt.clear()
+        self._refresh_condition_state()
 
     # ============================================================
     # ===  Public API (外部から呼ばれるもの)
@@ -1618,6 +1822,8 @@ class FilterSearchPanel(QScrollArea):
     def build_cross_project_query(self) -> "tuple[Callable[[], ImageFilterCriteria], str] | None":
         """他のプロジェクトを検索するための、現在の入力の条件を返す (Issue #1661)。
 
+        データセット / 版はプロジェクトごとのものなので、他のプロジェクトの検索には渡さない (Issue #1681)。
+
         Returns:
             (呼ぶと ``ImageFilterCriteria`` を返す callable, 条件の表示文) の組。入力が不正、
             または検索サービスが未設定なら None。callable はタグ DB を引くため worker で呼ぶ。
@@ -1628,6 +1834,7 @@ class FilterSearchPanel(QScrollArea):
         conditions = self._build_search_conditions_from_ui()
         if conditions is None:
             return None
+        conditions = replace(conditions, dataset_name=None, dataset_version_name=None)
         return service.build_filter_criteria_factory(conditions), service.create_search_preview(conditions)
 
     def get_current_conditions(self) -> dict[str, Any]:
@@ -1636,18 +1843,20 @@ class FilterSearchPanel(QScrollArea):
         「最後に実行した検索の条件」ではなく UI の今の入力を保存する
         (未検索でも保存でき、検索後に UI を変えた場合も現状が保存される)。
         値は JSON セーフな型のみ (FavoriteFiltersService が JSON 永続化するため)。
+        データセット / 版は名前で保存する (ID はプロジェクト統合で付け直されるため, Issue #1681)。
         :meth:`_update_ui_from_conditions` と往復一致するスキーマを保つこと。
         """
         day_range = self.date_range_slider.get_day_range()
         score_min, score_max = self.score_range_slider.get_range()
+        dataset_name = self._selected_dataset_name()
         return {
             "version": self.CONDITIONS_SCHEMA_VERSION,
             "search_text": self.ui.lineEditSearch.text(),
             "search_tags": self.ui.checkboxTags.isChecked(),
             "search_caption": self.ui.checkboxCaption.isChecked(),
             "tag_logic": "and" if self.ui.radioAnd.isChecked() else "or",
-            "resolution": self.ui.comboResolution.currentText(),
-            "aspect_ratio": self.ui.comboAspectRatio.currentText(),
+            "min_resolution": self._get_min_resolution_value(),
+            "min_resolution_side": self._min_resolution_side_control.value() or "short",
             "date_filter_enabled": self._date_filter_enabled,
             # スライダーの暦日 (ISO 日付)。保存フィルタはこの値だけから登録日を復元する (ADR 0100)
             "date_range": [day_range.start.isoformat(), day_range.end.isoformat()],
@@ -1657,32 +1866,22 @@ class FilterSearchPanel(QScrollArea):
             "annotation_review_warnings_only": bool(
                 self._search_facets_sidebar.get_facet_values().get("annotation_review_warnings_only")
             ),
-            "rating_filter": self._get_rating_filter_value(),
-            "ai_rating_filter": self._get_ai_rating_filter_value(),
+            "rating_filter": self._rating_chips.selected_values(),
+            "ai_rating_filter": self._ai_rating_chips.selected_values(),
             "rating_combine": self._rating_combine_toggle.value() or "and",
-            "include_unrated": self.ui.checkboxIncludeUnrated.isChecked(),
             "score_range": [score_min, score_max],
-            "generation_status": self._get_generation_status_value(),
-            "generation_tool": self._get_generation_tool_value(),
-            "generation_model": self._get_generation_model_value(),
-            "generation_lora": self._get_generation_lora_value(),
-            "generation_prompt": self._get_generation_prompt_value(),
+            "generation_status": self._combo_value(self.ui.comboGenerationStatus),
+            "generation_tool": self._combo_value(self.ui.comboGenerationTool),
+            "generation_model": self.ui.lineEditGenerationModel.text().strip() or None,
+            "generation_lora": self.ui.lineEditGenerationLora.text().strip() or None,
+            "generation_prompt": self.ui.lineEditGenerationPrompt.text().strip() or None,
+            "dataset_name": dataset_name,
+            "dataset_version_name": self._selected_dataset_version_name() if dataset_name else None,
         }
 
-    def get_filter_conditions(self) -> dict[str, Any]:
-        """現在の検索・フィルター条件辞書を返す (Issue #1483 公開エイリアス)。"""
-        return self.get_current_conditions()
-
-    def clear_filters(self) -> None:
-        """全検索・フィルター条件をクリアする (Issue #1483 公開エイリアス)。"""
-        self._on_clear_requested()
-
     def apply_conditions(self, conditions: dict[str, Any]) -> None:
-        """条件を適用する。"""
+        """保存済みの条件をパネルへ入れる (検索はしない)。"""
         self._update_ui_from_conditions(conditions)
-
-    # 大量検索結果の警告閾値 (#1064)
-    LARGE_RESULT_WARNING_THRESHOLD = 10000
 
     def update_search_preview(self, result_count: int) -> None:
         """検索結果件数に応じた警告表示を更新する (#1064)。
@@ -1724,7 +1923,7 @@ class FilterSearchPanel(QScrollArea):
             f"Progress update delegated to statusbar: {message} ({current_progress * 100:.1f}%)",
         )
 
-        if hasattr(self, "progress_bar") and self.progress_bar and self.progress_bar.isVisible():
+        if self.progress_bar.isVisible():
             self.progress_bar.setVisible(False)
             logger.debug("Inline progress bar hidden - statusbar 通知を使用")
 
@@ -1754,10 +1953,9 @@ class FilterSearchPanel(QScrollArea):
 
     def notify_thumbnail_loading_completed(self, thumbnail_count: int = 0) -> None:
         """サムネイル読み込み完了通知 (MainWindow から呼び出し)。"""
-        if self._current_search_worker_id is not None or (
-            hasattr(self, "_pipeline")
-            and self._pipeline
-            and self._pipeline.current_state == PipelineState.SEARCHING
+        if (
+            self._current_search_worker_id is not None
+            or self._pipeline.current_state == PipelineState.SEARCHING
         ):
             logger.debug("Ignoring stale thumbnail completion while search is in progress")
             return
@@ -1781,36 +1979,3 @@ class FilterSearchPanel(QScrollArea):
     def force_pipeline_reset(self) -> None:
         """強制的にパイプライン状態をリセットする (緊急時用)。"""
         self._pipeline.force_reset()
-
-
-if __name__ == "__main__":
-    import sys
-
-    from PySide6.QtWidgets import QApplication, QMainWindow
-
-    from ...utils.log import initialize_logging
-
-    logconf = {"level": "DEBUG", "file": "FilterSearchPanel.log"}
-    initialize_logging(logconf)
-
-    app = QApplication(sys.argv)
-
-    main_window = QMainWindow()
-    main_window.setWindowTitle("FilterSearchPanel テスト")
-    main_window.resize(350, 700)
-
-    filter_panel = FilterSearchPanel()
-
-    def on_search_requested(data: dict[str, Any]) -> None:
-        logger.debug(f"検索要求: {data}")
-
-    def on_filter_cleared() -> None:
-        logger.debug("フィルタークリア")
-
-    filter_panel.search_requested.connect(on_search_requested)
-    filter_panel.filter_cleared.connect(on_filter_cleared)
-
-    main_window.setCentralWidget(filter_panel)
-    main_window.show()
-
-    sys.exit(app.exec())

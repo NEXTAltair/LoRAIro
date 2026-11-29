@@ -64,18 +64,6 @@ def given_criteria_processor_initialized(
     return {"processor": criteria_processor}
 
 
-@given("DB フィルタが幅と高さを持つ 4 件の画像を返す")
-def given_db_returns_images_with_dimensions(mock_db_manager: Mock) -> None:
-    # 1:1 が 2 件、それ以外が 2 件
-    images = [
-        {"id": 1, "width": 1024, "height": 1024},  # 1:1
-        {"id": 2, "width": 512, "height": 512},  # 1:1
-        {"id": 3, "width": 1920, "height": 1080},  # 16:9
-        {"id": 4, "width": 720, "height": 1280},  # 9:16
-    ]
-    mock_db_manager.get_images_by_filter.return_value = (images, len(images))
-
-
 @given("DB フィルタが pHash 重複を含む 4 件の画像を返す")
 def given_db_returns_images_with_duplicate_phash(mock_db_manager: Mock) -> None:
     # phash "aaaa" が 2 件 -> 重複除外で 1 件に集約され、結果は 3 件
@@ -109,20 +97,6 @@ def when_parse_and_create_conditions(ctx: dict[str, Any], input_text: str) -> No
     ctx["excluded_keywords"] = excluded_keywords
     ctx["conditions"] = conditions
     ctx["filter_criteria"] = conditions.to_filter_criteria()
-
-
-@when(parsers.parse('アスペクト比 "{aspect_ratio}" を指定して検索を実行する'))
-def when_search_with_aspect_ratio(ctx: dict[str, Any], aspect_ratio: str) -> None:
-    processor: SearchCriteriaProcessor = ctx["processor"]
-    conditions = SearchConditions(
-        search_type="tags",
-        keywords=[],
-        tag_logic="and",
-        aspect_ratio_filter=aspect_ratio,
-    )
-    images, reported_count = processor.execute_search_with_filters(conditions)
-    ctx["images"] = images
-    ctx["reported_count"] = reported_count
 
 
 @when("重複除外を有効にして検索を実行する")

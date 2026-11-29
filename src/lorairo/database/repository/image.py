@@ -67,6 +67,10 @@ from ..schema import (
     SIDECAR_IMPORT_LITELLM_ID,
     Caption,
     CropRelation,
+    Dataset,
+    DatasetFolder,
+    DatasetFolderImage,
+    DatasetVersion,
     ErrorRecord,
     GenerationMetadata,
     Image,
@@ -3371,6 +3375,8 @@ class ImageRepository(BaseRepository):
         Returns:
             メタデータ条件を AND 追加したクエリ。
         """
+        query = self._apply_min_side_filter(query, criteria)
+        query = self._apply_dataset_filter(query, criteria)
         if criteria.width_min is not None:
             query = query.where(Image.width >= criteria.width_min)
         if criteria.width_max is not None:
@@ -3396,6 +3402,61 @@ class ImageRepository(BaseRepository):
             escaped = normalized_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             query = query.where(Image.phash.ilike(f"{escaped}%", escape="\\"))
         return self._apply_generation_metadata_filter(query, criteria)
+
+    @staticmethod
+    def _apply_min_side_filter(query: Select[Any], criteria: ImageFilterCriteria) -> Select[Any]:
+        """元画像の最低解像度 (短辺 / 長辺 N px 以上) を適用する (Issue #1681)。
+
+        短辺 N 以上は「幅と高さの両方が N 以上」、長辺 N 以上は「幅と高さのどちらかが N 以上」と
+        同値なので、``Image.width`` / ``Image.height`` の比較だけで表せる。
+
+        Args:
+            query: ``select(Image.id)`` ベースのクエリ。
+            criteria: フィルタ条件。
+
+        Returns:
+            条件を AND 追加したクエリ。
+        """
+        if criteria.min_short_side is not None:
+            query = query.where(
+                Image.width >= criteria.min_short_side, Image.height >= criteria.min_short_side
+            )
+        if criteria.min_long_side is not None:
+            query = query.where(
+                or_(Image.width >= criteria.min_long_side, Image.height >= criteria.min_long_side)
+            )
+        return query
+
+    @staticmethod
+    def _apply_dataset_filter(query: Select[Any], criteria: ImageFilterCriteria) -> Select[Any]:
+        """取り込んだデータセット / 版に含まれる画像に絞る (Issue #1681)。
+
+        版の所属は ``dataset_folder_images`` → ``dataset_folders`` → ``dataset_versions`` で辿る。
+        作業中の版 (``is_working=True``) は対象にしない。版名の指定はデータセット名と組で使う。
+
+        Args:
+            query: ``select(Image.id)`` ベースのクエリ。
+            criteria: フィルタ条件。
+
+        Returns:
+            条件を AND 追加したクエリ。データセット名が未指定ならそのまま返す。
+        """
+        if not criteria.dataset_name:
+            return query
+        membership = (
+            select(DatasetFolderImage.id)
+            .join(DatasetFolder, DatasetFolder.id == DatasetFolderImage.folder_id)
+            .join(DatasetVersion, DatasetVersion.id == DatasetFolder.version_id)
+            .join(Dataset, Dataset.id == DatasetVersion.dataset_id)
+            .where(
+                DatasetFolderImage.image_id == Image.id,
+                Dataset.name == criteria.dataset_name,
+                DatasetVersion.is_working.is_(False),
+            )
+        )
+        if criteria.dataset_version_name:
+            membership = membership.where(DatasetVersion.name == criteria.dataset_version_name)
+        return query.where(membership.exists())
 
     @staticmethod
     def _normalize_phash_filter(value: str) -> str:

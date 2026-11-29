@@ -72,8 +72,8 @@ class TestWidgetServiceIntegration:
             search_type="tags",
             keywords=["1girl", "school uniform", "smile"],
             tag_logic="and",
-            resolution_filter="1920x1080",
-            aspect_ratio_filter="風景 (16:9)",
+            min_resolution=1024,
+            min_resolution_side="long",
             date_filter_enabled=True,
             date_range_start=None,
             date_range_end=None,
@@ -88,8 +88,8 @@ class TestWidgetServiceIntegration:
         assert conditions.tag_logic == "and"
         assert conditions.only_untagged is False
         assert conditions.only_uncaptioned is True
-        assert conditions.resolution_filter == "1920x1080"
-        assert conditions.aspect_ratio_filter == "風景 (16:9)"
+        assert conditions.min_resolution == 1024
+        assert conditions.min_resolution_side == "long"
         assert conditions.exclude_duplicates is True
 
         # プレビュー生成
@@ -97,6 +97,5 @@ class TestWidgetServiceIntegration:
         assert "1girl" in preview
         assert "school uniform" in preview
         assert "smile" in preview
-        assert "解像度: 1920x1080" in preview
-        assert "風景 (16:9)" in preview
-        assert "重複除外" in preview
+        assert "解像度: 長辺 1024px 以上" in preview
+        assert "重複を除外" in preview
