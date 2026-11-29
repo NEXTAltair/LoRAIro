@@ -41,6 +41,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ...database.schema import REJECT_REASON_INCORRECT, REJECT_REASON_NOT_NEEDED
 from ...gui.designer.SelectedImageDetailsWidget_ui import Ui_SelectedImageDetailsWidget
+from ...services.caption_batch_edit import save_caption
 from ...services.date_formatter import format_datetime_for_display
 from ...services.tag_suggestion_service import TagSuggestionService
 from ...utils.language_keys import language_alias_keys
@@ -57,6 +58,7 @@ from .annotation_review_widget import AnnotationReviewWidget
 from .dataset_usage_widget import DatasetUsageEntry, DatasetUsageWidget
 from .generation_metadata_display_widget import GenerationMetadataDisplayWidget
 from .image_origin_widget import ImageOriginEntry, ImageOriginWidget
+from .inline_caption_editor import InlineCaptionEditor
 from .rating_score_edit_widget import RatingScoreEditWidget
 from .related_images_widget import RelatedImagesWidget
 from .tag_panel_widget import ACTION_TOOL_BUTTON_QSS
@@ -171,6 +173,8 @@ class SelectedImageDetailsWidget(QWidget):
         # tagdb userdb 系書き込み (#989): set_tag_management_service で配線。
         self._tag_management_service: TagManagementService | None = None
         self._image_db_write_service: ImageDBWriteService | None = None
+        # キャプション直接編集欄 (#1685): enable_inline_caption_editor() で有効化 (エクスポートタブ)。
+        self._inline_caption_editor: InlineCaptionEditor | None = None
 
         # クロップ親子関係 (#1346): set_crop_relation_service で配線。未配線ならセクション非表示。
         self._crop_relation_service: CropRelationService | None = None
@@ -649,6 +653,73 @@ class SelectedImageDetailsWidget(QWidget):
             result
             if isinstance(result, AnnotationReviewResult) and result.image_id == self.current_image_id
             else None
+        )
+
+    def enable_inline_caption_editor(self) -> InlineCaptionEditor:
+        """キャプションをダイアログなしで直接編集・新規追加する欄を有効化する (#1685)。
+
+        キャプション欄の先頭に編集欄を差し込む。保存は ``set_db_manager`` で配線した
+        書き込みサービスを使うため、DB 未配線のままでは保存できない (警告を出す)。
+        2 回目以降の呼び出しは既存の編集欄を返す。
+
+        Returns:
+            差し込んだ編集欄。
+        """
+        if self._inline_caption_editor is not None:
+            return self._inline_caption_editor
+        editor = InlineCaptionEditor(self.annotation_display.groupBoxCaption)
+        self.annotation_display.verticalLayoutCaption.insertWidget(0, editor)
+        editor.save_requested.connect(self._on_inline_caption_save_requested)
+        self._inline_caption_editor = editor
+        current = self.current_details
+        if current is not None and current.annotation_data is not None:
+            editor.set_image(current.image_id, current.annotation_data.captions)
+        else:
+            editor.set_image(None, [])
+        logger.debug("SelectedImageDetailsWidget: キャプション直接編集欄を有効化")
+        return editor
+
+    @property
+    def inline_caption_editor(self) -> InlineCaptionEditor | None:
+        """キャプション直接編集欄 (未有効化なら None)。"""
+        return self._inline_caption_editor
+
+    @Slot(int, str)
+    def _on_inline_caption_save_requested(self, image_id: int, text: str) -> None:
+        """直接編集欄の保存要求を DB へ書き込む (#1685)。
+
+        エクスポートで使う 1 行を書き換え、無ければ手動キャプション行を新規作成する
+        (``save_caption``、既存の ``edit_caption`` / ``save_manual_caption`` を使う)。
+        保存後は現在画像を再読込してタグ集計・プレビュー側にも変更を伝える。
+
+        Args:
+            image_id: 保存対象の画像 ID。
+            text: 新しいキャプション。
+        """
+        editor = self._inline_caption_editor
+        if editor is None or image_id != self.current_image_id:
+            return
+        if self._image_db_write_service is None:
+            show_warning(self, "保存できません", "データベースが未接続のためキャプションを保存できません。")
+            return
+        if editor.has_conflict():
+            # 編集中に一括編集などでキャプションが変わった。下書きで黙って上書きしない (#1685 Codex P2)。
+            show_warning(
+                self,
+                "保存できません",
+                "編集中にキャプションが他の操作で変更されました。"
+                "「元に戻す」で最新の内容を読み込んでから編集し直してください。",
+            )
+            return
+        if save_caption(self._image_db_write_service, image_id, editor.captions(), text):
+            logger.debug(f"キャプションを直接編集で保存: image_id={image_id}")
+            editor.mark_saved(text)
+            self._reload_current_image()
+            return
+        show_warning(
+            self,
+            "保存できません",
+            "キャプションが他の操作で変更された可能性があります。再読み込みしてから編集してください。",
         )
 
     @Slot(int, str)
@@ -2036,6 +2107,9 @@ class SelectedImageDetailsWidget(QWidget):
         # (別画像へ切り替えたときだけ表示状態がリセットされる。PR #992 Codex P2)。
         if details.annotation_data:
             self.annotation_display.update_data(details.annotation_data, image_id=details.image_id)
+        if self._inline_caption_editor is not None:
+            captions = details.annotation_data.captions if details.annotation_data else []
+            self._inline_caption_editor.set_image(details.image_id, captions)
 
         logger.debug(f"SelectedImageDetailsWidget表示更新完了: image_id={details.image_id}")
         if self._copy_details_button:
@@ -2129,6 +2203,8 @@ class SelectedImageDetailsWidget(QWidget):
 
         # AnnotationDataDisplayWidgetのクリア
         self.annotation_display.clear_data()
+        if self._inline_caption_editor is not None:
+            self._inline_caption_editor.set_image(None, [])
         # 関連画像 (クロップ親子) のクリア (#1346)
         self._related_images_widget.clear()
         # 学習に使ったデータセットのクリア (#1647)

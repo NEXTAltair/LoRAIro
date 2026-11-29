@@ -1,7 +1,7 @@
 """エクスポート前タグ編集パネルの下部 ExportOverlayBar ウィジェット（Issue #948）。
 
 Epic #942 の下部バー。trigger 語彙補完・overlay chip 一覧・適用先スコープ・
-ライブ出力プレビュー・エクスポート操作を提供する。配線は後続 #949 が行うため、
+出力プレビュー (必要時に開くダイアログ、#1685)・エクスポート操作を 1 行で提供する。配線は後続 #949 が行うため、
 本ウィジェットはシグナル emit と公開メソッドまで担当する。
 
 2層色分け (ADR 0080):
@@ -24,11 +24,14 @@ from loguru import logger
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QProgressBar,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -90,6 +93,7 @@ class ExportOverlayBar(QWidget):
     overlay（trigger 追加 / 出力除外 / 置換）を保持し、変更のたびに ``overlay_changed``
     を ExportTagOverlay で emit する。選択画像の DB タグへ ``apply_overlay`` を適用した
     最終 .txt 行を等幅プレビューに表示する（overlay 変更・選択変更で即更新）。
+    プレビューは常設せず「プレビュー」ボタンで開くダイアログに置く (#1685)。
 
     Signals:
         overlay_changed: overlay 変更で現在の ExportTagOverlay を emit。
@@ -279,17 +283,21 @@ class ExportOverlayBar(QWidget):
     # ------------------------------------------------------------------
 
     def _setup_ui(self) -> None:
-        """UI コンポーネントを構築する。"""
-        root = QVBoxLayout(self)
-        root.setContentsMargins(8, 6, 8, 8)
+        """UI コンポーネントを 1 行に構築する (#1685)。
+
+        常設のライブプレビュー領域は廃止し、縦幅をタグ・キャプション編集へ譲る。
+        プレビューは「プレビュー」ボタンで必要なときだけ開く (``_preview_dialog``)。
+        """
+        root = QHBoxLayout(self)
+        root.setContentsMargins(8, 4, 8, 4)
         root.setSpacing(6)
 
         root.addLayout(self._build_trigger_row())
-        root.addWidget(self._build_chip_area())
+        root.addWidget(self._build_chip_area(), 1)
         root.addLayout(self._build_scope_row())
-        root.addWidget(self._build_preview())
         root.addWidget(self._build_changed_since_filter())
         root.addLayout(self._build_export_row())
+        self._build_preview()
 
     def _build_trigger_row(self) -> QHBoxLayout:
         """trigger 入力 + 補完 + 追加ボタンの行を構築する。"""
@@ -311,12 +319,13 @@ class ExportOverlayBar(QWidget):
         )
         self._trigger_edit.textChanged.connect(self._on_trigger_text_changed)
         self._trigger_edit.returnPressed.connect(self._on_trigger_commit)
-        row.addWidget(self._trigger_edit, 1)
+        self._trigger_edit.setMinimumWidth(120)
+        row.addWidget(self._trigger_edit)
 
         # 補完候補ドロップダウン（textChanged で更新、選択で入力欄へ反映）。
         self._suggest_combo = QComboBox()
         self._suggest_combo.setObjectName("triggerSuggest")
-        self._suggest_combo.setMinimumWidth(140)
+        self._suggest_combo.setMinimumWidth(100)
         self._suggest_combo.setToolTip("登録済み trigger 語彙の補完候補")
         self._suggest_combo.activated.connect(self._on_suggest_activated)
         row.addWidget(self._suggest_combo)
@@ -330,13 +339,27 @@ class ExportOverlayBar(QWidget):
         return row
 
     def _build_chip_area(self) -> QWidget:
-        """overlay chip（trigger/exclude/replace）を並べる領域を構築する。"""
-        from lorairo.gui.widgets.tag_cloud_widget import FlowLayout
+        """overlay chip（trigger/exclude/replace）を横 1 列に並べる領域を構築する (#1685)。
 
+        1 行バーに収めるため、溢れた chip は横スクロールで見せる。
+        """
         self._chip_container = QWidget()
         self._chip_container.setObjectName("overlayChipArea")
-        self._chip_layout = FlowLayout(self._chip_container, spacing=4)
-        return self._chip_container
+        self._chip_layout = QHBoxLayout(self._chip_container)
+        self._chip_layout.setContentsMargins(0, 0, 0, 0)
+        self._chip_layout.setSpacing(4)
+        self._chip_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+        self._chip_scroll = QScrollArea()
+        self._chip_scroll.setObjectName("overlayChipScroll")
+        self._chip_scroll.setWidget(self._chip_container)
+        self._chip_scroll.setWidgetResizable(True)
+        self._chip_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._chip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._chip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._chip_scroll.setMinimumWidth(60)
+        self._chip_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        return self._chip_scroll
 
     def _build_scope_row(self) -> QHBoxLayout:
         """適用先スコープのセグメント（全 / 絞込）を構築する。"""
@@ -347,7 +370,8 @@ class ExportOverlayBar(QWidget):
         self._scope_badge.setObjectName("overlayScopeBadge")
         self._scope_badge.setStyleSheet(f"color: {theme.INK_SOFT}; font-size: {theme.FONT_SIZE_SMALL}px;")
         self._scope_label = self._scope_badge
-        self._update_scope_badge()
+        # 1 行バーでは幅を取るため非表示にし、同じ文言をセグメントの tooltip で示す (#1685)。
+        self._scope_badge.setVisible(False)
         row.addWidget(self._scope_badge)
 
         # DS SegmentedControl へ統一 (#1105)。ラベルは "全 N 枚" / "絞込 M / N 枚" 形式を維持するため
@@ -356,8 +380,7 @@ class ExportOverlayBar(QWidget):
         self._scope_control.setObjectName("scopeControl")
         self._scope_control.value_changed.connect(self._on_scope_clicked)
         row.addWidget(self._scope_control)
-
-        row.addStretch(1)
+        self._update_scope_badge()
         return row
 
     def _scope_options(self) -> list[tuple[str, str]]:
@@ -374,21 +397,41 @@ class ExportOverlayBar(QWidget):
         else:
             text = f"オーバーレイ適用先: 全 {self._all_count} 枚"
         self._scope_badge.setText(text)
+        if hasattr(self, "_scope_control"):
+            self._scope_control.setToolTip(text)
 
-    def _build_preview(self) -> QWidget:
-        """ライブ出力プレビュー（等幅）を構築する。"""
-        self._preview = QPlainTextEdit()
+    def _build_preview(self) -> QDialog:
+        """出力プレビュー (等幅) を、必要なときだけ開く非モーダルダイアログとして構築する (#1685)。
+
+        常設はしないが、overlay 変更・選択変更のたびに内容は更新し続けるので、
+        開いている間はライブプレビューとして使える。
+        """
+        self._preview_dialog = QDialog(self)
+        self._preview_dialog.setObjectName("overlayPreviewDialog")
+        self._preview_dialog.setWindowTitle("出力プレビュー（選択中の画像）")
+        self._preview_dialog.setModal(False)
+        self._preview_dialog.resize(560, 160)
+        layout = QVBoxLayout(self._preview_dialog)
+        layout.setContentsMargins(8, 8, 8, 8)
+        self._preview = QPlainTextEdit(self._preview_dialog)
         self._preview.setObjectName("overlayPreview")
         self._preview.setReadOnly(True)
-        self._preview.setFixedHeight(64)
-        self._preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._preview.setStyleSheet(
             f"QPlainTextEdit {{ background: {theme.TERMINAL}; color: {theme.TERMINAL_FG};"
             f" border: 1px solid {theme.LINE}; border-radius: {theme.RADIUS}px;"
             f" font-family: {theme.FONT_MONO_CSS}; font-size: {theme.FONT_SIZE_META}px;"
             f" padding: 4px 6px; }}"
         )
-        return self._preview
+        layout.addWidget(self._preview)
+        return self._preview_dialog
+
+    @Slot()
+    def open_preview(self) -> None:
+        """出力プレビューのダイアログを開く (既に開いていれば前面に出す)。"""
+        self._refresh_preview()
+        self._preview_dialog.show()
+        self._preview_dialog.raise_()
+        self._preview_dialog.activateWindow()
 
     def _build_changed_since_filter(self) -> QWidget:
         """changed-since フィルタ行を構築する。"""
@@ -418,8 +461,6 @@ class ExportOverlayBar(QWidget):
             self._format_combo.addItem(label, value)
         row.addWidget(self._format_combo)
 
-        row.addStretch(1)
-
         self._status_label = QLabel("")
         self._status_label.setObjectName("exportStatusLabel")
         self._status_label.setStyleSheet(f"color: {theme.INK_SOFT}; font-size: {theme.FONT_SIZE_SMALL}px;")
@@ -440,6 +481,13 @@ class ExportOverlayBar(QWidget):
         self._cancel_btn.setVisible(False)
         self._cancel_btn.clicked.connect(self.cancel_requested.emit)
         row.addWidget(self._cancel_btn)
+
+        self._preview_btn = DsButton("プレビュー", kind="secondary", size="small")
+        self._preview_btn.setObjectName("previewBtn")
+        self._preview_btn.setToolTip("選択中の画像の出力タグ行をプレビューで開く")
+        self._preview_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._preview_btn.clicked.connect(self.open_preview)
+        row.addWidget(self._preview_btn)
 
         self._validate_btn = DsButton("検証", kind="secondary", size="small")
         self._validate_btn.setObjectName("validateBtn")

@@ -417,3 +417,40 @@ class TestLateReaderInjection:
 
         assert calls == [sentinel_reader]
         assert loaded_bar._preview.toPlainText() == "converted"
+
+
+# ------------------------------------------------------------------
+# 1 行化と常設プレビュー廃止 (#1685)
+# ------------------------------------------------------------------
+
+
+class TestSingleRowWithoutPermanentPreview:
+    """下部バーは 1 行で、出力プレビューは必要時に開くダイアログになる (#1685)。"""
+
+    def test_bar_is_single_horizontal_row(self, bar: ExportOverlayBar) -> None:
+        """ルートレイアウトが横 1 行 (QHBoxLayout) であること。"""
+        from PySide6.QtWidgets import QHBoxLayout
+
+        assert isinstance(bar.layout(), QHBoxLayout)
+
+    def test_preview_is_not_embedded_in_bar(self, qtbot, bar: ExportOverlayBar) -> None:
+        """プレビュー欄はバーに常設されず、表示してもバー上に出ないこと。"""
+        bar.show()
+        qtbot.waitExposed(bar)
+        assert bar._preview.window() is bar._preview_dialog
+        assert not bar._preview_dialog.isVisible()
+        assert not bar._preview.isVisible()
+
+    def test_preview_button_opens_live_preview(self, qtbot, loaded_bar: ExportOverlayBar) -> None:
+        """プレビューボタンでダイアログが開き、開いている間も overlay 変更で更新されること。"""
+        loaded_bar._preview_btn.click()
+        qtbot.waitUntil(loaded_bar._preview_dialog.isVisible, timeout=1000)
+        assert loaded_bar._preview.toPlainText() == "1girl, smile"
+        loaded_bar.add_overlay_exclude("smile")
+        assert loaded_bar._preview.toPlainText() == "1girl"
+        loaded_bar._preview_dialog.close()
+
+    def test_scope_text_shown_as_tooltip(self, bar: ExportOverlayBar) -> None:
+        """1 行化で隠した適用先ラベルの文言はスコープセグメントの tooltip で示すこと。"""
+        bar.set_scope_counts(10, 3)
+        assert bar._scope_control.toolTip() == "オーバーレイ適用先: 全 10 枚"

@@ -220,6 +220,27 @@ class ImageDBWriteService:
             logger.opt(exception=True).error(f"DB error updating caption for image_id {image_id}")
             return False
 
+    def save_manual_caption(self, image_id: int, caption: str) -> bool:
+        """手動キャプションを採用状態で保存する (同じ文章の reject 済み行は復元する, #1685)。
+
+        Args:
+            image_id: 対象画像 ID。
+            caption: 保存するキャプション。
+
+        Returns:
+            保存できたら True。画像が無い・空文字・DB エラーは False。
+        """
+        try:
+            return self.db_manager.annotation_repo.save_manual_caption(
+                image_id, caption, self.db_manager.get_manual_edit_model_id()
+            )
+        except ValueError:
+            logger.warning(f"手動キャプション保存をスキップ: image_id={image_id} (画像なし / 空文字)")
+            return False
+        except SQLAlchemyError:
+            logger.opt(exception=True).error(f"手動キャプション保存で DB エラー: image_id={image_id}")
+            return False
+
     def edit_caption(self, image_id: int, caption_id: int, text: str, *, expected_text: str) -> bool:
         """Replace an identified caption without leaving the original active."""
         try:

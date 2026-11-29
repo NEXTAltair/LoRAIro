@@ -7,7 +7,11 @@ ExportOverlayBar** で構成する (ADR 0080 2層タグ編集モデル)。
     左   StagingTagPanel(#947)        : ステージング集合のタグ×件数集計・行内アクション
     中   ThumbnailSelectorWidget(再利用): ステージング画像のサムネグリッド
     右   ImagePreviewWidget + SelectedImageDetailsWidget(再利用、縦 splitter)
-    下   ExportOverlayBar(#948)         : trigger 補完・overlay・スコープ・プレビュー・エクスポート
+    下   ExportOverlayBar(#948)         : trigger 補完・overlay・スコープ・エクスポートの 1 行バー
+                                         (出力プレビューは必要時に開く, #1685)
+
+#1685: 左ペインに翻訳言語切替と DB 一括タグ追加 (適用先: 選択中 / 絞り込み結果 / 全ステージング)、
+上部の開閉式バーにキャプション一括編集、右ペインにキャプション直接編集欄を置く。
 
 対象 = ステージング集合 (ADR 0055/0019)。対象 ID は ``StagingStateManager``
 (ADR 0074) を SSoT とし、``staged_images_changed`` 購読でライブ更新する (#896)。
@@ -37,18 +41,21 @@ from PySide6.QtWidgets import (
 )
 
 from ...database.db_core import resolve_stored_path
+from ...services.caption_batch_edit import CAPTION_EDIT_MODES, CaptionEditMode, apply_caption_batch_edit
 from ...services.export_overlay import ExportOverlayPlan, ExportTagOverlay, ScopedOverlayRule
 from ...services.service_container import SERVICE_WIRING_ERRORS
 from ...services.staging_tag_aggregation import StagingTagAggregationService
 from ...services.tag_suggestion_service import TagSuggestionService
 from ..message_box import show_critical, show_information, show_warning
+from ..services.image_db_write_service import ImageDBWriteService
 from ..state.dataset_state import DatasetStateManager
 from ..state.staging_state import StagingStateManager
+from ..widgets.caption_batch_edit_bar import CaptionBatchEditBar
 from ..widgets.dataset_export_worker import DatasetExportWorker
 from ..widgets.export_overlay_bar import ExportOverlayBar
 from ..widgets.image_preview import ImagePreviewWidget
 from ..widgets.selected_image_details_widget import SelectedImageDetailsWidget
-from ..widgets.staging_tag_panel import StagingTagPanel
+from ..widgets.staging_tag_panel import DB_SCOPE_FILTERED, DB_SCOPE_SELECTED, StagingTagPanel
 from ..widgets.thumbnail_selector_widget import ThumbnailSelectorWidget
 
 if TYPE_CHECKING:
@@ -60,6 +67,18 @@ if TYPE_CHECKING:
 _SETTINGS_MAIN_SPLITTER = "ExportTab/mainSplitterState"
 _SETTINGS_PREVIEW_SPLITTER = "ExportTab/previewSplitterState"
 _SETTINGS_LAST_OUTPUT_DIR = "export/last_output_dir"
+
+# キャプション一括編集バーが送るモード値 → CaptionEditMode (#1685)。
+_CAPTION_EDIT_MODE_BY_VALUE: dict[str, CaptionEditMode] = {
+    value: value for value, _label in CAPTION_EDIT_MODES
+}
+
+# DB 一括操作の適用先スコープの表示名 (確認ダイアログ・警告文用, #1685)。
+_SCOPE_DISPLAY_NAMES: dict[str, str] = {
+    "all": "ステージング中",
+    DB_SCOPE_FILTERED: "絞り込み結果の",
+    DB_SCOPE_SELECTED: "選択中の",
+}
 
 
 class ExportTabWidget(QWidget):
@@ -186,6 +205,24 @@ class ExportTabWidget(QWidget):
         kohya_row.addWidget(self._kohya_export_button)
         root.addLayout(kohya_row)
 
+        # キャプション一括編集 (#1685)。開閉式バーで、既定は閉じて縦幅を編集領域へ譲る。
+        caption_row = QHBoxLayout()
+        caption_row.setContentsMargins(6, 0, 6, 4)
+        self._caption_batch_toggle = QPushButton("✎ キャプション一括編集…")
+        self._caption_batch_toggle.setObjectName("captionBatchToggleButton")
+        self._caption_batch_toggle.setCheckable(True)
+        self._caption_batch_toggle.setToolTip(
+            "複数画像のキャプションを先頭/末尾追記・置換・未設定への設定で一括編集する"
+        )
+        self._caption_batch_toggle.setEnabled(self._db_manager is not None)
+        caption_row.addWidget(self._caption_batch_toggle)
+        caption_row.addStretch(1)
+        root.addLayout(caption_row)
+        self._caption_batch_bar = CaptionBatchEditBar()
+        self._caption_batch_bar.setVisible(False)
+        self._caption_batch_toggle.toggled.connect(self._caption_batch_bar.setVisible)
+        root.addWidget(self._caption_batch_bar)
+
         # 横 3ペイン: 左 StagingTagPanel / 中 サムネ / 右 縦splitter[プレビュー, 詳細]
         self._main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self._main_splitter.setObjectName("exportMainSplitter")
@@ -242,11 +279,15 @@ class ExportTabWidget(QWidget):
 
         if self._db_manager is not None:
             self._selected_image_details_widget.set_db_manager(self._db_manager)
+        # キャプションをダイアログなしで直接編集・新規追加する欄 (#1685)。
+        self._selected_image_details_widget.enable_inline_caption_editor()
         merged_reader = self._resolve_merged_reader()
         if merged_reader is not None:
             self._selected_image_details_widget.set_merged_reader(merged_reader)
-            # 置換先タグ入力の補完 (Issue #1439)。reader 不在時は補完なしで動作する。
+            # 置換先・一括追加タグ入力の補完 (Issue #1439 / #1685)。reader 不在時は補完なしで動作する。
             self._staging_tag_panel.set_tag_suggestion_service(TagSuggestionService(merged_reader))
+            # 左ペインの翻訳表示 (言語ドロップボックス, #1685)。
+            self._staging_tag_panel.set_merged_reader(merged_reader)
         # refinement リコメンド (#931): RefinementService を注入。ignore 保存先は注入された
         # db_manager の session factory に追従させ、「表示 DB」と「ignore 保存 DB」の乖離を防ぐ
         # (#978)。db_manager 未注入時のみ container のアクティブ DB へフォールバックする。
@@ -278,6 +319,7 @@ class ExportTabWidget(QWidget):
         if merged_reader is not None:
             self._selected_image_details_widget.set_merged_reader(merged_reader)
             self._staging_tag_panel.set_tag_suggestion_service(TagSuggestionService(merged_reader))
+            self._staging_tag_panel.set_merged_reader(merged_reader)
             self._overlay_bar.set_reader(merged_reader)
         self._wire_tag_management_service()
 
@@ -301,7 +343,8 @@ class ExportTabWidget(QWidget):
 
         - 左ペインのタグ絞り込み → 中央サムネ + scope counts
         - ⊘ 出力除外 / ⇄ 置換 (橙=一時) → ExportOverlayBar の overlay
-        - ✎ reject(DB) (青=永続) → 全 staged 画像の DB soft-reject
+        - ✎ reject(DB) / 一括タグ追加 (青=永続) → 適用先スコープの画像へ DB 書き込み (#1685)
+        - キャプション一括編集バー → 適用先スコープの画像のキャプションを DB 更新 (#1685)
         - サムネ選択 (DSM 経由) → ExportOverlayBar のライブプレビュー
         - スコープ切替 → エクスポート対象の全/絞込
         """
@@ -310,6 +353,10 @@ class ExportTabWidget(QWidget):
         panel.overlay_exclude_requested.connect(self._overlay_bar.add_overlay_exclude)
         panel.overlay_replace_requested.connect(self._overlay_bar.add_overlay_replace)
         panel.db_reject_everywhere_requested.connect(self._on_db_reject_everywhere)
+        panel.db_add_tags_requested.connect(self._on_db_add_tags)
+        self._caption_batch_bar.apply_requested.connect(self._on_caption_batch_apply)
+        # 選択中の画像数を適用先コンボの件数表示へ反映する (#1685)。
+        self._dataset_state_manager.selection_changed.connect(self._on_selection_changed)
 
         self._dataset_state_manager.current_image_data_changed.connect(self._on_current_image_data_changed)
         # 選択クリア (絞り込み/ステージング変更で対象外になった場合) も overlay プレビューへ伝える。
@@ -408,7 +455,7 @@ class ExportTabWidget(QWidget):
         self._active_filter_tag = None
         self._filtered_ids = list(image_ids)
         self._render_thumbnails(image_ids)
-        self._overlay_bar.set_scope_counts(len(image_ids), len(image_ids))
+        self._update_scope_counts()
         self._update_available_resolutions(image_ids)
 
     def _update_available_resolutions(self, image_ids: list[int]) -> None:
@@ -498,7 +545,7 @@ class ExportTabWidget(QWidget):
                     self._on_filter_tag_changed(prev_filter)
                 else:
                     self._render_thumbnails(image_ids)
-                    self._overlay_bar.set_scope_counts(len(self._image_ids), len(self._image_ids))
+                    self._update_scope_counts()
                 return
             self.set_image_ids(image_ids)
         elif self.isVisible():
@@ -541,38 +588,174 @@ class ExportTabWidget(QWidget):
             self._active_filter_tag = tag
             self._filtered_ids = self._compute_filtered_ids(tag)
         self._render_thumbnails(self._filtered_ids)
+        self._update_scope_counts()
+
+    def _update_scope_counts(self) -> None:
+        """overlay スコープと DB 一括操作の適用先コンボの件数表示を更新する (#949 / #1685)。"""
         self._overlay_bar.set_scope_counts(len(self._image_ids), len(self._filtered_ids))
+        selected = len(self._selected_staged_ids())
+        self._staging_tag_panel.set_db_scope_counts(len(self._image_ids), len(self._filtered_ids), selected)
+        self._caption_batch_bar.set_scope_counts(len(self._image_ids), len(self._filtered_ids), selected)
+
+    @Slot(list)
+    def _on_selection_changed(self, _selected_ids: list[int]) -> None:
+        """サムネ選択の変化で適用先コンボの「選択中」件数を更新する (#1685)。"""
+        self._update_scope_counts()
+
+    def _selected_staged_ids(self) -> list[int]:
+        """サムネで選択中の画像のうちステージング中のものを staging 順で返す (#1685)。"""
+        selected = set(self._dataset_state_manager.selected_image_ids)
+        if not selected:
+            current = self._dataset_state_manager.current_image_id
+            selected = {current} if current is not None else set()
+        return [image_id for image_id in self._image_ids if image_id in selected]
+
+    def _resolve_scope_ids(self, scope: str) -> list[int]:
+        """DB 一括操作の適用先スコープを画像 ID (staging 順) に解決する (#1685)。
+
+        Args:
+            scope: ``"all"`` (全ステージング) / ``"filtered"`` (絞り込み結果) / ``"selected"`` (選択中)。
+
+        Returns:
+            対象の画像 ID。未知のスコープは全ステージングとして扱う。
+        """
+        if scope == DB_SCOPE_SELECTED:
+            return self._selected_staged_ids()
+        if scope == DB_SCOPE_FILTERED:
+            return list(self._filtered_ids)
+        return list(self._image_ids)
+
+    def _refresh_after_db_mutation(self, image_ids: list[int]) -> None:
+        """DB 一括操作の後に集計・サムネキャッシュ・選択画像を最新化する (#949 / #1685)。
+
+        ``load_tags()`` は内部で絞り込みをリセットし filter_tag_changed(None) を同期 emit して
+        _active_filter_tag を None に上書きするため、再適用前にアクティブタグを退避する (Codex P2)。
+
+        Args:
+            image_ids: 書き込み対象だった画像 ID。
+        """
+        active = self._active_filter_tag
+        self._invalidate_staged_metadata_cache()
+        self._ensure_staged_metadata_cached(self._image_ids)
+        if self._aggregation_service is not None:
+            self._staging_tag_panel.load_tags(self._image_ids)
+        self._dataset_state_manager.refresh_images(image_ids)
+        self._on_filter_tag_changed(active)
 
     @Slot(str)
     def _on_db_reject_everywhere(self, tag: str) -> None:
-        """選択タグを全 staged 画像で DB soft-reject し、集計/サムネを更新する (#949)。
+        """選択タグを適用先スコープの画像で DB soft-reject し、集計/サムネを更新する (#949 / #1685)。
 
-        青=DB 永続操作。取り消し不可のため確認ダイアログを出す。
+        青=DB 永続操作。取り消し不可のため確認ダイアログを出す。適用先は左ペインの
+        「DB 一括操作の適用先」(既定は全ステージング)。
         """
         if self._db_manager is None or not self._image_ids:
             return
+        scope = self._staging_tag_panel.db_target_scope()
+        target_ids = self._resolve_scope_ids(scope)
+        if not target_ids:
+            show_warning(self, "DB reject", "適用先の画像がありません。")
+            return
+        scope_name = _SCOPE_DISPLAY_NAMES.get(scope, "ステージング中")
         reply = QMessageBox.question(
             self,
             "DB reject",
-            f"タグ「{tag}」を staged {len(self._image_ids)} 枚すべてで DB から reject します。\n"
+            f"タグ「{tag}」を{scope_name} {len(target_ids)} 枚すべてで DB から reject します。\n"
             "この操作は取り消せません。続行しますか?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        rejected = self._db_manager.soft_reject_tag_batch(self._image_ids, tag)
-        logger.info(f"DB reject(全 staged): tag={tag!r}, reject={rejected}枚")
-        # load_tags() は内部で絞り込みをリセットし filter_tag_changed(None) を同期 emit して
-        # _active_filter_tag を None に上書きするため、再適用前にアクティブタグを退避する (Codex P2)。
-        active = self._active_filter_tag
-        self._invalidate_staged_metadata_cache()
-        self._ensure_staged_metadata_cached(self._image_ids)
-        # 集計とサムネキャッシュを最新化し、退避した絞り込みを維持して再描画する。
-        if self._aggregation_service is not None:
-            self._staging_tag_panel.load_tags(self._image_ids)
-        self._dataset_state_manager.refresh_images(self._image_ids)
-        self._on_filter_tag_changed(active)
+        rejected = self._db_manager.soft_reject_tag_batch(target_ids, tag)
+        logger.info(f"DB reject: tag={tag!r}, scope={scope}, 対象={len(target_ids)}枚, reject={rejected}枚")
+        self._refresh_after_db_mutation(target_ids)
+
+    @Slot(list, str)
+    def _on_db_add_tags(self, tags: list[str], scope: str) -> None:
+        """入力タグを適用先スコープの画像へ DB 保存で一括追加する (#1685)。
+
+        書き込みは検索・アノテーションタブの一括追加と同じ ``ImageDBWriteService.add_tag_batch``
+        (タグごとに 1 トランザクション、重複はスキップ) を使う。
+
+        Args:
+            tags: 正規化済みのタグ。
+            scope: 適用先スコープ。
+        """
+        if self._db_manager is None or not tags:
+            return
+        target_ids = self._resolve_scope_ids(scope)
+        if not target_ids:
+            show_warning(self, "一括タグ追加", "適用先の画像がありません。")
+            return
+        writer = ImageDBWriteService(self._db_manager)
+        failed = [tag for tag in tags if not writer.add_tag_batch(target_ids, tag)]
+        logger.info(
+            f"一括タグ追加: tags={len(tags)}件, scope={scope}, 対象={len(target_ids)}枚, 失敗={len(failed)}件"
+        )
+        self._refresh_after_db_mutation(target_ids)
+        if failed:
+            show_warning(
+                self,
+                "一括タグ追加",
+                "次のタグを追加できませんでした:\n" + ", ".join(failed),
+            )
+
+    @Slot(str, str, str, str)
+    def _on_caption_batch_apply(self, mode: str, text: str, find: str, scope: str) -> None:
+        """キャプション一括編集を適用先スコープの画像へ DB 保存で適用する (#1685)。
+
+        各画像のエクスポート用キャプション 1 行を書き換え、無い画像には新規作成する
+        (``apply_caption_batch_edit``)。DB 永続のため件数を示して確認する。
+
+        Args:
+            mode: 編集モード (``CaptionEditMode`` の値)。
+            text: 追記・設定する文字列、または置換後の文字列。
+            find: 置換モードの置換前文字列。
+            scope: 適用先スコープ。
+        """
+        if self._db_manager is None:
+            return
+        target_ids = self._resolve_scope_ids(scope)
+        if not target_ids:
+            show_warning(self, "キャプション一括編集", "適用先の画像がありません。")
+            return
+        scope_name = _SCOPE_DISPLAY_NAMES.get(scope, "ステージング中")
+        reply = QMessageBox.question(
+            self,
+            "キャプション一括編集",
+            f"{scope_name} {len(target_ids)} 枚のキャプションを DB に保存して一括編集します。続行しますか?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        # 書き換えの基準は DB の最新値にする (直前の直接編集などを取りこぼさない)。
+        for image_id in target_ids:
+            self._staged_metadata_by_id.pop(image_id, None)
+        self._ensure_staged_metadata_cached(target_ids)
+        captions_by_image = {
+            image_id: list(self._staged_metadata_by_id.get(image_id, {}).get("captions", []))
+            for image_id in target_ids
+        }
+        edit_mode = _CAPTION_EDIT_MODE_BY_VALUE.get(mode)
+        if edit_mode is None:
+            logger.warning(f"未知のキャプション一括編集モードのため中止: {mode!r}")
+            return
+        result = apply_caption_batch_edit(
+            ImageDBWriteService(self._db_manager), captions_by_image, target_ids, edit_mode, text, find
+        )
+        logger.info(
+            f"キャプション一括編集: mode={mode}, 対象={len(target_ids)}枚, 更新={len(result.updated)}, "
+            f"変更なし={len(result.skipped)}, 失敗={len(result.failed)}"
+        )
+        if result.updated:
+            self._refresh_after_db_mutation(result.updated)
+        summary = f"更新: {len(result.updated)} 枚 / 変更なし: {len(result.skipped)} 枚 / 失敗: {len(result.failed)} 枚"
+        if result.failed:
+            show_warning(self, "キャプション一括編集 (一部失敗)", summary)
+        else:
+            show_information(self, "キャプション一括編集", summary)
 
     @Slot(dict)
     def _on_current_image_data_changed(self, image_data: dict[str, Any]) -> None:

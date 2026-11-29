@@ -22,6 +22,7 @@ from ..database.db_manager import ImageDatabaseManager
 from ..database.filter_criteria import ImageFilterCriteria
 from ..filesystem import FileSystemManager
 from ..utils.language_keys import canonical_language_key, translation_for_language
+from .caption_batch_edit import resolve_export_caption
 from .configuration_service import ConfigurationService
 from .export_overlay import ExportOverlayPlan, apply_overlay
 from .search_criteria_processor import SearchCriteriaProcessor
@@ -1249,21 +1250,8 @@ class DatasetExportService:
     @staticmethod
     def _resolve_export_caption(captions: list[dict[str, Any]]) -> dict[str, Any] | None:
         """Resolve adopted captions to the single row used by training export."""
-        adopted = [
-            caption_data
-            for caption_data in captions
-            if caption_data.get("rejected_at") is None and caption_data.get("caption")
-        ]
-        if not adopted:
-            return None
-
-        def sort_key(indexed_caption: tuple[int, dict[str, Any]]) -> tuple[bool, float, int]:
-            index, caption_data = indexed_caption
-            timestamp = caption_data.get("updated_at") or caption_data.get("created_at")
-            timestamp_value = timestamp.timestamp() if isinstance(timestamp, datetime) else 0.0
-            return (bool(caption_data.get("is_edited_manually")), timestamp_value, -index)
-
-        return max(enumerate(adopted), key=sort_key)[1]
+        # 選択規則はキャプション直接編集 (#1685) と共有するため 1 箇所に置く。
+        return resolve_export_caption(captions)
 
     def filter_changed_since(self, image_ids: list[int], since: datetime) -> list[int]:
         """指定日時以降にタグ変更があった image_id に絞り込む (#614)。

@@ -61,6 +61,11 @@ Qt 依存のないビジネスロジックサービス群である。CLI、GUI�
 - **パス**: `src/lorairo/services/staging_tag_aggregation.py`
 - **目的**: ステージング集合内のタグを集計する(Issue #945)。左ペインの `StagingTagPanel`(#947)が結果を利用する
 
+#### CaptionBatchEdit(Qt-free)
+- **パス**: `src/lorairo/services/caption_batch_edit.py`
+- **目的**: エクスポートタブのキャプション直接編集と一括編集(先頭／末尾追記・置換・未設定への設定)を行う(Issue #1685)。エクスポートで使う 1 行の選択規則 `resolve_export_caption` もここに置き、`DatasetExportService` と共有する
+- **補足**: 書き込みは `ImageDBWriteService` の `edit_caption`(既存行の書き換え)と `save_manual_caption`(手動行の新規作成。同じ文章の reject 済み行は復元して採用する)に委譲する
+
 #### TriggerVocab(Qt-free)
 - **パス**: `src/lorairo/services/trigger_vocab.py`
 - **目的**: トリガーワード語彙のユーザー DB 登録と補完を担う(Issue #946)。`ExportOverlayBar`(#948)のトリガー補完リストへ供給する
