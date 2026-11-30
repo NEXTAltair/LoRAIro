@@ -367,11 +367,6 @@ Qt 依存のないビジネスロジックサービス群である。CLI、GUI�
 - **パス**: `src/lorairo/services/sd_scripts_toml.py`、`src/lorairo/services/sd_scripts_arg_table.py`
 - **目的**: sd-scripts 用 TOML(`--dataset_config`、`--config_file`)の書き出しと、引数名・型の対応表を提供する(対応表は `scripts/gen_sd_scripts_arg_table.py` で生成)
 
-#### QualityIssueDetectionService
-- **パス**: `src/lorairo/services/quality_issue_detection_service.py`
-- **クラス**: `QualityIssueDetectionService`
-- **目的**: アノテーション品質の構造的問題を閾値非依存で検出する(Qt-free)
-
 #### TagCloudService
 - **パス**: `src/lorairo/services/tag_cloud_service.py`
 - **クラス**: `TagCloudService`

@@ -134,7 +134,8 @@ class DocValidator:
         # crop_review_targets selects crop children for CLI review (#1633).
         # caption_batch_edit, dataset_version_build_service, project_merge_service,
         # project_transfer_service and search_condition_summary were added without updating this count.
-        expected_business_count = 69
+        # quality_issue_detection_service was removed with the results tab (#1688).
+        expected_business_count = 68
         expected_gui_count = 9
         expected_count = expected_business_count + expected_gui_count
 
