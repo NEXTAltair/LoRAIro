@@ -13,7 +13,7 @@ tags: []
 
 - **廃止**: `品質: best quality (2 scorer)` や `品質: masterpiece (全 scorer 一致)` のような tier 語彙を GUI に表示する仕様(§Export / GUI 節のバッジ仕様)。
 - **維持**: スコア値による大まかな絞り込み。検索フィルタの品質軸は tier 語彙ではなく、**数値スコア(`Score.score` 0–10)の範囲指定**として実装する。`QualityTierFilter.min_tier` のような tier 名指定ではなく、スライダーなどの数値入力をインターフェースとする。
-- **内部ロジックは維持**: `domain/quality_tier.py` のマッピングと、`QualityIssueDetectionService` が参照する tier 判定は引き続き使用する。外部に見せる語彙(`masterpiece` 等)を UI から取り除くにとどめる。
+- **内部ロジックは維持**: `domain/quality_tier.py` のマッピングと tier 判定は引き続き使用する。外部に見せる語彙(`masterpiece` 等)を UI から取り除くにとどめる。
 
 ---
 
