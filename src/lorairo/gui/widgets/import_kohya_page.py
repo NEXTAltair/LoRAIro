@@ -185,6 +185,10 @@ class KohyaImportPage(QWidget):
         layout.addWidget(self.folder_table)
 
         self.unset_trigger_label = QLabel("")
+        # 取り込み後に直す導線 (#1699)
+        self.unset_trigger_label.setToolTip(
+            "取り込み後も、データセットタブで「作業版を作る」→「フォルダを編集…」から直せます"
+        )
         self.unset_trigger_label.setStyleSheet(
             f"background: {theme.WARN_SOFT}; color: {theme.WARN}; border: 1px solid {theme.WARN_BORDER};"
             " border-radius: 4px; padding: 2px 6px;"

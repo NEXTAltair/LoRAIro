@@ -1,4 +1,4 @@
-"""Kohya データセットの版の一覧・詳細・書き出しを背景で行う worker (Issue #1456)。
+"""Kohya データセットの版の一覧・詳細・書き出し・作業版の編集を背景で行う worker (Issue #1456, #1699)。
 
 GUI スレッドで DB の照会やファイルの書き出しを行わないよう、`DatasetRepository` と
 `KohyaDatasetExportService` (どちらも Qt-free) を worker スレッドで呼ぶ。
@@ -242,6 +242,76 @@ class KohyaVersionDiscardWorker(LoRAIroWorkerBase[int]):
         """作業版を削除し、対象 version_id を返す。"""
         self._repository.discard_working_version(self._version_id)
         return self._version_id
+
+    def _should_cancel_completed_result(self) -> bool:
+        return False
+
+
+@dataclass(frozen=True)
+class FolderSettingsChange:
+    """フォルダ 1 つ分の変更後の値 (#1699)。"""
+
+    folder_id: int
+    num_repeats: int
+    trigger_word: str | None
+
+
+class KohyaWorkingVersionCreateWorker(LoRAIroWorkerBase[int]):
+    """確定済みの版から作業版を作る (#1699)。"""
+
+    _OPERATION_TYPE = "kohya_version_create_working"
+
+    def __init__(self, repository: DatasetRepository, dataset_id: int, base_version_id: int) -> None:
+        """Worker を初期化する。
+
+        Args:
+            repository: データセット Repository。
+            dataset_id: 版が属するデータセット ID。
+            base_version_id: 派生元の確定済みの版 ID。
+        """
+        super().__init__()
+        self._repository = repository
+        self._dataset_id = dataset_id
+        self._base_version_id = base_version_id
+
+    def execute(self) -> int:
+        """作業版を作り、その版 ID を返す。
+
+        Raises:
+            ValueError: 同じデータセットに作業版が既にある場合など。
+        """
+        working = self._repository.create_working_version(
+            self._dataset_id, base_version_id=self._base_version_id
+        )
+        return working.id
+
+    def _should_cancel_completed_result(self) -> bool:
+        return False
+
+
+class KohyaFolderSettingsWorker(LoRAIroWorkerBase[int]):
+    """作業版のフォルダの繰り返し回数・トリガーワードを保存する (#1699)。"""
+
+    _OPERATION_TYPE = "kohya_folder_settings"
+
+    def __init__(self, repository: DatasetRepository, changes: list[FolderSettingsChange]) -> None:
+        """Worker を初期化する。
+
+        Args:
+            repository: データセット Repository。
+            changes: 変更のあったフォルダの値。
+        """
+        super().__init__()
+        self._repository = repository
+        self._changes = changes
+
+    def execute(self) -> int:
+        """変更を保存し、保存したフォルダ数を返す。"""
+        for change in self._changes:
+            self._repository.update_working_folder_settings(
+                change.folder_id, change.num_repeats, change.trigger_word
+            )
+        return len(self._changes)
 
     def _should_cancel_completed_result(self) -> bool:
         return False
