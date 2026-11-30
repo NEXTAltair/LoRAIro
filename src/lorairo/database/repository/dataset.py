@@ -259,6 +259,8 @@ class TagCopyResult:
     # 追加 (予定) の行のうち tag_db の既存タグへ紐付いた行数と、tag_db に無かったタグ (Issue #1705)
     tags_with_tag_id: int = 0
     unregistered_tags: tuple[str, ...] = ()
+    # `register_unknown_tags=True` で user DB へ登録した (dry-run では登録する予定の) タグ
+    registered_tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -455,11 +457,11 @@ class DatasetRepository(BaseRepository):
             super().__init__(session_factory)
         self._tag_id_resolver = tag_id_resolver
 
-    def _lookup_tag_ids(self, tags: set[str]) -> TagIdLookup | None:
-        """表記のままのタグを tag_db で照会する (登録はしない)。照会できなければ None。"""
+    def _lookup_tag_ids(self, tags: set[str], *, register: set[str] | None = None) -> TagIdLookup | None:
+        """表記のままのタグを tag_db で照会し、`register` のタグだけ登録する。照会できなければ None。"""
         if self._tag_id_resolver is None or not tags:
             return None
-        lookup = self._tag_id_resolver.lookup(tags)
+        lookup = self._tag_id_resolver.resolve(tags, register=register)
         return lookup if lookup.available else None
 
     def ensure_dataset(self, name: str, description: str | None = None) -> int:
@@ -1242,6 +1244,7 @@ class DatasetRepository(BaseRepository):
         dir_names: list[str] | None = None,
         extension: str = ".txt",
         dry_run: bool = False,
+        register_unknown_tags: bool = False,
     ) -> TagCopyResult:
         """版の学習テキストの要素を、画像直下の `Tag` へ擬似モデル `KOHYA_DATASET` の行として写す。
 
@@ -1250,7 +1253,8 @@ class DatasetRepository(BaseRepository):
         - 対象は選んだフォルダ (`None` なら版の全フォルダ) の、指定した拡張子の学習テキスト。
           同じ画像が対象の複数フォルダにあるときは要素の和集合を写す。
         - 表記は要素のまま (`clean_format` で書き換えない)。`tag_id` は tag_db の既存タグを照会して
-          紐付け、未登録のタグは登録せず空にする (Issue #1705)。`existing=True`, `is_edited_manually=False`。
+          紐付け、未登録のタグは登録せず空にする (Issue #1705)。`register_unknown_tags=True` なら
+          写す要素の未登録タグだけを user DB へ登録して紐付ける。`existing=True`, `is_edited_manually=False`。
         - 追加だけを行う。`KOHYA_DATASET` の同じ行 (soft-reject 済みを含む) が既にあれば飛ばし、
           他のモデルの行には触れない。1 トランザクションで行い、途中で失敗したら何も残さない。
 
@@ -1259,6 +1263,8 @@ class DatasetRepository(BaseRepository):
             dir_names: 対象のフォルダ名。`None` なら版の全フォルダ。
             extension: 写す学習テキストの拡張子 (例: `.txt`)。
             dry_run: True なら件数だけ数えて書き込まない (擬似モデル行も作らない)。
+            register_unknown_tags: True なら写す要素のうち tag_db に無いタグを user DB へ登録する。
+                dry-run では登録せず、登録予定として `registered_tags` に返す。
 
         Returns:
             写した件数。
@@ -1301,8 +1307,16 @@ class DatasetRepository(BaseRepository):
                 for element in elements
                 if (image_id, element) not in existing
             ]
-            lookup = self._lookup_tag_ids({element for _, element in pending})
+            elements = {element for _, element in pending}
+            lookup = self._lookup_tag_ids(
+                elements, register=elements if register_unknown_tags and not dry_run else None
+            )
             tag_ids = lookup.tag_ids if lookup is not None else {}
+            registered = lookup.registered if lookup is not None else ()
+            unregistered = lookup.unregistered if lookup is not None else ()
+            if register_unknown_tags and dry_run:
+                # dry-run では登録しないため、未登録タグ全部を登録予定として返す
+                registered, unregistered = unregistered, ()
             new_tags = [
                 Tag(
                     image_id=image_id,
@@ -1323,7 +1337,8 @@ class DatasetRepository(BaseRepository):
                 tags_skipped=total - len(new_tags),
                 dry_run=dry_run,
                 tags_with_tag_id=sum(1 for tag in new_tags if tag.tag_id is not None),
-                unregistered_tags=lookup.unregistered if lookup is not None else (),
+                unregistered_tags=unregistered,
+                registered_tags=registered,
             )
             if dry_run:
                 session.rollback()

@@ -846,21 +846,17 @@ def copy_tags(
         repository = _build_repository(project)
         try:
             result = repository.copy_learning_texts_to_tags(
-                version_id, dir_names=folder or None, extension=normalized_extension, dry_run=dry_run
+                version_id,
+                dir_names=folder or None,
+                extension=normalized_extension,
+                dry_run=dry_run,
+                register_unknown_tags=register_unknown_tags,
             )
         except LookupError as e:
             raise typer.BadParameter(f"Version or folder not found: {e}") from e
 
-        registered: tuple[str, ...] = ()
+        registered = result.registered_tags
         unregistered = result.unregistered_tags
-        if register_unknown_tags and unregistered:
-            if dry_run:
-                # dry-run では行がまだ無いため、登録予定 = 未登録タグ全部として報告する
-                registered, unregistered = unregistered, ()
-            else:
-                backfill = repository.backfill_kohya_tag_ids(register_tags=unregistered)
-                registered = backfill.registered_tags
-                unregistered = tuple(tag for tag in unregistered if tag not in set(registered))
 
         verb = "Would copy" if dry_run else "Copied"
         if is_json_mode():

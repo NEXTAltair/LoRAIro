@@ -237,3 +237,51 @@ def test_backfill_dry_run_matches_apply_for_same_lookup_key(
     assert (preview.rows_filled, applied.rows_filled) == (3, 3)
     assert applied.registered_tags == preview.registered_tags
     assert applied.unregistered_tags == ()
+
+
+def test_copy_register_unknown_tags_only_touches_copied_rows(
+    session_factory: Callable[[], Session],
+) -> None:
+    """copy の登録は写す要素だけが対象で、既存の tag_id 空の行は変えない (Codex P2)。"""
+    plain = DatasetRepository(session_factory=session_factory)
+    _, old_version = _version(plain, session_factory, "1girl, old tag")
+    plain.copy_learning_texts_to_tags(old_version)
+    backend = _FakeBackend({"1girl": 1})
+    repo = DatasetRepository(
+        session_factory=session_factory, tag_id_resolver=TagIdResolutionService(backend)
+    )
+    image_b = _insert_image(session_factory, "img-b")
+    dataset_id = repo.ensure_dataset("other")
+    version_id = repo.create_version(dataset_id, "v01")
+    repo.add_folder(
+        version_id,
+        FolderSpec(dir_name="5_other", name="other", num_repeats=5, trigger_word=None, position=0),
+        [
+            FolderImageSpec(
+                image_id=image_b,
+                file_stem="b",
+                texts=[
+                    LearningTextSpec(
+                        extension=".txt", raw_text="1girl, new tag", elements=["1girl", "new tag"]
+                    )
+                ],
+            )
+        ],
+    )
+
+    dry = repo.copy_learning_texts_to_tags(version_id, dry_run=True, register_unknown_tags=True)
+    assert (dry.registered_tags, dry.unregistered_tags) == (("new tag",), ())
+    assert "new tag" not in backend.known
+
+    result = repo.copy_learning_texts_to_tags(version_id, register_unknown_tags=True)
+
+    assert result.registered_tags == ("new tag",)
+    assert backend.register_calls[-1] == {"1girl", "new tag"}
+    with session_factory() as session:
+        rows = session.execute(select(Tag.image_id, Tag.tag, Tag.tag_id)).all()
+    by_key = {(row.image_id, row.tag): row.tag_id for row in rows}
+    assert by_key[(image_b, "new tag")] is not None
+    assert by_key[(image_b, "1girl")] == 1
+    # 既存の版の行 (tag_id 空) は copy では変えない
+    old_rows = {tag: tag_id for (image_id, tag), tag_id in by_key.items() if image_id != image_b}
+    assert old_rows == {"1girl": None, "old tag": None}
