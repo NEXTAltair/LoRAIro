@@ -9,15 +9,20 @@
 - 学習テキストは擬似モデル `KOHYA_DATASET` の行としてライブラリの `Tag` へ写す (ADR 0104)。
   取り込みの最後に `sync_kohya_tags_for_dataset` でデータセットごとの最新版の内容へ同期し、
   明示的な操作 (`copy_learning_texts_to_tags`) は追加だけを行う。
+- `Tag.tag` の表記は学習テキストのまま保ち、`tag_id` は tag_db の既存タグを照会して紐付ける
+  (Issue #1705)。未登録タグは登録せず `tag_id` を空のまま残し、利用者が選んだタグだけを
+  `backfill_kohya_tag_ids` で user DB へ登録する。
 """
 
 from __future__ import annotations
 
 import datetime
 import json
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -37,6 +42,9 @@ from ..schema import (
 )
 from .base import BaseRepository
 from .model import ModelRepository
+
+if TYPE_CHECKING:
+    from ...services.tag_id_resolution_service import TagIdLookup, TagIdResolutionService
 
 __all__ = [
     "DatasetConflictError",
@@ -248,6 +256,11 @@ class TagCopyResult:
     tags_added: int
     tags_skipped: int
     dry_run: bool
+    # 追加 (予定) の行のうち tag_db の既存タグへ紐付いた行数と、tag_db に無かったタグ (Issue #1705)
+    tags_with_tag_id: int = 0
+    unregistered_tags: tuple[str, ...] = ()
+    # `register_unknown_tags=True` で user DB へ登録した (dry-run では登録する予定の) タグ
+    registered_tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -257,6 +270,32 @@ class TagSyncResult:
     images: int
     tags_added: int
     tags_removed: int
+    # 追加した行のうち tag_db の既存タグへ紐付いた行数と、tag_db に無かったタグ (Issue #1705)
+    tags_with_tag_id: int = 0
+    unregistered_tags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TagIdBackfillResult:
+    """`KOHYA_DATASET` の `tag_id` が空の行を tag_db で再照会して埋めた結果 (Issue #1705)。
+
+    Attributes:
+        rows: 対象にした `tag_id` が空の行数。
+        tags: 対象の行の、異なるタグ (表記) の数。
+        rows_filled: `tag_id` を埋めた (dry-run では埋める予定の) 行数。
+        registered_tags: user DB へ登録した (dry-run では登録する予定の) タグ。
+        unregistered_tags: tag_db に無く、登録しなかったタグ (dry-run では登録予定を除く)。
+        available: tag_db を照会できたか。False なら何も変えていない。
+        dry_run: 書き込まなかったか。
+    """
+
+    rows: int
+    tags: int
+    rows_filled: int
+    registered_tags: tuple[str, ...]
+    unregistered_tags: tuple[str, ...]
+    available: bool
+    dry_run: bool
 
 
 @dataclass(frozen=True)
@@ -423,6 +462,32 @@ def _image_has_trigger_word(folder_image: DatasetFolderImage, trigger_word: str,
 
 class DatasetRepository(BaseRepository):
     """学習データセットの版・フォルダ・学習テキスト・学習設定を扱う Repository。"""
+
+    def __init__(
+        self,
+        session_factory: Callable[[], Session] | None = None,
+        *,
+        tag_id_resolver: TagIdResolutionService | None = None,
+    ) -> None:
+        """Repository を初期化する。
+
+        Args:
+            session_factory: SQLAlchemy セッションファクトリ。`None` なら既定のもの。
+            tag_id_resolver: `KOHYA_DATASET` 行の `tag_id` を tag_db で照会するもの (Issue #1705)。
+                `None` なら照会せず `tag_id` を空のまま保存する。
+        """
+        if session_factory is None:
+            super().__init__()
+        else:
+            super().__init__(session_factory)
+        self._tag_id_resolver = tag_id_resolver
+
+    def _lookup_tag_ids(self, tags: set[str], *, register: set[str] | None = None) -> TagIdLookup | None:
+        """表記のままのタグを tag_db で照会し、`register` のタグだけ登録する。照会できなければ None。"""
+        if self._tag_id_resolver is None or not tags:
+            return None
+        lookup = self._tag_id_resolver.resolve(tags, register=register)
+        return lookup if lookup.available else None
 
     def ensure_dataset(self, name: str, description: str | None = None) -> int:
         """同名のデータセットがあればその ID を、無ければ作成して ID を返す。
@@ -1267,6 +1332,7 @@ class DatasetRepository(BaseRepository):
         dir_names: list[str] | None = None,
         extension: str = ".txt",
         dry_run: bool = False,
+        register_unknown_tags: bool = False,
     ) -> TagCopyResult:
         """版の学習テキストの要素を、画像直下の `Tag` へ擬似モデル `KOHYA_DATASET` の行として写す。
 
@@ -1274,8 +1340,9 @@ class DatasetRepository(BaseRepository):
 
         - 対象は選んだフォルダ (`None` なら版の全フォルダ) の、指定した拡張子の学習テキスト。
           同じ画像が対象の複数フォルダにあるときは要素の和集合を写す。
-        - 表記は要素のまま (`clean_format` もタグ DB での解決もしない)。`tag_id` は空、
-          `existing=True`, `is_edited_manually=False`。
+        - 表記は要素のまま (`clean_format` で書き換えない)。`tag_id` は tag_db の既存タグを照会して
+          紐付け、未登録のタグは登録せず空にする (Issue #1705)。`register_unknown_tags=True` なら
+          写す要素の未登録タグだけを user DB へ登録して紐付ける。`existing=True`, `is_edited_manually=False`。
         - 追加だけを行う。`KOHYA_DATASET` の同じ行 (soft-reject 済みを含む) が既にあれば飛ばし、
           他のモデルの行には触れない。1 トランザクションで行い、途中で失敗したら何も残さない。
 
@@ -1284,6 +1351,8 @@ class DatasetRepository(BaseRepository):
             dir_names: 対象のフォルダ名。`None` なら版の全フォルダ。
             extension: 写す学習テキストの拡張子 (例: `.txt`)。
             dry_run: True なら件数だけ数えて書き込まない (擬似モデル行も作らない)。
+            register_unknown_tags: True なら写す要素のうち tag_db に無いタグを user DB へ登録する。
+                dry-run では登録せず、登録予定として `registered_tags` に返す。
 
         Returns:
             写した件数。
@@ -1320,19 +1389,33 @@ class DatasetRepository(BaseRepository):
                 ).all()
                 existing.update((row.image_id, row.tag) for row in rows if row.image_id is not None)
 
+            pending = [
+                (image_id, element)
+                for image_id, elements in elements_by_image.items()
+                for element in elements
+                if (image_id, element) not in existing
+            ]
+            elements = {element for _, element in pending}
+            lookup = self._lookup_tag_ids(
+                elements, register=elements if register_unknown_tags and not dry_run else None
+            )
+            tag_ids = lookup.tag_ids if lookup is not None else {}
+            registered = lookup.registered if lookup is not None else ()
+            unregistered = lookup.unregistered if lookup is not None else ()
+            if register_unknown_tags and dry_run:
+                # dry-run では登録しないため、未登録タグ全部を登録予定として返す
+                registered, unregistered = unregistered, ()
             new_tags = [
                 Tag(
                     image_id=image_id,
                     model_id=model_id,
                     tag=element,
-                    tag_id=None,
+                    tag_id=tag_ids.get(element),
                     confidence_score=None,
                     existing=True,
                     is_edited_manually=False,
                 )
-                for image_id, elements in elements_by_image.items()
-                for element in elements
-                if (image_id, element) not in existing
+                for image_id, element in pending
             ]
             total = sum(len(elements) for elements in elements_by_image.values())
             result = TagCopyResult(
@@ -1341,6 +1424,12 @@ class DatasetRepository(BaseRepository):
                 tags_added=len(new_tags),
                 tags_skipped=total - len(new_tags),
                 dry_run=dry_run,
+                # dry-run の登録予定のタグも、実行すれば紐付くので数える
+                tags_with_tag_id=sum(
+                    1 for tag in new_tags if tag.tag_id is not None or (dry_run and tag.tag in registered)
+                ),
+                unregistered_tags=unregistered,
+                registered_tags=registered,
             )
             if dry_run:
                 session.rollback()
@@ -1433,19 +1522,25 @@ class DatasetRepository(BaseRepository):
         remove_ids = [
             tag_id for key, tag_ids in existing.items() if key not in wanted for tag_id in tag_ids
         ]
+        pending = [
+            (image_id, element)
+            for image_id, elements in desired.items()
+            for element in elements
+            if (image_id, element) not in existing
+        ]
+        lookup = self._lookup_tag_ids({element for _, element in pending})
+        tag_ids = lookup.tag_ids if lookup is not None else {}
         new_tags = [
             Tag(
                 image_id=image_id,
                 model_id=model_id,
                 tag=element,
-                tag_id=None,
+                tag_id=tag_ids.get(element),
                 confidence_score=None,
                 existing=True,
                 is_edited_manually=False,
             )
-            for image_id, elements in desired.items()
-            for element in elements
-            if (image_id, element) not in existing
+            for image_id, element in pending
         ]
         for offset in range(0, len(remove_ids), self.BATCH_CHUNK_SIZE):
             chunk = remove_ids[offset : offset + self.BATCH_CHUNK_SIZE]
@@ -1453,13 +1548,112 @@ class DatasetRepository(BaseRepository):
         session.add_all(new_tags)
         session.flush()
         result = TagSyncResult(
-            images=len(image_ids), tags_added=len(new_tags), tags_removed=len(remove_ids)
+            images=len(image_ids),
+            tags_added=len(new_tags),
+            tags_removed=len(remove_ids),
+            tags_with_tag_id=sum(1 for tag in new_tags if tag.tag_id is not None),
+            unregistered_tags=lookup.unregistered if lookup is not None else (),
         )
         logger.debug(
             f"KOHYA_DATASET の Tag を最新版へ同期: dataset_id={dataset_id}, images={result.images}, "
             f"added={result.tags_added}, removed={result.tags_removed}"
         )
         return result
+
+    def backfill_kohya_tag_ids(
+        self,
+        *,
+        register_tags: Collection[str] | None = None,
+        register_all: bool = False,
+        dry_run: bool = False,
+    ) -> TagIdBackfillResult:
+        """`KOHYA_DATASET` の `tag_id` が空の行を tag_db で再照会して埋める (Issue #1705)。
+
+        表記 (`Tag.tag`) は変えない。tag_db に既にあるタグの行は `tag_id` を埋める。tag_db に無いタグは
+        `register_tags` に含まれるものだけを user DB へ登録して埋め、ほかは空のまま残す。
+        照会は `TagIdResolutionService` (アノテーション保存の tag_id 解決と同じ経路) で一括に行う。
+
+        Args:
+            register_tags: 未登録なら user DB へ登録してよいタグ (表記のまま)。`None` なら登録しない。
+            register_all: True なら対象の未登録タグをすべて登録する (`register_tags` より優先)。
+            dry_run: True なら照会だけを行い、登録も書き込みもしない。
+
+        Returns:
+            対象の行数、埋めた行数、登録したタグ、未登録のまま残るタグ。
+        """
+        with self.session_factory() as session:
+            kohya_model_id = session.execute(
+                select(Model.id).where(Model.litellm_model_id == KOHYA_DATASET_LITELLM_ID)
+            ).scalar_one_or_none()
+            rows = (
+                session.execute(
+                    select(Tag.id, Tag.tag).where(Tag.model_id == kohya_model_id, Tag.tag_id.is_(None))
+                ).all()
+                if kohya_model_id is not None
+                else []
+            )
+            tags = {row.tag for row in rows}
+            if self._tag_id_resolver is None or not tags:
+                return TagIdBackfillResult(
+                    rows=len(rows),
+                    tags=len(tags),
+                    rows_filled=0,
+                    registered_tags=(),
+                    unregistered_tags=(),
+                    available=self._tag_id_resolver is not None,
+                    dry_run=dry_run,
+                )
+            requested: set[str] | None = None
+            if register_all:
+                requested = set(tags)
+            elif register_tags is not None:
+                requested = set(register_tags) & tags
+            register = None if dry_run else requested
+            lookup = self._tag_id_resolver.resolve(tags, register=register)
+            if not lookup.available:
+                return TagIdBackfillResult(
+                    rows=len(rows),
+                    tags=len(tags),
+                    rows_filled=0,
+                    registered_tags=(),
+                    unregistered_tags=(),
+                    available=False,
+                    dry_run=dry_run,
+                )
+            if dry_run:
+                # 登録は照会キー単位なので、表記違いで同じキーのタグも登録予定に含める
+                planned = self._tag_id_resolver.same_key_tags(requested or (), lookup.unregistered)
+                registered = tuple(sorted(planned))
+                unregistered = tuple(tag for tag in lookup.unregistered if tag not in planned)
+                rows_filled = sum(1 for row in rows if row.tag in lookup.tag_ids or row.tag in planned)
+                session.rollback()
+            else:
+                registered = lookup.registered
+                unregistered = lookup.unregistered
+                updates = [
+                    {"id": row.id, "tag_id": lookup.tag_ids[row.tag]}
+                    for row in rows
+                    if row.tag in lookup.tag_ids
+                ]
+                rows_filled = len(updates)
+                for offset in range(0, len(updates), self.BATCH_CHUNK_SIZE):
+                    session.execute(update(Tag), updates[offset : offset + self.BATCH_CHUNK_SIZE])
+                session.commit()
+            result = TagIdBackfillResult(
+                rows=len(rows),
+                tags=len(tags),
+                rows_filled=rows_filled,
+                registered_tags=registered,
+                unregistered_tags=unregistered,
+                available=True,
+                dry_run=dry_run,
+            )
+            logger.debug(
+                f"KOHYA_DATASET の tag_id 再照会: rows={result.rows}, filled={result.rows_filled}, "
+                f"registered={len(result.registered_tags)}, unregistered={len(result.unregistered_tags)}, "
+                f"dry_run={dry_run}"
+            )
+            return result
 
     @staticmethod
     def _latest_version_ids(session: Session) -> list[int]:

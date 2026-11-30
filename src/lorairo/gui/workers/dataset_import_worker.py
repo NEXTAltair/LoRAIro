@@ -16,6 +16,7 @@ from ...services.dataset_import_service import (
     FolderOverride,
     apply_folder_overrides,
 )
+from ...services.tag_id_resolution_service import TagIdResolutionService
 from ...utils.log import logger
 from .base import LoRAIroWorkerBase
 
@@ -76,7 +77,11 @@ class DatasetImportWorker(LoRAIroWorkerBase[DatasetImportResult]):
         assert self._db_manager is not None
         self._report_progress(10, "取り込み計画を作成中...")
         # 他の worker と同様、DB マネージャの session_factory を共有し短命セッションで使う
-        repository = DatasetRepository(session_factory=self._db_manager.image_repo.session_factory)
+        # KOHYA_DATASET タグの tag_id は既存タグだけ照会し、未登録タグは登録しない (Issue #1705)
+        repository = DatasetRepository(
+            session_factory=self._db_manager.image_repo.session_factory,
+            tag_id_resolver=TagIdResolutionService(self._db_manager.annotation_repo),
+        )
         service = DatasetImportService(self._db_manager, repository, self._fsm)
 
         # JSON は画像ディレクトリの外にあるため、選択されたものだけを使う。

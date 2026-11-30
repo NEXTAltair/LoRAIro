@@ -855,3 +855,139 @@ def test_cli_kohya_tags_union_latest_versions_of_datasets_sharing_an_image(
     assert _shown_tags(cli_runner, project_dir, ids["a1"]) == _kohya(
         "Trig_A", "(tag:1.2)", "long_sleeves\r\nsecond line", "Smile", "other_trigger"
     )
+
+
+class _FakeTagDb:
+    """照会キー → tag_id の fake tag_db (Issue #1705)。登録したキーには 1000 番台を振る。"""
+
+    def __init__(self, known: dict[str, int]) -> None:
+        self.known = dict(known)
+        self.register_calls: list[set[str] | None] = []
+
+    def resolve_tag_ids(self, normalized_tags: set[str], *, register: object = None) -> object:
+        from lorairo.database.repository.annotation_record import TagIdResolution
+
+        requested = set(register) if isinstance(register, (set, frozenset, list, tuple)) else None
+        self.register_calls.append(requested)
+        found = {tag: self.known[tag] for tag in normalized_tags if tag in self.known}
+        missing = normalized_tags - set(found)
+        registered: dict[str, int] = {}
+        for tag in sorted(missing & (requested or set())):
+            registered[tag] = self.known[tag] = 1000 + len(self.known)
+        return TagIdResolution(
+            tag_ids={**found, **registered},
+            unregistered=frozenset(missing - set(registered)),
+            registered=frozenset(registered),
+            available=True,
+        )
+
+
+@pytest.fixture
+def fake_tag_db(monkeypatch: pytest.MonkeyPatch) -> _FakeTagDb:
+    """CLI の tag_id 照会先を fake tag_db に差し替える。"""
+    from lorairo.cli.commands import dataset as dataset_commands
+    from lorairo.services.tag_id_resolution_service import TagIdResolutionService
+
+    fake = _FakeTagDb({"blue eyes": 7})
+    monkeypatch.setattr(
+        dataset_commands, "TagIdResolutionService", lambda _repo: TagIdResolutionService(fake)
+    )
+    return fake
+
+
+def _kohya_tag_ids(project_dir: Path) -> dict[str, int | None]:
+    with sqlite3.connect(project_dir / "image_database.db") as conn:
+        rows = conn.execute(
+            "SELECT t.tag, t.tag_id FROM tags t JOIN models m ON t.model_id = m.id "
+            "WHERE m.litellm_model_id = '__kohya_dataset__'"
+        ).fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
+def _revoke_all(runner: CliRunner) -> None:
+    revoke = runner.invoke(app, ["--json", "dataset", "revoke-tags", "-p", PROJECT])
+    assert revoke.exit_code == 0, revoke.stdout + revoke.stderr
+
+
+def test_cli_copy_tags_links_known_tag_ids_and_lists_unregistered(
+    cli_runner: CliRunner, project_dir: Path, kohya_root: Path, fake_tag_db: _FakeTagDb
+) -> None:
+    """既定は照会のみ。既存タグだけ tag_id が付き、未登録タグは一覧に出て登録されない (#1705)。"""
+    version_id = _import(cli_runner, kohya_root, "--exclude-dir", "3_skipme")
+    _revoke_all(cli_runner)
+
+    summary = _invoke_copy_tags(cli_runner, version_id, "--folder", "5_b")
+
+    assert _kohya_tag_ids(project_dir) == {"blue eyes": 7, "trig_b": None}
+    assert summary["tags_with_tag_id"] == 1
+    assert summary["unregistered_tags"] == ["trig_b"]
+    assert summary["registered_tags"] == []
+    assert all(call is None for call in fake_tag_db.register_calls)
+
+
+def test_cli_copy_tags_register_unknown_tags_registers_them(
+    cli_runner: CliRunner, project_dir: Path, kohya_root: Path, fake_tag_db: _FakeTagDb
+) -> None:
+    version_id = _import(cli_runner, kohya_root, "--exclude-dir", "3_skipme")
+    _revoke_all(cli_runner)
+
+    summary = _invoke_copy_tags(cli_runner, version_id, "--folder", "5_b", "--register-unknown-tags")
+
+    tag_ids = _kohya_tag_ids(project_dir)
+    assert tag_ids["trig_b"] is not None
+    assert summary["registered_tags"] == ["trig_b"]
+    assert summary["unregistered_tags"] == []
+
+
+def _invoke_resolve(runner: CliRunner, *extra: str) -> dict[str, object]:
+    result = runner.invoke(app, ["--json", "dataset", "resolve-tag-ids", "-p", PROJECT, *extra])
+    assert result.exit_code == 0, result.stdout + result.stderr
+    summary: dict[str, object] = json.loads(result.stdout.strip().splitlines()[-1])
+    return summary
+
+
+def test_cli_resolve_tag_ids_backfills_and_registers_selected(
+    cli_runner: CliRunner, project_dir: Path, kohya_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """既存 DB の tag_id 空の行を再照会し、--register-tag で選んだタグだけ登録する (#1705)。"""
+    # 照会なしで取り込んだ (既存 DB 相当の) 行を作る
+    _import(cli_runner, kohya_root, "--exclude-dir", "3_skipme")
+    assert set(_kohya_tag_ids(project_dir).values()) == {None}
+
+    from lorairo.cli.commands import dataset as dataset_commands
+    from lorairo.services.tag_id_resolution_service import TagIdResolutionService
+
+    fake = _FakeTagDb({"blue eyes": 7})
+    monkeypatch.setattr(
+        dataset_commands, "TagIdResolutionService", lambda _repo: TagIdResolutionService(fake)
+    )
+
+    dry = _invoke_resolve(cli_runner, "--register-tag", "trig_b", "--dry-run")
+    assert dry["dry_run"] is True
+    assert dry["registered_tags"] == ["trig_b"]
+    unregistered = dry["unregistered_tags"]
+    assert isinstance(unregistered, list)
+    assert "Smile" in unregistered
+    assert set(_kohya_tag_ids(project_dir).values()) == {None}
+
+    lookup_only = _invoke_resolve(cli_runner)
+    assert lookup_only["rows_filled"] == 1
+    assert lookup_only["registered_tags"] == []
+    assert _kohya_tag_ids(project_dir)["blue eyes"] == 7
+
+    selected = _invoke_resolve(cli_runner, "--register-tag", "trig_b")
+    tag_ids = _kohya_tag_ids(project_dir)
+    assert selected["registered_tags"] == ["trig_b"]
+    assert tag_ids["trig_b"] is not None
+    assert tag_ids["Smile"] is None
+
+
+def test_cli_resolve_tag_ids_rejects_both_register_options(
+    cli_runner: CliRunner, project_dir: Path
+) -> None:
+    result = cli_runner.invoke(
+        app,
+        ["dataset", "resolve-tag-ids", "-p", PROJECT, "--register-unknown-tags", "--register-tag", "a"],
+    )
+
+    assert result.exit_code != 0

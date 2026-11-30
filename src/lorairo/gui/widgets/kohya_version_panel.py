@@ -44,6 +44,7 @@ from ...database.repository.dataset import (
     DatasetRepository,
     FolderSnapshot,
     TagCopyResult,
+    TagIdBackfillResult,
     TagRevokeResult,
     TrainingConfigSnapshot,
     VersionSummary,
@@ -55,6 +56,7 @@ from ..workers.base import LoRAIroWorkerBase
 from ..workers.kohya_version_workers import (
     FolderSettingsChange,
     KohyaFolderSettingsWorker,
+    KohyaTagIdBackfillWorker,
     KohyaVersionCommitWorker,
     KohyaVersionCopyTagsWorker,
     KohyaVersionDetail,
@@ -68,6 +70,7 @@ from ..workers.kohya_version_workers import (
 from ..workers.manager import WorkerManager
 from ..workers.terminal import CancelReason, WorkerOutcome, WorkerTerminalEvent
 from .kohya_folder_edit_dialog import KohyaFolderEditDialog
+from .unregistered_tags_dialog import UnregisteredTagsDialog
 
 _VERSION_HEADERS = ["データセット", "版", "版 ID", "親の版", "フォルダ", "画像", "作成日", "状態"]
 _FOLDER_HEADERS = ["フォルダ", "繰り返し回数", "画像", "トリガーワード"]
@@ -197,6 +200,13 @@ class KohyaVersionPanel(QWidget):
             "版が未選択のため、プロジェクト全体の Kohya データセット タグを取り消す"
         )
         self.revoke_tags_button.clicked.connect(self._on_revoke_tags_clicked)
+        self.resolve_tag_ids_button = QPushButton("タグ ID を再照会")
+        self.resolve_tag_ids_button.setObjectName("kohyaResolveTagIdsButton")
+        self.resolve_tag_ids_button.setToolTip(
+            "tag_id が空の Kohya データセット タグをタグ DB で照会し直し、"
+            "未登録タグは選んだものだけ登録する"
+        )
+        self.resolve_tag_ids_button.clicked.connect(self._on_resolve_tag_ids_clicked)
         self.create_working_button = QPushButton("作業版を作る")
         self.create_working_button.setObjectName("kohyaCreateWorkingButton")
         self.create_working_button.setToolTip(
@@ -221,6 +231,7 @@ class KohyaVersionPanel(QWidget):
         self.discard_working_button.clicked.connect(self._on_discard_working_clicked)
         buttons.addWidget(self.copy_tags_button)
         buttons.addWidget(self.revoke_tags_button)
+        buttons.addWidget(self.resolve_tag_ids_button)
         buttons.addWidget(self.create_working_button)
         buttons.addWidget(self.edit_folders_button)
         buttons.addWidget(self.commit_working_button)
@@ -473,6 +484,7 @@ class KohyaVersionPanel(QWidget):
         self.revoke_tags_button.setEnabled(
             not self._exporting and (self._detail is not None or not has_selection)
         )
+        self.resolve_tag_ids_button.setEnabled(not self._exporting)
         has_working_in_dataset = selected is not None and any(
             getattr(v, "is_working", False) for v in self._versions if v.dataset_id == selected.dataset_id
         )
@@ -711,7 +723,13 @@ class KohyaVersionPanel(QWidget):
             f"画像数: {result.images}",
             f"追加タグ数: {result.tags_added}",
             f"スキップ数: {result.tags_skipped}",
+            f"タグ DB の既存タグに紐付いたタグ数: {result.tags_with_tag_id}",
         ]
+        if result.unregistered_tags:
+            lines.append(
+                f"タグ DB に無いタグ: {len(result.unregistered_tags)} 種類 "
+                "(「タグ ID を再照会」で選んで登録できます)"
+            )
         logger.info(
             f"学習テキストのタグ反映完了: folders={result.folders}, images={result.images}, "
             f"added={result.tags_added}, skipped={result.tags_skipped}"
@@ -809,6 +827,73 @@ class KohyaVersionPanel(QWidget):
         if result.tags_removed > 0:
             self.tags_mutated.emit()
         show_information(self, "写したタグの取り消し完了", "\n".join(lines))
+
+    @Slot()
+    def _on_resolve_tag_ids_clicked(self) -> None:
+        if self._exporting:
+            return
+        self._start_busy("tag_id が空のタグを照会中...")
+        worker = KohyaTagIdBackfillWorker(self._repository, dry_run=True)
+        self._start_worker(
+            "kohya_tag_id_backfill_preview", worker, self._on_resolve_tag_ids_previewed, "resolve_tag_ids"
+        )
+
+    def _choose_tags_to_register(self, preview: TagIdBackfillResult) -> list[str] | None:
+        """未登録タグから登録するものを選ばせる。キャンセルなら None。"""
+        dialog = UnregisteredTagsDialog(preview, self)
+        if dialog.exec() != UnregisteredTagsDialog.DialogCode.Accepted:
+            return None
+        return dialog.selected_tags()
+
+    def _on_resolve_tag_ids_previewed(self, result: object) -> None:
+        self._end_export()
+        if not isinstance(result, TagIdBackfillResult):
+            return
+        if not result.available:
+            self.status_label.setText("タグ DB を利用できないため、タグ ID を照会できません")
+            show_warning(self, "タグ ID の再照会", "タグ DB を利用できないため、タグ ID を照会できません。")
+            return
+        if result.rows == 0:
+            self.status_label.setText("tag_id が空の Kohya データセット タグはありません")
+            show_information(
+                self, "タグ ID の再照会", "tag_id が空の Kohya データセット タグはありません。"
+            )
+            return
+        selected = self._choose_tags_to_register(result)
+        if selected is None:
+            self.status_label.setText("タグ ID の再照会をキャンセルしました")
+            return
+        self._start_busy("タグ ID を再照会中...")
+        worker = KohyaTagIdBackfillWorker(self._repository, register_tags=selected, dry_run=False)
+        self._start_worker(
+            "kohya_tag_id_backfill_apply", worker, self._on_resolve_tag_ids_finished, "resolve_tag_ids"
+        )
+
+    def _on_resolve_tag_ids_finished(self, result: object) -> None:
+        self._end_export()
+        if not isinstance(result, TagIdBackfillResult):
+            return
+        if not result.available:
+            # 見込みの照会後にタグ DB を使えなくなった場合は何も書いていない
+            self.status_label.setText("タグ DB を利用できないため、タグ ID を照会できませんでした")
+            show_warning(
+                self, "タグ ID の再照会", "タグ DB を利用できないため、タグ ID を照会できませんでした。"
+            )
+            return
+        self.status_label.setText(f"タグ ID の再照会完了: {result.rows_filled} 行に紐付け")
+        lines = [
+            f"対象の行: {result.rows}",
+            f"tag_id を紐付けた行: {result.rows_filled}",
+            f"ユーザータグ DB へ登録したタグ: {len(result.registered_tags)} 種類",
+            f"tag_id 無しのまま残したタグ: {len(result.unregistered_tags)} 種類",
+        ]
+        logger.info(
+            f"KOHYA_DATASET の tag_id 再照会完了: rows={result.rows}, filled={result.rows_filled}, "
+            f"registered={len(result.registered_tags)}, unregistered={len(result.unregistered_tags)}"
+        )
+        if result.rows_filled > 0:
+            self.tags_mutated.emit()
+        show_information(self, "タグ ID の再照会完了", "\n".join(lines))
 
     @Slot()
     def _on_export_clicked(self) -> None:
@@ -922,6 +1007,11 @@ class KohyaVersionPanel(QWidget):
             self._end_export()
             self.status_label.setText("タグの取り消しに失敗しました")
             show_warning(self, "写したタグの取り消しエラー", message)
+            return
+        if task == "resolve_tag_ids":
+            self._end_export()
+            self.status_label.setText("タグ ID の再照会に失敗しました")
+            show_warning(self, "タグ ID の再照会エラー", message)
             return
         if task == "commit_working":
             self._end_export()

@@ -12,6 +12,7 @@ from pathlib import Path
 from ...database.repository.dataset import (
     DatasetRepository,
     TagCopyResult,
+    TagIdBackfillResult,
     TagRevokeResult,
     TrainingConfigSnapshot,
     VersionSnapshot,
@@ -160,6 +161,42 @@ class KohyaVersionCopyTagsWorker(LoRAIroWorkerBase[TagCopyResult]):
             dir_names=self._dir_names,
             extension=self._extension,
             dry_run=self._dry_run,
+        )
+
+    def _should_cancel_completed_result(self) -> bool:
+        if not self._dry_run:
+            return False
+        return super()._should_cancel_completed_result()
+
+
+class KohyaTagIdBackfillWorker(LoRAIroWorkerBase[TagIdBackfillResult]):
+    """`KOHYA_DATASET` の tag_id が空の行を tag_db で再照会して埋める (Issue #1705)。"""
+
+    _OPERATION_TYPE = "kohya_tag_id_backfill"
+
+    def __init__(
+        self,
+        repository: DatasetRepository,
+        *,
+        register_tags: list[str] | None = None,
+        dry_run: bool = False,
+    ) -> None:
+        """Worker を初期化する。
+
+        Args:
+            repository: データセット Repository (tag_id の照会手段を持つもの)。
+            register_tags: 未登録なら user DB へ登録するタグ (表記のまま)。`None` なら登録しない。
+            dry_run: True なら照会だけを行い、登録も書き込みもしない。
+        """
+        super().__init__()
+        self._repository = repository
+        self._register_tags = register_tags
+        self._dry_run = dry_run
+
+    def execute(self) -> TagIdBackfillResult:
+        """再照会 (または dry-run の照会) を実行する。"""
+        return self._repository.backfill_kohya_tag_ids(
+            register_tags=self._register_tags, dry_run=self._dry_run
         )
 
     def _should_cancel_completed_result(self) -> bool:
