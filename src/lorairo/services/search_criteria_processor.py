@@ -7,7 +7,6 @@ SearchCriteriaProcessor - 検索・フィルタリングビジネスロジック
 
 from __future__ import annotations
 
-import re
 import threading
 import weakref
 from collections import OrderedDict
@@ -636,30 +635,3 @@ class SearchCriteriaProcessor:
         except Exception as e:
             logger.opt(exception=True).error(f"アノテーション状態フィルター中にエラー: {e}")
             return images
-
-    def _parse_resolution_value(self, resolution_str: str) -> tuple[int | None, int | None]:
-        """
-        解像度文字列をパースして幅と高さを取得
-
-        Args:
-            resolution_str: 解像度文字列 (例: "1920x1080")
-
-        Returns:
-            tuple: (幅, 高さ) または (None, None)
-        """
-        try:
-            if not resolution_str:
-                return None, None
-
-            # "1920x1080" 形式のパース
-            match = re.match(r"(\d+)x(\d+)", resolution_str)
-            if match:
-                width = int(match.group(1))
-                height = int(match.group(2))
-                return width, height
-
-            return None, None
-
-        except Exception as e:
-            logger.opt(exception=True).error(f"解像度文字列パース中にエラー: {e}")
-            return None, None

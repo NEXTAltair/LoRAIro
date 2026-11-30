@@ -252,20 +252,6 @@ class TestSearchCriteriaProcessor:
         # get_annotated_image_idsは呼ばれない
         mock_db_manager.get_annotated_image_ids.assert_not_called()
 
-    def test_parse_resolution_value_valid(self, processor):
-        """有効な解像度文字列解析テスト"""
-        assert processor._parse_resolution_value("1920x1080") == (1920, 1080)
-        assert processor._parse_resolution_value("512x512") == (512, 512)
-        assert processor._parse_resolution_value("2048x1024") == (2048, 1024)
-
-    def test_parse_resolution_value_invalid(self, processor):
-        """無効な解像度文字列解析テスト"""
-        assert processor._parse_resolution_value("invalid") == (None, None)
-        assert processor._parse_resolution_value("1920x") == (None, None)
-        assert processor._parse_resolution_value("x1080") == (None, None)
-        assert processor._parse_resolution_value("") == (None, None)
-        assert processor._parse_resolution_value(None) == (None, None)
-
     @patch("lorairo.services.search_criteria_processor.logger")
     def test_execute_search_with_filters_error_handling(self, mock_logger, processor, mock_db_manager):
         """検索実行エラーハンドリングテスト"""
@@ -635,18 +621,6 @@ class TestSearchCriteriaProcessorErrorPaths:
         result = processor._filter_by_duplicate_exclusion(broken)
 
         assert result is broken
-        mock_logger.error.assert_called_once()
-
-    @patch("lorairo.services.search_criteria_processor.logger")
-    def test_parse_resolution_value_exception_returns_none_tuple(self, mock_logger, processor) -> None:
-        """_parse_resolution_value で例外が起きた場合、(None, None) を返してエラーログを出す。"""
-        # re.match が例外を投げるようにする
-        mock_logger.opt.return_value = mock_logger
-        with patch("lorairo.services.search_criteria_processor.re") as mock_re:
-            mock_re.match.side_effect = RuntimeError("re error")
-            result = processor._parse_resolution_value("1920x1080")
-
-        assert result == (None, None)
         mock_logger.error.assert_called_once()
 
 
