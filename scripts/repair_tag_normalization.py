@@ -34,7 +34,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from lorairo.database.db_core import ensure_tag_db_initialized
 from lorairo.database.schema import Tag
-from lorairo.utils.config import get_config
 
 app = typer.Typer(help="Repair tags.tag normalization in an existing LoRAIro image database.")
 
