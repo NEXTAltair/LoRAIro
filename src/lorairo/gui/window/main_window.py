@@ -1,5 +1,6 @@
 # src/lorairo/gui/window/main_window.py
 
+import gc
 import os
 import sys
 from collections.abc import Callable
@@ -7,10 +8,12 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import shiboken6
 from PySide6.QtCore import (
     QSettings,
     Qt,
     QThread,
+    QTimer,
     QUrl,
     Signal,
     Slot,
@@ -88,6 +91,29 @@ if TYPE_CHECKING:
 # main() のローカル変数が持つのは起動時のウィンドウだけなので、ここで保持しないと
 # 切替後のウィンドウが GC で破棄される。
 _PROJECT_SWITCH_WINDOWS: list["MainWindow"] = []
+
+# プロジェクト切替で閉じた旧 MainWindow を、GUI スレッドで回収するまで保持する (#1677)。
+# 旧ウィンドウが持つ親なしの WorkerManager / 状態マネージャ / QTimer などは循環参照に残り、
+# 参照を手放したままだと次に GC を走らせたスレッドで ~QObject が実行される。worker スレッドで
+# 実行されると GIL × signalSlotLock のデッドロックになり得る (#1657)。ここで強参照を保持して
+# worker スレッドの GC から到達可能なままにし、C++ 実体の破棄後に GUI スレッドで回収する。
+_RETIRED_WINDOWS: list["MainWindow"] = []
+
+
+def _schedule_retired_window_collection(_destroyed: object = None) -> None:
+    """旧 MainWindow の C++ 実体が破棄されたら、GUI スレッドでの回収を予約する (#1677)。
+
+    destroyed はデストラクタの途中で送出されるため、回収はイベントループへ戻ってから行う。
+    """
+    QTimer.singleShot(0, _collect_retired_windows)
+
+
+def _collect_retired_windows() -> None:
+    """破棄済みの旧 MainWindow の参照を手放し、循環ゴミを GUI スレッドで回収する (#1677)。"""
+    _RETIRED_WINDOWS[:] = [window for window in _RETIRED_WINDOWS if shiboken6.isValid(window)]
+    collected = gc.collect()
+    logger.debug(f"旧 MainWindow の循環ゴミを GUI スレッドで回収: {collected}件")
+
 
 # タグ DB 背景準備の進捗キー (ProgressStateService.show_progress / finish_progress)
 _TAG_DB_WARMUP_PROGRESS_KEY = "tag_db_warmup"
@@ -1608,6 +1634,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         if self in _PROJECT_SWITCH_WINDOWS:
             _PROJECT_SWITCH_WINDOWS.remove(self)
+        # 旧ウィンドウ由来の Qt オブジェクトを worker スレッドの GC に渡さず GUI スレッドで回収する (#1677)
+        _RETIRED_WINDOWS.append(self)
+        self.destroyed.connect(_schedule_retired_window_collection)
         self.close()
         logger.info(f"プロジェクト切替に伴い MainWindow を再生成しました: {get_current_project_root()}")
         return new_window

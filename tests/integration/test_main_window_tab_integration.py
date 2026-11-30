@@ -79,6 +79,36 @@ def test_previous_window_qobjects_are_collected_before_next_window(qapp, monkeyp
         _dispose_main_window(current)
 
 
+def test_project_switch_collects_previous_window_qobjects_on_gui_thread(qapp, monkeypatch):
+    """プロジェクト切替で作り直した後、旧 MainWindow の Qt オブジェクトが循環ゴミに残らない (#1677)
+
+    旧ウィンドウの親を持たない WorkerManager / 状態マネージャなどが循環ゴミに残ると、
+    次に GC を走らせた worker スレッドで ~QObject が実行され、GIL × signalSlotLock の
+    デッドロックになり得る (#1657)。切替経路は GUI スレッドで回収しきる。
+    """
+    from lorairo.gui.window import main_window as main_window_module
+
+    monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.critical", lambda *args: None)
+    monkeypatch.setattr("lorairo.gui.message_box.build_message_box", lambda *a, **k: Mock())
+    # タグ DB の背景準備 (HF Hub 確認を伴う) はこのテストの対象外
+    monkeypatch.setattr(MainWindow, "start_tag_db_warmup", lambda self: None)
+
+    previous = _create_main_window()
+    main_window_module._PROJECT_SWITCH_WINDOWS.append(previous)
+    current = MainWindow._replace_with_project_window(previous)
+    del previous
+    try:
+        # 旧ウィンドウの deleteLater と、その後に予約される GUI スレッドでの回収を処理する
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        for _ in range(3):
+            qapp.processEvents()
+        assert _live_qobjects_in_cyclic_garbage() == []
+    finally:
+        if current in main_window_module._PROJECT_SWITCH_WINDOWS:
+            main_window_module._PROJECT_SWITCH_WINDOWS.remove(current)
+        _dispose_main_window(current)
+
+
 class TestMainWindowTabInitialization:
     """MainWindowタブ初期化テスト"""
 
