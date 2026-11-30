@@ -276,6 +276,29 @@ def test_confirm_is_disabled_until_dataset_rename_resolves_conflict_then_merges(
     assert {name: file_fingerprints(projects[name].root) for name in ("proj_a", "proj_b")} == sources_before
 
 
+def test_stats_are_replaced_without_waiting_for_deferred_delete(
+    qtbot: QtBot, dialog: ProjectMergeDialog
+) -> None:
+    """計画を描き直した直後でも、件数のタイルは新しい 4 枚だけが見える (#1694)。
+
+    古いタイルは deleteLater で消えるため、イベントループが削除を処理するまでダイアログの子に
+    残っていると、`findChild` が古い値 (衝突 1) を返す。
+    """
+    _make_plan(qtbot, dialog)
+    assert _stat_value(dialog, "projectMergeStatConflicts") == "1"
+
+    # イベントを処理せずに描き直す (計画を作り直したときと同じ経路)
+    dialog._render_plan()
+
+    tiles = dialog.findChildren(dialog_module.DsSummaryStat)
+    assert sorted(tile.objectName() for tile in tiles) == [
+        "projectMergeStatConflicts",
+        "projectMergeStatDuplicates",
+        "projectMergeStatImages",
+        "projectMergeStatVersions",
+    ]
+
+
 def test_join_with_version_renames_chains_one_history(
     qtbot: QtBot,
     dialog: ProjectMergeDialog,

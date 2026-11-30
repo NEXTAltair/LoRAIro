@@ -442,6 +442,9 @@ class ProjectMergeDialog(QDialog):
         # DsSummaryStat は表示値を差し替える API を持たないため、計画ごとに作り直す
         for tile in self._stat_tiles:
             self._stats_row.removeWidget(tile)
+            # deleteLater だけでは削除が処理されるまでダイアログの子に残り、findChild が
+            # 古いタイル (古い件数) を返す。親から外して即座に見えなくする (#1694)
+            tile.setParent(None)
             tile.deleteLater()
         stats: list[tuple[str, str, str, ToneLiteral | None]] = [
             ("projectMergeStatImages", "取り込む画像", "—", None),
