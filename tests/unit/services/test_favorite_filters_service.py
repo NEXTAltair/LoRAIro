@@ -9,14 +9,23 @@ import pytest
 from lorairo.services.favorite_filters_service import FavoriteFiltersService
 
 
+@pytest.fixture(autouse=True)
+def _isolate_config_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """保存先 (~/.config/lorairo/favorite_filters.json) をテストごとの tmp_path に分ける。
+
+    サービスは Path.home() 配下に保存するため、置き換えないと実ユーザーの設定を書き換え、
+    並行して走る別プロセスのテストと同じファイルを奪い合って JSON が壊れる (#1678)。
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+
 @pytest.mark.unit
 class TestFavoriteFiltersService:
     """FavoriteFiltersServiceのテストクラス"""
 
     @pytest.fixture
     def service(self) -> FavoriteFiltersService:
-        """FavoriteFiltersServiceインスタンスを提供（テスト用QSettings）"""
-        # テスト用に一時的なQSettings使用
+        """FavoriteFiltersServiceインスタンスを提供（保存先は autouse fixture で tmp_path）"""
         service = FavoriteFiltersService(organization="LoRAIroTest", application="TestApp")
         # テスト開始時にクリア
         service.clear_all_filters()
@@ -32,6 +41,10 @@ class TestFavoriteFiltersService:
             "resolution_filter": "1024x1024",
             "date_filter_enabled": True,
         }
+
+    def test_storage_is_isolated_per_test(self, service: FavoriteFiltersService, tmp_path: Path) -> None:
+        """保存先がテストごとの tmp_path 配下で、実ユーザーの設定と共有されない (#1678)"""
+        assert service._filters_file.is_relative_to(tmp_path)
 
     def test_save_filter_success(
         self, service: FavoriteFiltersService, sample_filter: dict[str, Any]
@@ -273,7 +286,7 @@ class TestFavoriteFiltersServiceEdgeCases:
 
     @pytest.fixture
     def service(self) -> FavoriteFiltersService:
-        """FavoriteFiltersServiceインスタンスを提供（テスト用QSettings）"""
+        """FavoriteFiltersServiceインスタンスを提供（保存先は autouse fixture で tmp_path）"""
         service = FavoriteFiltersService(organization="LoRAIroTest", application="EdgeCaseTest")
         service.clear_all_filters()
         return service
