@@ -19,6 +19,7 @@ from lorairo.cli._output_mode import is_json_mode
 from lorairo.cli.commands.cross_project import build_version as build_version_command
 from lorairo.cli.commands.cross_project import show_version_origins as show_version_origins_command
 from lorairo.database.repository.dataset import DatasetRepository, ImageDatasetUsage
+from lorairo.public_api.exceptions import DatabaseError
 from lorairo.public_api.project import get_project as api_get_project
 from lorairo.services.dataset_import_service import (
     DatasetImportPlan,
@@ -37,6 +38,7 @@ from lorairo.services.dataset_version_diff import (
 )
 from lorairo.services.kohya_dataset_export_service import KohyaDatasetExportService
 from lorairo.services.service_container import get_service_container
+from lorairo.services.tag_id_resolution_service import TagIdResolutionService
 
 app = typer.Typer(help="Kohya-ss training dataset import/export commands")
 
@@ -48,7 +50,11 @@ def _build_repository(project: str) -> DatasetRepository:
     api_get_project(project)
     container = get_service_container()
     container.set_active_project(project)
-    repository = DatasetRepository(session_factory=container.image_repository.session_factory)
+    # KOHYA_DATASET タグの tag_id は既存タグだけ照会し、未登録タグは登録しない (Issue #1705)
+    repository = DatasetRepository(
+        session_factory=container.image_repository.session_factory,
+        tag_id_resolver=TagIdResolutionService(container.db_manager.annotation_repo),
+    )
     return repository
 
 
@@ -811,11 +817,18 @@ def copy_tags(
         False, "--revoke", help="Revoke (delete) KOHYA_DATASET tags instead of copying."
     ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Count tags without writing."),
+    register_unknown_tags: bool = typer.Option(
+        False,
+        "--register-unknown-tags",
+        help="Register copied tags that are not in the tag DB into the user tag DB and link their tag_id.",
+    ),
 ) -> None:
     """Copy learning text elements of a version to the library image tags (ADR 0104).
 
     Elements are copied as written (no tag normalization) as rows of the pseudo model
-    KOHYA_DATASET, so they stay separate from manual and AI tags. When an image is in several
+    KOHYA_DATASET, so they stay separate from manual and AI tags. Elements that exist in the tag
+    DB get its tag_id; the others keep an empty tag_id and are listed as unregistered_tags
+    (Issue #1705). Pass ``--register-unknown-tags`` to register those into the user tag DB. When an image is in several
     selected folders, the union of their elements is copied. Copying again only adds missing
     tags; existing KOHYA_DATASET rows (including rejected ones) and other models' tags are not
     changed. Later edits of learning texts are not followed.
@@ -838,6 +851,17 @@ def copy_tags(
         except LookupError as e:
             raise typer.BadParameter(f"Version or folder not found: {e}") from e
 
+        registered: tuple[str, ...] = ()
+        unregistered = result.unregistered_tags
+        if register_unknown_tags and unregistered:
+            if dry_run:
+                # dry-run では行がまだ無いため、登録予定 = 未登録タグ全部として報告する
+                registered, unregistered = unregistered, ()
+            else:
+                backfill = repository.backfill_kohya_tag_ids(register_tags=unregistered)
+                registered = backfill.registered_tags
+                unregistered = tuple(tag for tag in unregistered if tag not in set(registered))
+
         verb = "Would copy" if dry_run else "Copied"
         if is_json_mode():
             emit_result(
@@ -848,6 +872,9 @@ def copy_tags(
                 images=result.images,
                 tags_added=result.tags_added,
                 tags_skipped=result.tags_skipped,
+                tags_with_tag_id=result.tags_with_tag_id,
+                registered_tags=list(registered),
+                unregistered_tags=list(unregistered),
             )
             return
         console.print(f"{verb} learning texts of version {version_id} to image tags (KOHYA_DATASET)")
@@ -855,6 +882,67 @@ def copy_tags(
         console.print(f"images: {result.images}")
         console.print(f"tags_added: {result.tags_added}")
         console.print(f"tags_skipped: {result.tags_skipped}")
+        console.print(f"tags_with_tag_id: {result.tags_with_tag_id}")
+        _print_tag_list("registered_tags", registered)
+        _print_tag_list("unregistered_tags", unregistered)
+
+
+def _print_tag_list(label: str, tags: tuple[str, ...]) -> None:
+    """タグ一覧を件数と 1 行 1 タグで表示する。"""
+    console.print(f"{label}: {len(tags)}")
+    for tag in tags:
+        console.print(f"  {tag}", markup=False)
+
+
+@app.command("resolve-tag-ids")
+def resolve_tag_ids(
+    project: str = typer.Option(..., "--project", "-p", help=PROJECT_OPTION_HELP),
+    register_unknown_tags: bool = typer.Option(
+        False,
+        "--register-unknown-tags",
+        help="Register all tags not in the tag DB into the user tag DB.",
+    ),
+    register_tag: list[str] | None = typer.Option(
+        None,
+        "--register-tag",
+        help="Register only this tag (as written) if it is not in the tag DB. Repeatable.",
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Look up only; do not register or write."),
+) -> None:
+    """Fill empty tag_id of KOHYA_DATASET tags by looking them up in the tag DB (Issue #1705).
+
+    By default only tags that already exist in the tag DB are linked; the others keep an empty
+    tag_id and are listed as unregistered_tags. Use ``--register-unknown-tags`` (all) or
+    ``--register-tag`` (selected) to register unregistered tags into the user tag DB. Tag text is
+    never rewritten.
+    """
+    with command_boundary():
+        if register_unknown_tags and register_tag:
+            raise typer.BadParameter("Specify either --register-unknown-tags or --register-tag, not both.")
+        repository = _build_repository(project)
+        result = repository.backfill_kohya_tag_ids(
+            register_tags=register_tag or None, register_all=register_unknown_tags, dry_run=dry_run
+        )
+        if not result.available:
+            raise DatabaseError("The tag DB is not available; cannot look up tag_id.")
+        verb = "Would fill" if dry_run else "Filled"
+        if is_json_mode():
+            emit_result(
+                f"{verb} tag_id of {result.rows_filled} of {result.rows} KOHYA_DATASET tag row(s)",
+                dry_run=dry_run,
+                rows=result.rows,
+                tags=result.tags,
+                rows_filled=result.rows_filled,
+                registered_tags=list(result.registered_tags),
+                unregistered_tags=list(result.unregistered_tags),
+            )
+            return
+        console.print(f"{verb} tag_id of KOHYA_DATASET tags in project {project}")
+        console.print(f"rows: {result.rows}")
+        console.print(f"tags: {result.tags}")
+        console.print(f"rows_filled: {result.rows_filled}")
+        _print_tag_list("registered_tags", result.registered_tags)
+        _print_tag_list("unregistered_tags", result.unregistered_tags)
 
 
 @app.command("revoke-tags")

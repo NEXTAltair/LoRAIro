@@ -31,6 +31,7 @@ from lorairo.services.project_transfer_service import (
     SourceProject,
 )
 from lorairo.services.service_container import ServiceContainer, get_service_container
+from lorairo.services.tag_id_resolution_service import TagIdResolutionService
 
 console = make_console()
 
@@ -329,9 +330,11 @@ def build_version(
         image_ids = _parse_ids(None, image_ids_csv)
         container, _ = _activate_target(project)
         session_factory = container.image_repository.session_factory
-        service = DatasetVersionBuildService(
-            session_factory, DatasetRepository(session_factory=session_factory)
+        repository = DatasetRepository(
+            session_factory=session_factory,
+            tag_id_resolver=TagIdResolutionService(container.db_manager.annotation_repo),
         )
+        service = DatasetVersionBuildService(session_factory, repository)
         request = BuildVersionRequest(
             dataset_name=dataset,
             version_name=version,

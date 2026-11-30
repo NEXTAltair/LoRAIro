@@ -315,6 +315,11 @@ Qt 依存のないビジネスロジックサービス群である。CLI、GUI�
 - **目的**: Kohya-ss 形式の学習データセットを版・フォルダ・学習テキストとして取り込む(Qt-free)。画像は登録のみ行い、画像直下の `Tag` には書き込まない。永続化は `DatasetRepository`(`src/lorairo/database/repository/dataset.py`)が担う。CLI は `lorairo-cli dataset import / export / show / diff / copy-tags / usage` を提供する(`copy-tags` は学習テキストをライブラリの `Tag` へ写す。ADR 0104)
 - **親フォルダの取り込み**: `dataset import` に版を複数含む親フォルダを渡すと、深さ 4 までの配下から `<数字>_<名前>` フォルダを持つディレクトリを版の候補として探し、版ごとの計画を名前順で表示する(既定の除外フォルダには潜らず、アーカイブは展開しない)。最新版は自動で決めない。`--order` で取り込む版と順番(古い順)を指定し、各版の親の版は 1 つ前の版になる。`--confirm` が無ければ書き込まない(Issue #1648)
 
+#### TagIdResolutionService
+- **パス**: `src/lorairo/services/tag_id_resolution_service.py`
+- **クラス**: `TagIdResolutionService`、`TagIdLookup`(関数: `tag_lookup_key()`)
+- **目的**: 表記を書き換えずに保存するタグ(`KOHYA_DATASET`)へ、タグ DB の既存タグの `tag_id` を一括照会で紐付ける(Qt-free)。照会のみ(未登録タグの一覧を返す)と、呼び出し元が選んだ未登録タグだけの user DB 登録の 2 段を持ち、照会は `AnnotationRepository.resolve_tag_ids()`(`batch_resolve_tag_ids()` と同じ経路)に委ねる。`tag_id` が空の行の再照会は `DatasetRepository.backfill_kohya_tag_ids`、CLI は `lorairo-cli dataset resolve-tag-ids`(ADR 0104 §3、Issue #1705)
+
 #### KohyaDatasetExportService
 - **パス**: `src/lorairo/services/kohya_dataset_export_service.py`
 - **クラス**: `KohyaDatasetExportService`

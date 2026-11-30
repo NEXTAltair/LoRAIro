@@ -50,6 +50,7 @@ from ...services.dataset_version_build_service import DatasetVersionBuildService
 from ...services.model_selection_service import ModelSelectionService
 from ...services.refinement_service import RefinementService
 from ...services.service_container import SERVICE_WIRING_ERRORS, ServiceContainer
+from ...services.tag_id_resolution_service import TagIdResolutionService
 from ...services.tag_suggestion_service import TagSuggestionService
 from ...utils.log import logger
 from ..designer.SearchTab_ui import Ui_SearchTab
@@ -1003,9 +1004,11 @@ class SearchTabWidget(QWidget, Ui_SearchTab):
             self.status_message.emit("版に入れる画像を選んでください")
             return None
         session_factory = self._db_manager.image_repo.session_factory
-        service = DatasetVersionBuildService(
-            session_factory, DatasetRepository(session_factory=session_factory)
+        repository = DatasetRepository(
+            session_factory=session_factory,
+            tag_id_resolver=TagIdResolutionService(self._db_manager.annotation_repo),
         )
+        service = DatasetVersionBuildService(session_factory, repository)
         dialog = DatasetVersionBuildDialog(service, image_ids, parent=self)
         dialog.version_built.connect(self._on_version_built)
         return dialog

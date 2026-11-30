@@ -18,6 +18,7 @@ from PySide6.QtCore import Signal, Slot
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from ...database.repository.dataset import DatasetRepository
+from ...services.tag_id_resolution_service import TagIdResolutionService
 from ...utils.log import logger
 from ..widgets.ds_button import DsButton
 from ..widgets.kohya_version_panel import KohyaVersionPanel
@@ -83,7 +84,10 @@ class DatasetTabWidget(QWidget):
             root.addStretch(1)
             return
 
-        repository = DatasetRepository(session_factory=self._db_manager.image_repo.session_factory)
+        repository = DatasetRepository(
+            session_factory=self._db_manager.image_repo.session_factory,
+            tag_id_resolver=TagIdResolutionService(self._db_manager.annotation_repo),
+        )
         panel = KohyaVersionPanel(repository, self)
         panel.tags_mutated.connect(self.tags_mutated)
         panel.busy_changed.connect(self._on_busy_changed)

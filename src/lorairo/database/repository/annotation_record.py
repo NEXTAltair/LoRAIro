@@ -42,7 +42,7 @@ from __future__ import annotations
 import datetime
 import threading
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
@@ -141,6 +141,26 @@ class AnnotationSaveItem:
     annotations: AnnotationsDict
     skip_existence_check: bool = False
     tag_id_cache: dict[str, int | None] | None = None
+
+
+@dataclass(frozen=True)
+class TagIdResolution:
+    """外部 tag_db での tag_id 一括照会 (と指定タグの登録) の結果 (Issue #1705)。
+
+    キーはすべて照会キー (`TagCleaner.clean_format().strip()` 済み文字列)。
+
+    Attributes:
+        tag_ids: 解決できた照会キー → tag_id (既存タグと、この呼び出しで登録したタグ)。
+        unregistered: tag_db に無く、登録もしなかった (または登録に失敗した) 照会キー。
+        registered: この呼び出しで user DB へ新規登録した照会キー。
+        available: tag_db を照会できたか。False なら `tag_ids` / `unregistered` は空で、
+            未登録かどうかは分からない。
+    """
+
+    tag_ids: dict[str, int]
+    unregistered: frozenset[str]
+    registered: frozenset[str]
+    available: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -1451,29 +1471,36 @@ class AnnotationRepository(BaseRepository):
             logger.error("Retry search failed ({})", type(retry_error).__name__)
         return None
 
-    def batch_resolve_tag_ids(self, normalized_tags: set[str]) -> dict[str, int | None]:
-        """正規化済みタグ文字列の集合に対して外部タグDBのtag_idを一括解決する。
+    def resolve_tag_ids(
+        self, normalized_tags: set[str], *, register: Collection[str] | None = None
+    ) -> TagIdResolution:
+        """照会キーの集合を外部 tag_db で一括照会し、指定したキーだけ user DB へ登録する (Issue #1705)。
 
-        search_tags_bulk()で一括検索し、見つからなかったタグのみ個別登録する。
-        deprecated=Trueのタグは除外し、現行の単発検索(include_deprecated=False)と同等の動作を保証する。
+        照会は `search_tags_bulk()` 1 回で行い (N+1 にしない)、deprecated のタグは見つからなかった
+        ものとして扱う (現行の単発検索 include_deprecated=False と同等)。`register` に含まれ、
+        tag_db に見つからなかったキーだけを登録する。`register=None` なら照会のみで、未登録の
+        キーは `unregistered` に返す。
 
         Args:
-            normalized_tags: TagCleaner.clean_format().strip()で正規化済みのタグ文字列セット。
+            normalized_tags: `TagCleaner.clean_format().strip()` 済みの照会キーの集合。
+            register: 見つからなかった場合に user DB へ登録してよい照会キー。`None` なら登録しない。
 
         Returns:
-            正規化済みタグ文字列→tag_id(またはNone)のマッピング辞書。
-
+            解決済み tag_id、未登録のキー、登録したキー、照会できたか。
         """
         if not normalized_tags:
-            return {}
+            return TagIdResolution(
+                tag_ids={}, unregistered=frozenset(), registered=frozenset(), available=True
+            )
 
-        # MergedTagReaderが利用不可の場合は全てNone
+        unavailable = TagIdResolution(
+            tag_ids={}, unregistered=frozenset(), registered=frozenset(), available=False
+        )
         merged_reader = self._get_merged_reader()
         if merged_reader is None:
             logger.debug("MergedTagReader unavailable, skipping batch tag resolution")
-            return dict.fromkeys(normalized_tags)
+            return unavailable
 
-        # 一括検索
         try:
             bulk_results = merged_reader.search_tags_bulk(
                 list(normalized_tags),
@@ -1485,21 +1512,50 @@ class AnnotationRepository(BaseRepository):
             if should_propagate_sqlite_interrupt(e):
                 raise  # キャンセルによる SQL 中断で個別登録へフォールバックしない (#1621)
             logger.error("search_tags_bulk failed ({})", type(e).__name__)
-            return dict.fromkeys(normalized_tags)
+            return unavailable
 
         # deprecated除外フィルタ適用（現行 include_deprecated=False と同等）
-        result: dict[str, int | None] = {}
+        found: dict[str, int] = {}
         for tag_str, row in bulk_results.items():
             if row.get("deprecated", False):
                 logger.debug("Excluding deprecated tag from bulk result (length={})", len(tag_str))
                 continue
-            result[tag_str] = row["tag_id"]
+            found[tag_str] = row["tag_id"]
 
-        # 見つからなかったタグを個別登録
-        missing_tags = normalized_tags - set(result.keys())
-        if missing_tags:
-            self._register_missing_tags(missing_tags, result)
+        missing = normalized_tags - set(found)
+        to_register = missing & set(register) if register is not None else set()
+        registered_ids: dict[str, int | None] = {}
+        if to_register:
+            self._register_missing_tags(to_register, registered_ids)
+        registered = {tag: tag_id for tag, tag_id in registered_ids.items() if tag_id is not None}
+        return TagIdResolution(
+            tag_ids={**found, **registered},
+            unregistered=frozenset(missing - set(registered)),
+            registered=frozenset(registered),
+            available=True,
+        )
 
+    def batch_resolve_tag_ids(self, normalized_tags: set[str]) -> dict[str, int | None]:
+        """正規化済みタグ文字列の集合に対して外部タグDBのtag_idを一括解決する。
+
+        `resolve_tag_ids()` で一括照会し、見つからなかったタグはすべて登録する (アノテーション
+        保存・画像登録の既存挙動)。
+
+        Args:
+            normalized_tags: TagCleaner.clean_format().strip()で正規化済みのタグ文字列セット。
+
+        Returns:
+            正規化済みタグ文字列→tag_id(またはNone)のマッピング辞書。
+
+        """
+        if not normalized_tags:
+            return {}
+
+        resolution = self.resolve_tag_ids(normalized_tags, register=normalized_tags)
+        if not resolution.available:
+            return dict.fromkeys(normalized_tags)
+
+        result: dict[str, int | None] = {tag: resolution.tag_ids.get(tag) for tag in normalized_tags}
         logger.info(
             f"Batch tag resolution complete: {len(result)} tags resolved, "
             f"{sum(1 for v in result.values() if v is not None)} with tag_id",
