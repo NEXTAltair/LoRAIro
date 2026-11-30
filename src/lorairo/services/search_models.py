@@ -167,18 +167,6 @@ class SearchConditions:
 
 
 @dataclass
-class FilterConditions:
-    """フィルター条件データクラス(検索条件から抽出)"""
-
-    resolution: tuple[int, int] | None = None
-    aspect_ratio: str | None = None
-    date_range: tuple[datetime, datetime] | None = None
-    only_untagged: bool = False
-    only_uncaptioned: bool = False
-    exclude_duplicates: bool = False
-
-
-@dataclass
 class ValidationResult:
     """アノテーション設定検証結果(拡張版)"""
 
