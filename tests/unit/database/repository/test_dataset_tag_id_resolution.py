@@ -215,3 +215,25 @@ def test_backfill_dry_run_does_not_register_or_write(
     assert result.rows_filled == 2
     assert backend.register_calls == [None]
     assert "Kariginu" not in backend.known
+
+
+def test_backfill_dry_run_matches_apply_for_same_lookup_key(
+    session_factory: Callable[[], Session],
+) -> None:
+    """表記違いで照会キーが同じタグは、dry-run の見込みと実行結果が一致する (Codex P2)。"""
+    plain = DatasetRepository(session_factory=session_factory)
+    _, version_id = _version(plain, session_factory, "my_trigger, my trigger, 1girl")
+    plain.copy_learning_texts_to_tags(version_id)
+    repo = DatasetRepository(
+        session_factory=session_factory,
+        tag_id_resolver=TagIdResolutionService(_FakeBackend({"1girl": 1})),
+    )
+
+    preview = repo.backfill_kohya_tag_ids(register_tags=["my_trigger"], dry_run=True)
+    applied = repo.backfill_kohya_tag_ids(register_tags=["my_trigger"])
+
+    assert preview.registered_tags == ("my trigger", "my_trigger")
+    assert preview.unregistered_tags == ()
+    assert (preview.rows_filled, applied.rows_filled) == (3, 3)
+    assert applied.registered_tags == preview.registered_tags
+    assert applied.unregistered_tags == ()

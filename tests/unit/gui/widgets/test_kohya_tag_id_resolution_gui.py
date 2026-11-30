@@ -194,3 +194,45 @@ def test_unregistered_tags_dialog_returns_checked_tags(qtbot: QtBot) -> None:
     assert dialog.selected_tags() == ["my trigger"]
     dialog._set_all(Qt.CheckState.Checked)
     assert dialog.selected_tags() == ["Kari", "my trigger"]
+
+
+def test_resolve_tag_ids_apply_unavailable_warns_instead_of_success(
+    qtbot: QtBot, session_factory: Callable[[], Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """見込みの照会後にタグ DB を使えなくなったら、完了ではなく警告を出す (Codex P2)。"""
+    _seed_untagged_rows(session_factory)
+    repo = DatasetRepository(
+        session_factory=session_factory,
+        tag_id_resolver=TagIdResolutionService(_FakeBackend({"smile": 5})),
+    )
+    original = DatasetRepository.backfill_kohya_tag_ids
+
+    def flaky(self: DatasetRepository, **kwargs: object) -> TagIdBackfillResult:
+        result = original(self, **kwargs)
+        if kwargs.get("dry_run"):
+            return result
+        return TagIdBackfillResult(
+            rows=result.rows,
+            tags=result.tags,
+            rows_filled=0,
+            registered_tags=(),
+            unregistered_tags=(),
+            available=False,
+            dry_run=False,
+        )
+
+    monkeypatch.setattr(DatasetRepository, "backfill_kohya_tag_ids", flaky)
+    monkeypatch.setattr(KohyaVersionPanel, "_choose_tags_to_register", lambda _self, _preview: ["Kari"])
+    warnings: list[str] = []
+    infos: list[str] = []
+    monkeypatch.setattr(panel_module, "show_warning", lambda _p, _t, text, *a: warnings.append(text))
+    monkeypatch.setattr(panel_module, "show_information", lambda _p, _t, text, *a: infos.append(text))
+    panel = KohyaVersionPanel(repo)
+    qtbot.addWidget(panel)
+    qtbot.waitUntil(lambda: panel.version_table.rowCount() > 0, timeout=_TIMEOUT_MS)
+
+    panel.resolve_tag_ids_button.click()
+    qtbot.waitUntil(lambda: bool(warnings), timeout=_TIMEOUT_MS)
+
+    assert "タグ DB を利用できない" in warnings[0]
+    assert infos == []

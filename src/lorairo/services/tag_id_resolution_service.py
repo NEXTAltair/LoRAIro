@@ -80,6 +80,23 @@ class TagIdResolutionService:
         """
         return self.resolve(tags)
 
+    @staticmethod
+    def same_key_tags(selected: Iterable[str], candidates: Iterable[str]) -> set[str]:
+        """`candidates` のうち、`selected` のいずれかと照会キーが同じタグを返す。
+
+        `resolve(register=selected)` は照会キー単位で登録するため、表記違いで同じキーのタグも
+        一緒に紐付く。dry-run の見込みをこれと揃えるために使う。
+
+        Args:
+            selected: 登録を選んだタグ (表記のまま)。
+            candidates: 判定するタグ (表記のまま)。
+
+        Returns:
+            選んだタグと照会キーが同じ `candidates` のタグ。
+        """
+        keys = {key for tag in selected if (key := tag_lookup_key(tag))}
+        return {tag for tag in candidates if tag_lookup_key(tag) in keys}
+
     def resolve(self, tags: Iterable[str], *, register: Collection[str] | None = None) -> TagIdLookup:
         """一括照会し、`register` に含まれる未登録タグだけを user DB へ登録する。
 

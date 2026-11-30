@@ -764,6 +764,13 @@ class KohyaVersionPanel(QWidget):
         self._end_export()
         if not isinstance(result, TagIdBackfillResult):
             return
+        if not result.available:
+            # 見込みの照会後にタグ DB を使えなくなった場合は何も書いていない
+            self.status_label.setText("タグ DB を利用できないため、タグ ID を照会できませんでした")
+            show_warning(
+                self, "タグ ID の再照会", "タグ DB を利用できないため、タグ ID を照会できませんでした。"
+            )
+            return
         self.status_label.setText(f"タグ ID の再照会完了: {result.rows_filled} 行に紐付け")
         lines = [
             f"対象の行: {result.rows}",

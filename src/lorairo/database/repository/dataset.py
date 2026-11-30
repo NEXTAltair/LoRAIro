@@ -1515,7 +1515,8 @@ class DatasetRepository(BaseRepository):
                     dry_run=dry_run,
                 )
             if dry_run:
-                planned = (requested or set()) & set(lookup.unregistered)
+                # 登録は照会キー単位なので、表記違いで同じキーのタグも登録予定に含める
+                planned = self._tag_id_resolver.same_key_tags(requested or (), lookup.unregistered)
                 registered = tuple(sorted(planned))
                 unregistered = tuple(tag for tag in lookup.unregistered if tag not in planned)
                 rows_filled = sum(1 for row in rows if row.tag in lookup.tag_ids or row.tag in planned)
