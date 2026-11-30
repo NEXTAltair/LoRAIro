@@ -1560,7 +1560,7 @@ Structured error payload emitted as kind=error by the CLI boundary.
 
 ### `images search`
 
-Search images by JSON query. Returns image_ids for use with export create or tags commands.
+Search images by JSON query. Returns image_ids for use with export create or tags commands. R/X/XXX images are included by default like the GUI search; pass "include_nsfw": false to exclude them.
 
 - Read only: `true`
 - Strict read only: `true` (root `--read-only`; see [contract](cli-read-only.md))
@@ -1597,7 +1597,7 @@ JSON body schema passed via --query or --query-file.
 - `score_max`: `float?` (optional, default `None`)
 - `only_unrated`: `bool` (optional, default `False`)
 - `missing_model`: `str?` (optional, default `None`)
-- `include_nsfw`: `bool` (optional, default `False`)
+- `include_nsfw`: `bool` (optional, default `True`) - Include R/X/XXX rated and nsfw/explicit tagged images (default true, same as the GUI search, #1702). Pass false to exclude them.
 - `width_min`: `int>=1?` (optional, default `None`) - Minimum original image width in px (Issue #1216).
 - `width_max`: `int>=1?` (optional, default `None`) - Maximum original image width in px.
 - `height_min`: `int>=1?` (optional, default `None`) - Minimum original image height in px.
