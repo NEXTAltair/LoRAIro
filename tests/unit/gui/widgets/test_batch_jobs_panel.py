@@ -170,18 +170,15 @@ def test_sync_job_cancel_failure_does_not_emit_status(
 
 
 @pytest.mark.gui
-def test_dataset_import_cancel_shows_unsupported_notice(
-    tab: BatchJobsPanel, worker_service: MagicMock
+def test_dataset_import_cancel_emits_canceling_status(
+    tab: BatchJobsPanel, worker_service: MagicMock, qtbot
 ) -> None:
-    """#1564: dataset_import_* ジョブで cancel_job が False の場合は途中キャンセル非対応を通知する。"""
-    worker_service.cancel_job.return_value = False
-    received: list[tuple[str, int]] = []
-    tab.status_message_requested.connect(lambda msg, t: received.append((msg, t)))
-    tab.provider_batch_job_widget.sync_job_cancel_requested.emit("dataset_import_42")
+    """#1700: 取り込みジョブも他の同期ジョブと同じく中止を要求し、要求中を知らせる。"""
+    worker_service.cancel_job.return_value = True
+    with qtbot.waitSignal(tab.status_message_requested, timeout=1000) as blocker:
+        tab.provider_batch_job_widget.sync_job_cancel_requested.emit("dataset_import_42")
     worker_service.cancel_job.assert_called_once_with("dataset_import_42")
-    assert received == [
-        ("データセット取込ジョブの途中キャンセルには対応していません（完了まで継続します）", 5000)
-    ]
+    assert "dataset_import_42" in blocker.args[0]
 
 
 @pytest.mark.gui

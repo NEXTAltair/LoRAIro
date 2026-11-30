@@ -12,6 +12,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -632,7 +633,12 @@ class DatasetImportService:
         logger.info(f"版の取り込み完了: {len(results)}版")
         return results
 
-    def import_directory(self, root: Path, plan: DatasetImportPlan) -> DatasetImportResult:
+    def import_directory(
+        self,
+        root: Path,
+        plan: DatasetImportPlan,
+        check_cancel: Callable[[], None] | None = None,
+    ) -> DatasetImportResult:
         """計画に従ってディレクトリを取り込み、新しい版を作る。
 
         書き込み前に計画の検証と設定 json の正規化を済ませ、版の作成で衝突した場合は
@@ -640,9 +646,15 @@ class DatasetImportService:
         (`is_working=True`) にしておき、書き終えてから確定する。途中で失敗したら、この取り込みで
         作った版・フォルダ・設定 json を削除する (登録した画像は残す)。
 
+        中止 (`check_cancel` が例外を投げる) も失敗と同じに扱い、作りかけの版を削除する。
+        版は全フォルダがそろって初めて学習データとして意味を持つため、途中までの版は残さない
+        (#1700)。登録済みの画像は残すので、同じ版名で取り込み直すと重複として再利用される。
+
         Args:
             root: Kohya 形式のルートディレクトリ。
             plan: 確認済みの取り込み計画。
+            check_cancel: 中止の確認に使う関数。中止が要求されていれば例外を投げる。
+                画像ごとと版の確定前に呼ぶ。`None` なら中止しない。
 
         Returns:
             取り込み結果。
@@ -683,6 +695,8 @@ class DatasetImportService:
             for position, (folder_plan, scanned) in enumerate(targets):
                 images: list[FolderImageSpec] = []
                 for scanned_image in scanned.images:
+                    if check_cancel is not None:
+                        check_cancel()
                     registered = self._db_manager.register_original_image(scanned_image.path, self._fsm)
                     if registered is None:
                         skipped_images += 1
@@ -719,6 +733,9 @@ class DatasetImportService:
                     )
                 )
 
+            # 確定と同期の後は中止できないため、確定の直前が最後の中止点
+            if check_cancel is not None:
+                check_cancel()
             # 取り込んだ .txt を通常タグにも載せる。データセットごとの最新版の内容へ差分同期する (ADR 0104)。
             # 同期は確定済みの版だけを見るので、中身を書き終えたここで版を確定してから行う
             self._repository.finalize_imported_version(version_id)
@@ -763,4 +780,6 @@ class DatasetImportService:
                 f"取り込みの途中で失敗した版を削除できませんでした: version_id={version_id}"
             )
         else:
-            logger.warning(f"取り込みが失敗したため、作りかけの版を削除しました: version_id={version_id}")
+            logger.warning(
+                f"取り込みが失敗または中止されたため、作りかけの版を削除しました: version_id={version_id}"
+            )

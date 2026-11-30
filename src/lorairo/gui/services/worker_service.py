@@ -92,6 +92,7 @@ class WorkerService(QObject):
 
     dataset_import_finished = Signal(object)  # DatasetImportResult
     dataset_import_error = Signal(str)  # error_message
+    dataset_import_canceled = Signal(str)  # worker_id (#1700)
 
     model_install_started = Signal(str)  # worker_id (Issue #754)
     model_install_finished = Signal(object)  # ModelInstallResult
@@ -904,6 +905,29 @@ class WorkerService(QObject):
         self._worker_operations.pop(worker_id, None)
         raise RuntimeError(f"ワーカー開始失敗: {worker_id}")
 
+    def cancel_dataset_import(self, worker_id: str) -> bool:
+        """実行中の学習データセット取り込みへ協調キャンセルを要求する (#1700)。
+
+        取り込みは版を作業中のまま複数トランザクションで書くため、強制終了すると作りかけの版が
+        残って同じ版名で取り込み直せなくなる。そのため ``request_cancel_worker`` で中止を要求し、
+        worker が画像の間で止まったところで service が作りかけの版を削除する (登録済みの画像は残す)。
+        版を確定した後に届いた中止は無視され、取り込みは完了として終わる。
+
+        Args:
+            worker_id: キャンセル対象の取り込みワーカーID。
+
+        Returns:
+            要求を受け付けたら True。ワーカーが見つからなければ False。
+        """
+        requested = self.worker_manager.request_cancel_worker(worker_id)
+        if not requested:
+            return False
+        entry = self.job_ledger.get(worker_id)
+        if entry is not None and not entry.status.is_terminal:
+            self.job_ledger.update(worker_id, status=JobStatus.CANCELING)
+            self.job_ledger_changed.emit()
+        return True
+
     def cancel_batch_import(self, worker_id: str) -> None:
         """バッチインポートワーカーをキャンセルする。
 
@@ -945,10 +969,7 @@ class WorkerService(QObject):
             キャンセル要求を発行できたかどうか。
         """
         if worker_id.startswith("dataset_import_"):
-            # 取り込みは版を先にコミットしてから複数トランザクションで書くため、強制終了すると
-            # 不完全な版が残って同名で再実行できなくなる。中断点を持たせるまでキャンセルを拒否する
-            logger.warning(f"データセット取り込みはキャンセルできません: {worker_id}")
-            return False
+            return self.cancel_dataset_import(worker_id)
         if worker_id.startswith("batch_reg_"):
             return self.cancel_batch_registration(worker_id)
         if self._cancel_queued_gpu_job(worker_id):
@@ -1122,6 +1143,7 @@ class WorkerService(QObject):
         canceled_dispatch: dict[str, tuple[Any, str | None]] = {
             "batch_reg": (self.batch_registration_canceled, "current_registration_worker_id"),
             "batch_import": (self.batch_import_canceled, "current_batch_import_worker_id"),
+            "dataset_import": (self.dataset_import_canceled, "current_dataset_import_worker_id"),
             "annotation": (self.enhanced_annotation_canceled, "current_annotation_worker_id"),
             "model_install": (self.model_install_canceled, None),
             "search": (self.search_canceled, "current_search_worker_id"),

@@ -329,6 +329,67 @@ def test_add_folder_failure_on_second_folder_leaves_no_committed_version(
     assert [v.is_working for v in repository.list_versions()] == [False]
 
 
+class _StopImport(Exception):
+    """中止の確認関数が投げる例外 (worker の CancellationError の代わり)。"""
+
+
+def test_cancel_midway_removes_partial_version_keeps_images_and_allows_reimport(
+    service: DatasetImportService,
+    repository: DatasetRepository,
+    engine: Engine,
+    kohya_root: Path,
+) -> None:
+    """2 つ目のフォルダの途中で中止すると、作りかけの版は残らず、登録済みの画像は残る (#1700)。"""
+    plan = _plan(kohya_root, config_files=[kohya_root / "config.json"])
+    before = _counts(engine)
+    checks: list[int] = []
+
+    def check_cancel() -> None:
+        checks.append(len(checks))
+        # 10_a は直下 4 枚。5 回目 (5_b の 1 枚目) で中止する
+        if len(checks) == 5:
+            raise _StopImport
+
+    with pytest.raises(_StopImport):
+        service.import_directory(kohya_root, plan, check_cancel=check_cancel)
+
+    assert repository.list_versions() == []
+    assert _count(engine, "dataset_versions") == before["dataset_versions"]
+    assert _count(engine, "dataset_folders") == before["dataset_folders"]
+    assert _count(engine, "dataset_learning_texts") == before["dataset_learning_texts"]
+    assert _count(engine, "training_configs") == before["training_configs"]
+    # 中止前に登録した画像は残す (再取り込みで重複として再利用される)
+    images_after_cancel = _count(engine, "images")
+    assert images_after_cancel > before["images"]
+
+    result = service.import_directory(kohya_root, plan)
+    assert result.folder_count == 2
+    assert _folder_dir_names(repository, "v1") == ["10_a", "5_b"]
+    assert _count(engine, "images") == images_after_cancel
+
+
+def test_cancel_check_is_called_before_finalize(
+    service: DatasetImportService,
+    repository: DatasetRepository,
+    kohya_root: Path,
+) -> None:
+    """全画像を登録した後でも、版を確定する前の中止なら版を残さない (#1700)。"""
+    plan = _plan(kohya_root)
+    calls: list[None] = []
+
+    def check_cancel() -> None:
+        calls.append(None)
+        # 画像 5 枚 (10_a 4 枚 + 5_b 1 枚) の確認の後、確定前の確認で中止する
+        if len(calls) == 6:
+            raise _StopImport
+
+    with pytest.raises(_StopImport):
+        service.import_directory(kohya_root, plan, check_cancel=check_cancel)
+
+    assert len(calls) == 6
+    assert repository.list_versions() == []
+
+
 def test_training_config_failure_leaves_no_committed_version(
     service: DatasetImportService,
     repository: DatasetRepository,

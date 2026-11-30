@@ -1141,11 +1141,40 @@ class TestWorkerService:
         worker_service.worker_manager.request_cancel_worker.assert_called_once_with("annotation_abc12345")
         worker_service.worker_manager.cancel_worker.assert_not_called()
 
-    def test_cancel_job_refuses_dataset_import(self, worker_service):
-        """取り込みは強制終了すると不完全な版が残るため、Jobs からのキャンセルを拒否する。"""
-        assert worker_service.cancel_job("dataset_import_abc12345") is False
+    def test_cancel_job_requests_cooperative_cancel_for_dataset_import(self, worker_service):
+        """#1700: 取り込みは強制終了せず協調キャンセルを要求し、台帳を停止待ちにする。"""
+        worker_id = "dataset_import_abc12345"
+        worker_service.worker_manager.request_cancel_worker.return_value = True
+        worker_service.job_ledger.register(worker_id, "dataset_import", "データセット取り込み")
+        worker_service.job_ledger.update(worker_id, status=JobStatus.RUNNING)
+
+        assert worker_service.cancel_job(worker_id) is True
+
+        worker_service.worker_manager.request_cancel_worker.assert_called_once_with(worker_id)
         worker_service.worker_manager.cancel_worker.assert_not_called()
-        worker_service.worker_manager.request_cancel_worker.assert_not_called()
+        assert worker_service.job_ledger.get(worker_id).status is JobStatus.CANCELING
+
+    def test_cancel_dataset_import_unknown_worker(self, worker_service):
+        """#1700: 終了済みなどで worker が見つからなければ False を返し台帳を変えない。"""
+        worker_service.worker_manager.request_cancel_worker.return_value = False
+
+        assert worker_service.cancel_dataset_import("dataset_import_gone") is False
+
+    def test_dataset_import_canceled_signal_on_canceled_terminal(self, worker_service, qtbot):
+        """#1700: 取り込み worker のキャンセル終端は dataset_import_canceled を発行する。"""
+        worker_id = "dataset_import_abc12345"
+        worker_service.current_dataset_import_worker_id = worker_id
+        with qtbot.waitSignal(worker_service.dataset_import_canceled, timeout=1000) as blocker:
+            worker_service._on_worker_terminal(
+                WorkerTerminalEvent(
+                    worker_id=worker_id,
+                    worker_type="dataset_import",
+                    outcome=WorkerOutcome.CANCELED,
+                    cancel_reason=CancelReason.USER_REQUESTED,
+                )
+            )
+        assert blocker.args == [worker_id]
+        assert worker_service.current_dataset_import_worker_id is None
 
     def test_worker_id_uniqueness(self, worker_service):
         """ワーカーID一意性テスト"""

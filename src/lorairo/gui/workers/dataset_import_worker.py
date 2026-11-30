@@ -101,7 +101,8 @@ class DatasetImportWorker(LoRAIroWorkerBase[DatasetImportResult]):
 
         self._check_cancellation()
         self._report_progress(70, "データセットを取り込み中...")
-        result = service.import_directory(self._root, plan)
+        # 中止は画像ごとに確認し、作りかけの版は service が削除する (#1700)
+        result = service.import_directory(self._root, plan, check_cancel=self._check_cancellation)
         self._report_progress(95, f"取り込み結果を集計中 ({result.image_count} 枚)...")
         self._report_progress(100, "データセット取り込み完了")
         logger.info(
@@ -110,3 +111,10 @@ class DatasetImportWorker(LoRAIroWorkerBase[DatasetImportResult]):
             f"without_text={result.images_without_text}"
         )
         return result
+
+    def _should_cancel_completed_result(self) -> bool:
+        """版の確定後に届いた中止では結果を捨てない (#1700)。
+
+        確定とタグ同期を済ませた版は DB に残るため、完了として知らせる。
+        """
+        return False
