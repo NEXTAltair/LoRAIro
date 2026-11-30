@@ -271,11 +271,14 @@ def test_copy_register_unknown_tags_only_touches_copied_rows(
 
     dry = repo.copy_learning_texts_to_tags(version_id, dry_run=True, register_unknown_tags=True)
     assert (dry.registered_tags, dry.unregistered_tags) == (("new tag",), ())
+    # 登録予定のタグも紐付く行として数える (実行結果と一致)
+    assert dry.tags_with_tag_id == 2
     assert "new tag" not in backend.known
 
     result = repo.copy_learning_texts_to_tags(version_id, register_unknown_tags=True)
 
     assert result.registered_tags == ("new tag",)
+    assert result.tags_with_tag_id == dry.tags_with_tag_id
     assert backend.register_calls[-1] == {"1girl", "new tag"}
     with session_factory() as session:
         rows = session.execute(select(Tag.image_id, Tag.tag, Tag.tag_id)).all()

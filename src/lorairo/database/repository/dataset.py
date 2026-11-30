@@ -1336,7 +1336,10 @@ class DatasetRepository(BaseRepository):
                 tags_added=len(new_tags),
                 tags_skipped=total - len(new_tags),
                 dry_run=dry_run,
-                tags_with_tag_id=sum(1 for tag in new_tags if tag.tag_id is not None),
+                # dry-run の登録予定のタグも、実行すれば紐付くので数える
+                tags_with_tag_id=sum(
+                    1 for tag in new_tags if tag.tag_id is not None or (dry_run and tag.tag in registered)
+                ),
                 unregistered_tags=unregistered,
                 registered_tags=registered,
             )
