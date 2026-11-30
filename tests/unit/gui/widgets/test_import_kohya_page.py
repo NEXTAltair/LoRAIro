@@ -58,6 +58,8 @@ def test_candidates_are_not_adopted_until_pressed(qtbot, tmp_path):
     assert page.unset_trigger_count() == 2
     assert page.unset_trigger_label.isVisibleTo(page)
     assert page.unset_trigger_label.text() == "トリガーワード未設定: 2 フォルダ"
+    # #1699: 取り込み後に直す導線を示す
+    assert "フォルダを編集" in page.unset_trigger_label.toolTip()
     page.adopt_trigger(0)
     assert page.unset_trigger_count() == 1
     assert page.unset_trigger_label.text() == "トリガーワード未設定: 1 フォルダ"

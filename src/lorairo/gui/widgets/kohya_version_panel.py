@@ -1,5 +1,8 @@
 """データセットの版の一覧・詳細・版操作・Kohya-ss 形式での書き出しを行うパネル (Issue #1456, #1683)。
 
+確定済みの版は書き換えない (ADR 0098 §3)。フォルダの繰り返し回数・トリガーワードを直すときは
+「作業版を作る」で確定済みの版から作業版を作り、「フォルダを編集…」で直してから確定する (#1699)。
+
 メインの「データセット」タブ (`DatasetTabWidget`) に埋め込む。旧 `KohyaVersionExportDialog`
 (エクスポートタブから開くモーダルダイアログ) の中身をそのまま QWidget へ移したもの。
 版の一覧・版の詳細の取得、版操作、書き出しは worker スレッドで行い、GUI をブロックしない
@@ -21,6 +24,7 @@ from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -38,6 +42,7 @@ from PySide6.QtWidgets import (
 
 from ...database.repository.dataset import (
     DatasetRepository,
+    FolderSnapshot,
     TagCopyResult,
     TagRevokeResult,
     TrainingConfigSnapshot,
@@ -48,6 +53,8 @@ from ...utils.log import logger
 from ..message_box import show_information, show_warning
 from ..workers.base import LoRAIroWorkerBase
 from ..workers.kohya_version_workers import (
+    FolderSettingsChange,
+    KohyaFolderSettingsWorker,
     KohyaVersionCommitWorker,
     KohyaVersionCopyTagsWorker,
     KohyaVersionDetail,
@@ -56,9 +63,11 @@ from ..workers.kohya_version_workers import (
     KohyaVersionExportWorker,
     KohyaVersionListWorker,
     KohyaVersionRevokeTagsWorker,
+    KohyaWorkingVersionCreateWorker,
 )
 from ..workers.manager import WorkerManager
 from ..workers.terminal import CancelReason, WorkerOutcome, WorkerTerminalEvent
+from .kohya_folder_edit_dialog import KohyaFolderEditDialog
 
 _VERSION_HEADERS = ["データセット", "版", "版 ID", "親の版", "フォルダ", "画像", "作成日", "状態"]
 _FOLDER_HEADERS = ["フォルダ", "繰り返し回数", "画像", "トリガーワード"]
@@ -107,6 +116,10 @@ class KohyaVersionPanel(QWidget):
         self._pending_revoke_scope: tuple[int | None, list[str] | None] | None = None
         # 一覧の読み直しで同じ版を選び直したときに戻す、利用者の選択 (版 ID, 学習設定 ID, 対象フォルダ)
         self._pending_detail_restore: tuple[int, object, object] | None = None
+        # 作業版を作った後の読み直しで選ぶ版 ID (#1699)
+        self._select_after_reload: int | None = None
+        # 読み直した詳細の状態表示に添える、直前の操作の結果 (#1699)
+        self._pending_notice: str | None = None
 
         self._build_ui()
         self.load_versions()
@@ -184,6 +197,18 @@ class KohyaVersionPanel(QWidget):
             "版が未選択のため、プロジェクト全体の Kohya データセット タグを取り消す"
         )
         self.revoke_tags_button.clicked.connect(self._on_revoke_tags_clicked)
+        self.create_working_button = QPushButton("作業版を作る")
+        self.create_working_button.setObjectName("kohyaCreateWorkingButton")
+        self.create_working_button.setToolTip(
+            "選択中の確定済みの版をコピーして、フォルダの繰り返し回数・トリガーワードなどを直せる作業版を作る"
+        )
+        self.create_working_button.setEnabled(False)
+        self.create_working_button.clicked.connect(self._on_create_working_clicked)
+        self.edit_folders_button = QPushButton("フォルダを編集…")
+        self.edit_folders_button.setObjectName("kohyaEditFoldersButton")
+        self.edit_folders_button.setToolTip("作業版のフォルダの繰り返し回数・トリガーワードを編集する")
+        self.edit_folders_button.setEnabled(False)
+        self.edit_folders_button.clicked.connect(self._on_edit_folders_clicked)
         self.commit_working_button = QPushButton("作業版を確定")
         self.commit_working_button.setObjectName("kohyaCommitWorkingButton")
         self.commit_working_button.setToolTip("作業版を確定して新しい版として保存する")
@@ -196,6 +221,8 @@ class KohyaVersionPanel(QWidget):
         self.discard_working_button.clicked.connect(self._on_discard_working_clicked)
         buttons.addWidget(self.copy_tags_button)
         buttons.addWidget(self.revoke_tags_button)
+        buttons.addWidget(self.create_working_button)
+        buttons.addWidget(self.edit_folders_button)
         buttons.addWidget(self.commit_working_button)
         buttons.addWidget(self.discard_working_button)
         buttons.addStretch(1)
@@ -240,6 +267,10 @@ class KohyaVersionPanel(QWidget):
             return
         previous = self.selected_version()
         previous_id = previous.version_id if previous is not None else None
+        if self._select_after_reload is not None:
+            # 作業版を作った直後は、作った作業版を選ぶ (#1699)
+            previous_id = self._select_after_reload
+            self._select_after_reload = None
         self._versions = (
             [v for v in versions if isinstance(v, VersionSummary)] if isinstance(versions, list) else []
         )
@@ -362,10 +393,12 @@ class KohyaVersionPanel(QWidget):
             or (selected is not None and getattr(selected, "is_working", False))
         )
         state_label = "編集中" if is_working else "確定済"
-        self.status_label.setText(
+        status = (
             f"{detail.snapshot.dataset_name} / {detail.snapshot.version_name} ({state_label}): "
             f"{len(folders)} フォルダ、学習設定 {len(detail.training_configs)} 件"
         )
+        notice, self._pending_notice = self._pending_notice, None
+        self.status_label.setText(f"{notice} — {status}" if notice else status)
         self._update_export_enabled()
 
     def _restore_detail_choice(self, version_id: int) -> None:
@@ -440,6 +473,16 @@ class KohyaVersionPanel(QWidget):
         self.revoke_tags_button.setEnabled(
             not self._exporting and (self._detail is not None or not has_selection)
         )
+        has_working_in_dataset = selected is not None and any(
+            getattr(v, "is_working", False) for v in self._versions if v.dataset_id == selected.dataset_id
+        )
+        self.create_working_button.setEnabled(
+            not self._exporting
+            and self._detail is not None
+            and not is_working
+            and not has_working_in_dataset
+        )
+        self.edit_folders_button.setEnabled(not self._exporting and self._detail is not None and is_working)
         self.commit_working_button.setEnabled(not self._exporting and is_working)
         self.discard_working_button.setEnabled(not self._exporting and is_working)
         self.tag_folder_combo.setEnabled(not self._exporting and self._detail is not None)
@@ -481,6 +524,72 @@ class KohyaVersionPanel(QWidget):
                 pass
         self.status_label.setText(f"作業版 {version_name} を確定しました (確定済)")
         self._update_export_enabled()
+
+    @Slot()
+    def _on_create_working_clicked(self) -> None:
+        """選択中の確定済みの版から作業版を作る (#1699)。"""
+        version = self.selected_version()
+        if version is None or getattr(version, "is_working", False) or self._exporting:
+            return
+        self._start_busy(f"版 {version.version_name} から作業版を作成中...")
+        worker = KohyaWorkingVersionCreateWorker(self._repository, version.dataset_id, version.version_id)
+        self._start_worker(
+            f"kohya_create_working_{version.version_id}",
+            worker,
+            partial(self._on_create_working_finished, version.version_name),
+            "create_working",
+        )
+
+    def _on_create_working_finished(self, base_version_name: str, result: object) -> None:
+        self._end_export()
+        if isinstance(result, int):
+            self._select_after_reload = result
+        self._pending_notice = f"版 {base_version_name} から作業版を作りました。「フォルダを編集…」で直してから確定してください"
+        self.load_versions()
+
+    @Slot()
+    def _on_edit_folders_clicked(self) -> None:
+        """作業版のフォルダの繰り返し回数・トリガーワードを編集して保存する (#1699)。"""
+        detail = self._detail
+        if detail is None or self._exporting or not self.edit_folders_button.isEnabled():
+            return
+        changes = self._ask_folder_changes(detail.snapshot.folders)
+        if changes is None:
+            return
+        if not changes:
+            self.status_label.setText("フォルダの設定は変わっていません")
+            return
+        self._start_busy(f"フォルダ {len(changes)} 件の設定を保存中...")
+        worker = KohyaFolderSettingsWorker(self._repository, changes)
+        self._start_worker(
+            f"kohya_folder_settings_{detail.version_id}",
+            worker,
+            self._on_folder_settings_saved,
+            "folder_settings",
+        )
+
+    def _ask_folder_changes(self, folders: list[FolderSnapshot]) -> list[FolderSettingsChange] | None:
+        """編集ダイアログを開き、変わったフォルダの値を返す。キャンセルなら None。
+
+        Args:
+            folders: 作業版のフォルダ。
+        """
+        dialog = KohyaFolderEditDialog(folders, self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return None
+            return dialog.changes()
+        finally:
+            dialog.deleteLater()
+
+    def _on_folder_settings_saved(self, result: object) -> None:
+        self._end_export()
+        count = result if isinstance(result, int) else 0
+        # フォルダ名が変わることがあるので、一覧と詳細を読み直す (選択は保たれる)
+        self._pending_notice = (
+            f"フォルダ {count} 件の設定を保存しました。作業版を確定すると新しい版になります"
+        )
+        self.load_versions()
 
     @Slot()
     def _on_discard_working_clicked(self) -> None:
@@ -818,6 +927,18 @@ class KohyaVersionPanel(QWidget):
             self._end_export()
             self.status_label.setText("作業版の確定に失敗しました")
             show_warning(self, "作業版の確定エラー", message)
+            return
+        if task == "create_working":
+            self._end_export()
+            self.status_label.setText("作業版を作れませんでした")
+            show_warning(self, "作業版の作成エラー", message)
+            return
+        if task == "folder_settings":
+            self._end_export()
+            # 途中のフォルダまで保存されていることがあるので、今の状態を読み直す
+            self.load_versions()
+            self.status_label.setText("フォルダの設定を保存できませんでした")
+            show_warning(self, "フォルダの設定の保存エラー", message)
             return
         if task == "discard_working":
             self._end_export()

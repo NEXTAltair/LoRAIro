@@ -388,6 +388,31 @@ def _reset_folder_image_texts(folder_image: DatasetFolderImage, trigger_word: st
         )
 
 
+def _retarget_trigger_word(
+    elements: list[str], old_trigger: str | None, new_trigger: str | None
+) -> list[str]:
+    """学習テキストの要素のトリガーワードを付け替える (#1699)。
+
+    先頭要素が旧トリガーワードなら取り除き、新しいトリガーワードを先頭に置く。新しいトリガーワードが
+    先頭以外にあれば先頭へ移す (版作成ダイアログで付けるときと同じ並び)。先頭以外にある旧トリガーワードは、
+    利用者が付けたタグかもしれないので残す。
+
+    Args:
+        elements: 学習テキストの要素。
+        old_trigger: 付け替える前のトリガーワード。
+        new_trigger: 付け替えた後のトリガーワード。`None` なら先頭の旧トリガーワードを外すだけにする。
+
+    Returns:
+        付け替えた後の要素。
+    """
+    result = list(elements)
+    if old_trigger and result and result[0] == old_trigger:
+        result = result[1:]
+    if new_trigger:
+        result = [new_trigger, *(element for element in result if element != new_trigger)]
+    return result
+
+
 def _image_has_trigger_word(folder_image: DatasetFolderImage, trigger_word: str, extension: str) -> bool:
     """指定拡張子の学習テキスト要素にトリガーワードが含まれるか判定する。"""
     for text in folder_image.learning_texts:
@@ -785,6 +810,69 @@ class DatasetRepository(BaseRepository):
     def set_folder_trigger_word(self, folder_id: int, trigger_word: str | None) -> None:
         """作業中の版のフォルダのトリガーワードを設定する (`update_working_folder_trigger_word` の別名)。"""
         self.update_working_folder_trigger_word(folder_id, trigger_word)
+
+    def update_working_folder_settings(
+        self, folder_id: int, num_repeats: int, trigger_word: str | None
+    ) -> None:
+        """作業中の版のフォルダの繰り返し回数とトリガーワードを 1 トランザクションで更新する (#1699)。
+
+        繰り返し回数を変えたら、Kohya の決まりに合わせてフォルダ名 (`dir_name`) も
+        `<繰り返し回数>_<名前>` に付け替える。トリガーワードを変えたら、フォルダ内の `.txt` の
+        学習テキストの先頭を付け替える (`_retarget_trigger_word`)。書き出しは学習テキストを
+        トリガーワードで書き換えないため (ADR 0098 §5)、編集した時点で学習テキストへ反映する。
+
+        Args:
+            folder_id: `dataset_folders.id`。
+            num_repeats: 繰り返し回数 (1 以上)。
+            trigger_word: トリガーワード。`None` または空文字で解除する。
+
+        Raises:
+            LookupError: フォルダが存在しない場合。
+            ValueError: 確定済みの版のフォルダを編集しようとした場合、または繰り返し回数が 1 未満の場合。
+            DatasetConflictError: 付け替えたフォルダ名が同じ版の別のフォルダと重なる場合 (何も変えない)。
+        """
+        if num_repeats < 1:
+            raise ValueError(f"繰り返し回数は 1 以上にしてください: {num_repeats}")
+        cleaned = (trigger_word.strip() if trigger_word is not None else "") or None
+        with self.session_factory() as session:
+            folder = self._get_working_folder(session, folder_id)
+            old_trigger = folder.trigger_word
+            dir_name = folder.dir_name
+            if folder.num_repeats != num_repeats:
+                dir_name = f"{num_repeats}_{folder.name}"
+                folder.num_repeats = num_repeats
+                folder.dir_name = dir_name
+            rewritten = 0
+            if old_trigger != cleaned:
+                folder.trigger_word = cleaned
+                folder_images = session.execute(
+                    select(DatasetFolderImage)
+                    .where(DatasetFolderImage.folder_id == folder.id)
+                    .options(selectinload(DatasetFolderImage.learning_texts))
+                ).scalars()
+                for folder_image in folder_images:
+                    for text in folder_image.learning_texts:
+                        if text.extension != ".txt":
+                            continue
+                        elements = _load_elements(text.elements_json)
+                        retargeted = _retarget_trigger_word(elements, old_trigger, cleaned)
+                        if retargeted == elements:
+                            continue
+                        text.elements_json = _dump_elements(retargeted)
+                        text.raw_text = _join_elements(retargeted)
+                        text.is_edited = True
+                        rewritten += 1
+            try:
+                session.commit()
+            except IntegrityError as e:
+                session.rollback()
+                raise DatasetConflictError(
+                    f"フォルダ名が同じ版の別のフォルダと重なります: folder_id={folder_id}, dir_name='{dir_name}'"
+                ) from e
+            logger.debug(
+                f"フォルダ設定を更新: folder_id={folder_id}, dir_name='{dir_name}', "
+                f"num_repeats={num_repeats}, trigger_word={cleaned!r}, rewritten_texts={rewritten}"
+            )
 
     def add_image_to_working_folder(
         self,

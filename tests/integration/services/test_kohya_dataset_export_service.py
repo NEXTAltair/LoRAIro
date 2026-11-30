@@ -146,6 +146,36 @@ def test_edited_text_is_exported_from_elements(
     assert repo.get_version_snapshot(version_id).folders[0].images[0].texts[0].is_edited is False
 
 
+def test_folder_settings_edit_is_reflected_in_export(
+    service: KohyaDatasetExportService, repo: DatasetRepository, version_id: int, tmp_path: Path
+) -> None:
+    """#1699: 作業版で変えたトリガーワード・繰り返し回数が、確定後の書き出しに出る。"""
+    dataset_id = repo.ensure_dataset("ds")
+    working = repo.create_working_version(dataset_id, base_version_id=version_id, version_name="v2")
+    folders = {folder.dir_name: folder for folder in repo.get_version_snapshot(working.id).folders}
+    # 10_a は先頭が Kariginu。トリガーワード未設定から Kariginu を設定し、繰り返し回数を 3 にする
+    repo.update_working_folder_settings(folders["10_a"].id, num_repeats=3, trigger_word="Kariginu")
+    # 5_b はトリガーワードを新しく付ける (先頭へ付与される)
+    repo.update_working_folder_settings(folders["5_b"].id, num_repeats=5, trigger_word="trig_b")
+    committed = repo.commit_working_version(working.id)
+
+    out = tmp_path / "out"
+    result = service.export_version(committed.id, out)
+
+    # 10_a: 既に先頭にあるので学習テキストは原文のまま、フォルダ名と繰り返し回数だけ変わる
+    assert (out / "3_a" / "x.txt").read_text(encoding="utf-8", newline="") == _COMPLEX_TEXT
+    assert not (out / "10_a").exists()
+    assert (out / "5_b" / "x.txt").read_text(encoding="utf-8", newline="") == "trig_b, other, tags"
+    config = toml.load(result.dataset_config_path)
+    subsets = config["datasets"][0]["subsets"]
+    assert [s["num_repeats"] for s in subsets] == [3, 5]
+    assert [s["image_dir"] for s in subsets] == [str(out / "3_a"), str(out / "5_b")]
+    # 派生元の版の書き出しは変わらない
+    original = tmp_path / "original"
+    service.export_version(version_id, original)
+    assert (original / "5_b" / "x.txt").read_text(encoding="utf-8", newline="") == "other, tags"
+
+
 def test_export_layout_and_images(
     service: KohyaDatasetExportService, version_id: int, tmp_path: Path
 ) -> None:
