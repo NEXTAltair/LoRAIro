@@ -98,7 +98,8 @@ class ImageSearchQuery(BaseModel):
     score_max: float | None = None
     only_unrated: bool = False
     missing_model: str | None = None
-    include_nsfw: bool = False
+    # GUI 検索と同じく既定で R / X / XXX を含める (#1702)。従来の除外は "include_nsfw": false で得る。
+    include_nsfw: bool = True
     # Issue #1216: オリジナル画像メタデータ条件 (解像度タグ監査等の DB 直読回避)
     width_min: int | None = Field(default=None, ge=1)
     width_max: int | None = Field(default=None, ge=1)
