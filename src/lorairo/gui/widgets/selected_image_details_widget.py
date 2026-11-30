@@ -1457,7 +1457,8 @@ class SelectedImageDetailsWidget(QWidget):
             return
         current_caption = self.annotation_display.current_data.caption.strip()
         new_caption = f"{current_caption}, {moved_tag}" if current_caption else moved_tag
-        if not self._image_db_write_service.update_caption(self.current_image_id, new_caption):
+        # 手動保存専用の経路を使い、同じ文章の reject 済み手動行があれば復元して採用する (#1698)。
+        if not self._image_db_write_service.save_manual_caption(self.current_image_id, new_caption):
             logger.warning(
                 f"タグのキャプション移動をスキップ: caption 保存に失敗 image_id={self.current_image_id}, tag='{tag}'"
             )
