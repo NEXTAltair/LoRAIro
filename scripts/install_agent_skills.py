@@ -409,54 +409,10 @@ def restore_backup(name: str, backup: Path) -> None:
     shutil.move(str(backup), str(skill_dir))
 
 
-def main() -> int:
-    lock_path = PROJECT_ROOT / "skills-lock.json"
-    lock_bytes_before = lock_path.read_bytes()
-    lock_before = json.loads(lock_bytes_before)
-
-    unknown = unknown_source_entries(lock_before)
-    if unknown:
-        print(
-            f"ERROR: 未対応の sourceType を持つ lock エントリがあります: {', '.join(unknown)}"
-            "\n  scripts/install_agent_skills.py の復元対応を追加するか、"
-            "github ソースで再導入してください",
-            file=sys.stderr,
-        )
-        return 1
-
-    state = load_state()
-    targets = collect_targets(lock_before, state)
-    pruned, unknown_orphans = prune_removed_skills(lock_before, state)
-    if pruned:
-        print(f"prune: lock から削除された外部 skill を除去: {', '.join(pruned)}")
-    if unknown_orphans:
-        print(
-            "WARNING: lock に無い未追跡の skill dir を検出しました (自動削除しません): "
-            + ", ".join(unknown_orphans)
-            + "\n  外部 skill の残骸なら手動削除、作成中の local skill なら commit + "
-            "`npx skills add <path>` で lock に登録してください",
-            file=sys.stderr,
-        )
-
-    if not targets:
-        save_state(state)
-        ensure_claude_symlinks()
-        print("OK: 外部ソース skill はすべて lock と同期済み")
-        return 0
-
-    if shutil.which("npx") is None:
-        # 復元が必要と判定済みなのに実行できない状態を成功扱いにしない
-        # (validate_harness が lock との不整合を報告し続けるため、ここで明示的に失敗させる)
-        save_state(state)
-        ensure_claude_symlinks()
-        print(
-            f"ERROR: npx が見つからないため必要な外部 skill {len(targets)} 件を復元できません: "
-            + ", ".join(name for name, _, _ in targets)
-            + "\n  Node.js (npx) を導入して `make skills-install` を再実行してください",
-            file=sys.stderr,
-        )
-        return 1
-
+def _install_targets(
+    targets: list[tuple[str, dict, str]],
+) -> tuple[list[str], list[str], dict[str, Path]]:
+    """lock と差異のある外部 skill を取得し、(成功, 失敗, 旧実体バックアップ) を返す。"""
     failed: list[str] = []
     succeeded: list[str] = []
     backups: dict[str, Path] = {}
@@ -478,10 +434,21 @@ def main() -> int:
                 if backup is not None:
                     # 失敗時は手元で動いていた旧実体へ戻す (次回また lock-updated として再試行)
                     restore_backup(name, backup)
+    return succeeded, failed, backups
 
-    # 復元内容が lock 記録時と同一かを computedHash で照合する。`npx skills add` は
-    # 取得内容の hash を lock に書き戻すため、hash が変わった = upstream drift。
-    # 一部の add が失敗していても成功分の照合は必ず行う (汚れた lock を残さない)。
+
+def _detect_drift(
+    lock_path: Path,
+    lock_bytes_before: bytes,
+    lock_before: dict,
+    succeeded: list[str],
+    state: dict[str, str],
+) -> list[str]:
+    """復元内容が lock 記録時と同一かを computedHash で照合し、drift した skill 名を返す。
+
+    `npx skills add` は取得内容の hash を lock に書き戻すため、hash が変わった = upstream drift。
+    一部の add が失敗していても成功分の照合は必ず行う (汚れた lock を残さない)。
+    """
     try:
         lock_after = json.loads(lock_path.read_text(encoding="utf-8"))
     finally:
@@ -495,27 +462,24 @@ def main() -> int:
             drifted.append(name)
         else:
             state[name] = expected or ""
+    return drifted
 
-    if drifted:
-        # 導入を受け入れない: drift した実体を除去し、lock を実行前の内容へ戻す。
-        # lock-updated 由来でバックアップがある場合は旧実体 (最後に動いていた copy) を復元する。
-        # 状態は更新しないため、再実行しても必ず再検出されて失敗し続ける
-        for name in drifted:
-            skill_dir = SKILLS_DIR / name
-            if skill_dir.exists():
-                shutil.rmtree(skill_dir)
-            if name in backups:
-                restore_backup(name, backups.pop(name))
 
-    # drift 照合を通過した分のバックアップだけをここで破棄する
-    for backup in backups.values():
-        shutil.rmtree(backup)
-    if PENDING_DIR.exists() and not any(PENDING_DIR.iterdir()):
-        PENDING_DIR.rmdir()
+def _discard_drifted(drifted: list[str], backups: dict[str, Path]) -> None:
+    """導入を受け入れない: drift した実体を除去し、lock-updated 由来の旧実体があれば復元する。
 
-    save_state(state)
-    ensure_claude_symlinks()
+    状態は更新しないため、再実行しても必ず再検出されて失敗し続ける。
+    """
+    for name in drifted:
+        skill_dir = SKILLS_DIR / name
+        if skill_dir.exists():
+            shutil.rmtree(skill_dir)
+        if name in backups:
+            restore_backup(name, backups.pop(name))
 
+
+def _report_drift_and_failures(drifted: list[str], failed: list[str]) -> None:
+    """drift / 失敗した skill を stderr に報告する。"""
     if drifted:
         print(
             "ERROR: 復元した skill が lock 記録時と異なる内容 (upstream drift) のため除去しました"
@@ -528,6 +492,75 @@ def main() -> int:
         )
     if failed:
         print(f"FAILED: 復元に失敗した skill: {', '.join(failed)}", file=sys.stderr)
+
+
+def _prune_and_report(lock_before: dict, state: dict[str, str]) -> None:
+    """lock から消えた外部 skill を除去し、結果を報告する。"""
+    pruned, unknown_orphans = prune_removed_skills(lock_before, state)
+    if pruned:
+        print(f"prune: lock から削除された外部 skill を除去: {', '.join(pruned)}")
+    if unknown_orphans:
+        print(
+            "WARNING: lock に無い未追跡の skill dir を検出しました (自動削除しません): "
+            + ", ".join(unknown_orphans)
+            + "\n  外部 skill の残骸なら手動削除、作成中の local skill なら commit + "
+            "`npx skills add <path>` で lock に登録してください",
+            file=sys.stderr,
+        )
+
+
+def main() -> int:
+    lock_path = PROJECT_ROOT / "skills-lock.json"
+    lock_bytes_before = lock_path.read_bytes()
+    lock_before = json.loads(lock_bytes_before)
+
+    unknown = unknown_source_entries(lock_before)
+    if unknown:
+        print(
+            f"ERROR: 未対応の sourceType を持つ lock エントリがあります: {', '.join(unknown)}"
+            "\n  scripts/install_agent_skills.py の復元対応を追加するか、"
+            "github ソースで再導入してください",
+            file=sys.stderr,
+        )
+        return 1
+
+    state = load_state()
+    targets = collect_targets(lock_before, state)
+    _prune_and_report(lock_before, state)
+
+    if not targets:
+        save_state(state)
+        ensure_claude_symlinks()
+        print("OK: 外部ソース skill はすべて lock と同期済み")
+        return 0
+
+    if shutil.which("npx") is None:
+        # 復元が必要と判定済みなのに実行できない状態を成功扱いにしない
+        # (validate_harness が lock との不整合を報告し続けるため、ここで明示的に失敗させる)
+        save_state(state)
+        ensure_claude_symlinks()
+        print(
+            f"ERROR: npx が見つからないため必要な外部 skill {len(targets)} 件を復元できません: "
+            + ", ".join(name for name, _, _ in targets)
+            + "\n  Node.js (npx) を導入して `make skills-install` を再実行してください",
+            file=sys.stderr,
+        )
+        return 1
+
+    succeeded, failed, backups = _install_targets(targets)
+    drifted = _detect_drift(lock_path, lock_bytes_before, lock_before, succeeded, state)
+    _discard_drifted(drifted, backups)
+
+    # drift 照合を通過した分のバックアップだけをここで破棄する
+    for backup in backups.values():
+        shutil.rmtree(backup)
+    if PENDING_DIR.exists() and not any(PENDING_DIR.iterdir()):
+        PENDING_DIR.rmdir()
+
+    save_state(state)
+    ensure_claude_symlinks()
+
+    _report_drift_and_failures(drifted, failed)
     if drifted or failed:
         return 1
 

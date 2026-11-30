@@ -342,7 +342,7 @@ def _build_main_central() -> QWidget:
 
 def main() -> None:
     app = QApplication([])
-    # Theme v1 (#760) を適用して紙＋手書き調のワイヤー寄せ外観にする。
+    # Theme v1 (#760) を適用して紙+手書き調のワイヤー寄せ外観にする。
     from lorairo.gui.theme import apply_theme
 
     apply_theme(app)
