@@ -132,7 +132,9 @@ class DocValidator:
         # annotation_execution_policy controls local model admission (#1612).
         # crop_detect_provider runs bulk crop detection (#1613).
         # crop_review_targets selects crop children for CLI review (#1633).
-        expected_business_count = 64
+        # caption_batch_edit, dataset_version_build_service, project_merge_service,
+        # project_transfer_service and search_condition_summary were added without updating this count.
+        expected_business_count = 69
         expected_gui_count = 9
         expected_count = expected_business_count + expected_gui_count
 
