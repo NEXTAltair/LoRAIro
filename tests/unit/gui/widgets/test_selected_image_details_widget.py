@@ -495,8 +495,8 @@ class TestSelectedImageDetailsWidget:
         monkeypatch.setattr(
             widget.annotation_display,
             "apply_tag_metadata",
-            lambda translations, usage_counts, tag_types: applied.append(
-                (translations, usage_counts, tag_types)
+            lambda translations, usage_counts, tag_types, resolved_tag_ids=None: applied.append(
+                (translations, usage_counts, tag_types, resolved_tag_ids)
             ),
         )
 
@@ -507,10 +507,13 @@ class TestSelectedImageDetailsWidget:
                 translations={42: {"ja": "訳"}},
                 usage_counts={42: {"danbooru": 10}},
                 tag_types={"1girl": "general"},
+                resolved_tag_ids={"1girl": 42},
             )
         )
 
-        assert applied == [({42: {"ja": "訳"}}, {42: {"danbooru": 10}}, {"1girl": "general"})]
+        assert applied == [
+            ({42: {"ja": "訳"}}, {42: {"danbooru": 10}}, {"1girl": "general"}, {"1girl": 42})
+        ]
 
     def test_tag_metadata_finished_discards_stale_result(self, widget, monkeypatch):
         """#1046: 古い世代/別画像の結果は破棄される (レース対策、refinement と同型)。"""

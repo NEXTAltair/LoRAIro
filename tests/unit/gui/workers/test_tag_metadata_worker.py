@@ -15,6 +15,7 @@ from lorairo.gui.workers.tag_metadata_worker import (
     TagMetadataWorker,
     _is_query_interrupt_error,
     resolve_tag_types,
+    resolve_tag_types_and_ids,
 )
 
 pytestmark = pytest.mark.unit
@@ -125,6 +126,84 @@ class TestExecute:
         result = TagMetadataWorker(reader, image_id=1, tags_list=[{"tag": "1girl", "tag_id": 42}]).execute()
 
         assert result.translations == {42: {"ja": "少女"}}
+
+
+class TestTagIdNoneResolution:
+    """tag_id=None のタグ行 (KOHYA_DATASET 由来等) を canonical から解決する (#1704)。"""
+
+    def test_translations_and_counts_resolved_via_canonical(self):
+        """tag_id=None 行は search_tags_batch の結果で tag_id を補完し翻訳・使用頻度を引く。"""
+        tr = Mock()
+        tr.language = "japanese"
+        tr.translation = "1人の女の子"
+        reader = _make_reader(
+            search_tags_bulk_all={"1girl": [_row("1girl", tag_id=42)]},
+            get_translations_batch={42: [tr]},
+            get_format_map={1: "danbooru"},
+            get_usage_counts_batch={42: {1: 1234}},
+        )
+
+        result = TagMetadataWorker(
+            reader, image_id=15, tags_list=[{"tag": "1girl", "tag_id": None}]
+        ).execute()
+
+        assert result.resolved_tag_ids == {"1girl": 42}
+        assert result.translations == {42: {"japanese": "1人の女の子"}}
+        assert result.usage_counts == {42: {"danbooru": 1234}}
+        reader.get_translations_batch.assert_called_once_with([42])
+        reader.get_usage_counts_batch.assert_called_once_with([42])
+
+    def test_stored_and_resolved_ids_share_single_batch(self):
+        """保存済み id と解決 id は 1 回の batch にまとめる (N+1 禁止 #998)。"""
+        reader = _make_reader(
+            search_tags_bulk_all={
+                "kariginu": [_row("kariginu", tag_id=7)],
+                "1girl": [_row("1girl", tag_id=10)],
+            }
+        )
+        tags = [
+            {"tag": "1girl", "tag_id": 10},
+            {"tag": "kariginu", "tag_id": None},
+            {"tag": "unregistered", "tag_id": None},
+        ]
+
+        result = TagMetadataWorker(reader, image_id=1, tags_list=tags).execute()
+
+        # 保存済み id を持つタグは resolved_tag_ids に載せない / 未登録タグは解決されない
+        assert result.resolved_tag_ids == {"kariginu": 7}
+        assert reader.search_tags_bulk_all.call_count == 1
+        reader.get_translations_batch.assert_called_once_with([10, 7])
+        reader.get_usage_counts_batch.assert_called_once_with([10, 7])
+
+    def test_exact_tag_match_preferred_over_source_tag_match(self):
+        reader = _make_reader(
+            search_tags_bulk_all={
+                "white kariginu": [
+                    _row("other form", source_tag="white kariginu", tag_id=5),
+                    _row("white kariginu", tag_id=9),
+                ]
+            }
+        )
+
+        _types, ids = resolve_tag_types_and_ids(reader, ["white kariginu"])
+
+        assert ids == {"white kariginu": 9}
+
+    def test_source_tag_match_used_when_no_exact_tag(self):
+        reader = _make_reader(
+            search_tags_bulk_all={
+                "Verbatim_Tag": [_row("normalized form", source_tag="Verbatim_Tag", tag_id=3)]
+            }
+        )
+
+        _types, ids = resolve_tag_types_and_ids(reader, ["Verbatim_Tag"])
+
+        assert ids == {"Verbatim_Tag": 3}
+
+    def test_non_exact_match_not_resolved(self):
+        reader = _make_reader(search_tags_bulk_all={"unregistered": [_row("different", tag_id=3)]})
+
+        assert resolve_tag_types_and_ids(reader, ["unregistered"]) == ({}, {})
 
 
 class TestResolveTagTypes:

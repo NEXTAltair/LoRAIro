@@ -1092,6 +1092,10 @@ class TagPanelWidget(QWidget):
         # canonical -> tagdb type 名 (小文字)。type 別グループソート用 (#1056)
         self._tag_types: dict[str, str] = {}
         self._translations: dict[int, dict[str, str]] = {}
+        # canonical -> tag DB の tag_id。tag_id=None で保存されたタグ行 (KOHYA_DATASET 由来等、
+        # ADR 0104 §3) を metadata worker が canonical から解決した結果 (#1704)。翻訳/使用頻度と
+        # 同じく tag DB 由来の画像非依存データなのでセッション内キャッシュとして保持する。
+        self._resolved_tag_ids: dict[str, int] = {}
         self._available_languages: list[str] = []
         # 翻訳メタデータが background worker (#1046) で解決中か。読み込み中に「翻訳を修正」
         # を開くと空の _translations を「翻訳なし」と誤認して追加ダイアログへ落ち、legacy
@@ -1695,6 +1699,7 @@ class TagPanelWidget(QWidget):
         translations: dict[int, dict[str, str]],
         usage_counts: dict[int, dict[str, int]],
         tag_types: dict[str, str],
+        resolved_tag_ids: dict[str, int] | None = None,
     ) -> None:
         """worker で解決した翻訳/使用頻度/type をまとめて反映する (#1046)。
 
@@ -1708,7 +1713,12 @@ class TagPanelWidget(QWidget):
         正であり、結果に無い id は「count なし」が確定しているためキャッシュから
         退避する (セッション中の usage 行削除や tag DB 差し替えで stale な count を
         表示し続けない、Codex P2)。翻訳も同じ理由で merge する (#1191)。
+
+        ``resolved_tag_ids`` は ``tag_id=None`` のタグ行を canonical から解決した tag_id
+        (#1704)。翻訳/使用頻度の merge より先に反映し、表示中の解決対象が今回の結果に
+        無ければ tag DB 未登録が確定したものとしてキャッシュから退避する。
         """
+        self._merge_resolved_tag_ids_for_current_tags(resolved_tag_ids or {})
         self._merge_translations_for_current_tags(translations)
         self._merge_usage_counts_for_current_tags(usage_counts)
         self._tag_types = dict(tag_types)
@@ -1890,6 +1900,50 @@ class TagPanelWidget(QWidget):
 
     # ─── 使用頻度 第2軸 (metric_source, #990) ──────────────────────────
 
+    def _effective_tag_id(self, tag_dict: dict[str, Any]) -> int | None:
+        """タグ行の tag_id を返す。保存値が無ければ canonical から解決した id を使う (#1704)。
+
+        ``tag_id=None`` で保存されたタグ行 (KOHYA_DATASET 由来等、ADR 0104 §3) でも、
+        metadata worker が tag DB で解決できていれば翻訳/使用頻度/翻訳修正を扱えるようにする。
+
+        Args:
+            tag_dict: Repository 層形式のタグ行。
+
+        Returns:
+            tag_id。保存値も解決結果も無ければ None (tag DB 未登録)。
+        """
+        tag_id = tag_dict.get("tag_id")
+        if isinstance(tag_id, int):
+            return tag_id
+        return self._resolved_tag_ids.get(str(tag_dict.get("tag", "")))
+
+    def _current_tag_ids(self) -> set[int]:
+        """表示中タグの (解決済みを含む) tag_id 集合を返す (#1704)。"""
+        return {
+            tag_id
+            for tag_dict in self._tags
+            if isinstance(tag_dict, dict) and (tag_id := self._effective_tag_id(tag_dict)) is not None
+        }
+
+    def _merge_resolved_tag_ids_for_current_tags(self, resolved_tag_ids: dict[str, int]) -> None:
+        """表示中タグ分を正として canonical→tag_id 解決結果を merge する (#1704)。
+
+        表示中の ``tag_id=None`` 行の canonical は今回の解決結果が正であり、結果に無い
+        canonical は tag DB 未登録が確定しているためキャッシュから退避する。表示外の
+        canonical (他画像で解決した分) は保持し、再選択時に選択直後から訳を出す。
+
+        Args:
+            resolved_tag_ids: 表示中タグ集合に対する解決結果 ``{canonical: tag_id}``。
+        """
+        unresolved_canonicals = {
+            str(tag_dict.get("tag", ""))
+            for tag_dict in self._tags
+            if isinstance(tag_dict, dict) and tag_dict.get("tag_id") is None and tag_dict.get("tag")
+        }
+        for canonical in unresolved_canonicals - resolved_tag_ids.keys():
+            self._resolved_tag_ids.pop(canonical, None)
+        self._resolved_tag_ids.update(resolved_tag_ids)
+
     def _merge_translations_for_current_tags(self, translations: dict[int, dict[str, str]]) -> None:
         """表示中タグ分を正として翻訳をセッション内キャッシュへ merge する (#1191)。
 
@@ -1901,11 +1955,7 @@ class TagPanelWidget(QWidget):
         Args:
             translations: 表示中タグ集合に対する解決結果 ``{tag_id: {language: text}}``。
         """
-        current_tag_ids = {
-            tag_id
-            for tag_dict in self._tags
-            if isinstance(tag_dict, dict) and isinstance(tag_id := tag_dict.get("tag_id"), int)
-        }
+        current_tag_ids = self._current_tag_ids()
         for tag_id in current_tag_ids - translations.keys():
             self._translations.pop(tag_id, None)
         self._translations.update({tag_id: dict(langs) for tag_id, langs in translations.items()})
@@ -1921,11 +1971,7 @@ class TagPanelWidget(QWidget):
         Args:
             usage_counts: 表示中タグ集合に対する解決結果 ``{tag_id: {format: count}}``。
         """
-        current_tag_ids = {
-            tag_id
-            for tag_dict in self._tags
-            if isinstance(tag_dict, dict) and isinstance(tag_id := tag_dict.get("tag_id"), int)
-        }
+        current_tag_ids = self._current_tag_ids()
         for tag_id in current_tag_ids - usage_counts.keys():
             self._usage_counts.pop(tag_id, None)
         self._usage_counts.update(usage_counts)
@@ -1938,7 +1984,7 @@ class TagPanelWidget(QWidget):
         """
         counts: dict[str, dict[str, int]] = {}
         for tag_dict in self._tags:
-            tag_id = tag_dict.get("tag_id")
+            tag_id = self._effective_tag_id(tag_dict)
             canonical = tag_dict.get("tag", "")
             if tag_id is None or not canonical:
                 continue
@@ -2031,12 +2077,16 @@ class TagPanelWidget(QWidget):
         """タグ行の表示名と翻訳有無を解決する。
 
         Returns:
-            (表示名, 翻訳ありか)。英語表示・tag_id 無しは原文 + 翻訳欠落マーク無し。
+            (表示名, 翻訳ありか)。英語表示は原文 + 翻訳欠落マーク無し。``tag_id=None`` の行は
+            canonical から解決した tag_id で翻訳を引き、tag DB 未登録 (解決不可) なら
+            原文 + 翻訳なし (点線) とする (#1704)。
         """
         original = str(tag_dict.get("tag", ""))
-        tag_id = tag_dict.get("tag_id")
-        if use_english or tag_id is None:
+        if use_english:
             return original, True
+        tag_id = self._effective_tag_id(tag_dict)
+        if tag_id is None:
+            return original, False
         translated = _translation_for_language(self._translations.get(tag_id, {}), language)
         return (translated if translated else original), translated is not None
 
@@ -2699,8 +2749,13 @@ class TagPanelWidget(QWidget):
         Args:
             canonical: 翻訳を修正/削除/抑制する canonical タグ文字列。
         """
+        # tag_id=None 行は canonical から解決した tag_id を使う (#1704)
         tag_id = next(
-            (t.get("tag_id") for t in self._tags if t.get("tag") == canonical and t.get("tag_id")),
+            (
+                resolved
+                for t in self._tags
+                if t.get("tag") == canonical and (resolved := self._effective_tag_id(t)) is not None
+            ),
             None,
         )
         translations = self._translations.get(tag_id, {}) if tag_id is not None else {}

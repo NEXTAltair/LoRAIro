@@ -1019,7 +1019,10 @@ class SelectedImageDetailsWidget(QWidget):
             return  # 画像が既に切り替わった → 破棄 (レース対策)
         self._current_tag_types = dict(result.tag_types)
         self.annotation_display.apply_tag_metadata(
-            result.translations, result.usage_counts, result.tag_types
+            result.translations,
+            result.usage_counts,
+            result.tag_types,
+            resolved_tag_ids=result.resolved_tag_ids,
         )
 
     def _trigger_refinement_evaluation(self) -> None:

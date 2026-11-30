@@ -2625,3 +2625,112 @@ def test_remove_button_still_hides_chip_with_type_indicator(panel, qtbot):
     assert blocker.args == ["hatsune miku"]
     assert "hatsune miku" in panel._hidden
     assert panel._tag_chips == []
+
+
+# tag_id=None タグ行 (KOHYA_DATASET 由来等) の解決済み id フォールバック (#1704) ------------
+
+
+@pytest.fixture
+def dataset_tags():
+    """学習データセット由来で tag_id=None 保存のタグ行 (ADR 0104 §3)。"""
+    return [
+        {"tag": "1girl", "tag_id": None, "model_name": "KOHYA_DATASET", "source": "AI"},
+        {"tag": "kariginu", "tag_id": None, "model_name": "KOHYA_DATASET", "source": "AI"},
+        {"tag": "unregistered", "tag_id": None, "model_name": "KOHYA_DATASET", "source": "AI"},
+    ]
+
+
+def _chip(panel, canonical):
+    return next(c for c in panel._tag_chips if c.canonical == canonical)
+
+
+def test_tag_id_none_rows_show_translation_via_resolved_id(panel, dataset_tags):
+    """解決済み tag_id で ja 切替時に翻訳を表示し、未登録タグは点線 (翻訳なし) にする。"""
+    panel.set_tags(dataset_tags, None, ["ja"], image_id=15)
+    panel.initialize_language_selector(["ja"])
+    panel._lang_combo.setCurrentText("ja")
+
+    panel.apply_tag_metadata(
+        {42: {"japanese": "1人の女の子"}},
+        {},
+        {},
+        resolved_tag_ids={"1girl": 42, "kariginu": 7},
+    )
+
+    assert _chip(panel, "1girl").text() == "1人の女の子"
+    assert not getattr(_chip(panel, "1girl"), "untranslated", False)
+    # tag DB 登録済みだが訳なし / tag DB 未登録 はどちらも点線 (翻訳なし)
+    assert getattr(_chip(panel, "kariginu"), "untranslated", False)
+    assert getattr(_chip(panel, "unregistered"), "untranslated", False)
+    assert _chip(panel, "unregistered").text() == "unregistered"
+
+
+def test_tag_id_none_unregistered_stays_original_in_english(panel, dataset_tags):
+    """英語表示では tag_id=None の未登録タグも原文・点線なし (従来どおり)。"""
+    panel.set_tags(dataset_tags, None, ["ja"], image_id=15)
+    panel.apply_tag_metadata({}, {}, {}, resolved_tag_ids={})
+
+    assert [c.text() for c in panel._tag_chips] == ["1girl", "kariginu", "unregistered"]
+    assert not any(getattr(c, "untranslated", False) for c in panel._tag_chips)
+
+
+def test_tag_id_none_rows_reflect_usage_counts_via_resolved_id(panel, dataset_tags):
+    """解決済み tag_id の usage_counts が canonical の頻度表示に反映される。"""
+    panel.set_tags(dataset_tags, image_id=15)
+
+    panel.apply_tag_metadata({}, {42: {"danbooru": 1234}}, {}, resolved_tag_ids={"1girl": 42})
+
+    assert panel._counts_by_canonical == {"1girl": {"danbooru": 1234}}
+    assert panel._metric_bar.isVisibleTo(panel)
+
+
+def test_tag_id_none_resolved_id_survives_phase1_image_switch(panel, dataset_tags):
+    """解決済み id は画像非依存キャッシュ: 別画像の phase 1 でも選択直後から訳を出す。"""
+    panel.set_tags(dataset_tags, None, ["ja"], image_id=15)
+    panel.initialize_language_selector(["ja"])
+    panel._lang_combo.setCurrentText("ja")
+    panel.apply_tag_metadata({42: {"ja": "1人の女の子"}}, {}, {}, resolved_tag_ids={"1girl": 42})
+
+    panel.set_tags(
+        [{"tag": "1girl", "tag_id": None, "model_name": "KOHYA_DATASET"}], None, ["ja"], image_id=16
+    )
+
+    assert _chip(panel, "1girl").text() == "1人の女の子"
+
+
+def test_tag_id_none_resolved_id_evicted_when_absent_from_result(panel, dataset_tags):
+    """表示中の tag_id=None 行が今回の解決結果に無ければ未登録確定としてキャッシュから退避する。"""
+    panel.set_tags(dataset_tags, image_id=15)
+    panel.apply_tag_metadata({}, {}, {}, resolved_tag_ids={"1girl": 42, "kariginu": 7})
+
+    panel.apply_tag_metadata({}, {}, {}, resolved_tag_ids={"kariginu": 7})
+
+    assert "1girl" not in panel._resolved_tag_ids
+    assert panel._resolved_tag_ids["kariginu"] == 7
+
+
+def test_translation_fix_dialog_opens_for_tag_id_none_row(panel, dataset_tags, monkeypatch):
+    """tag_id=None 行でも解決済み id の翻訳で「翻訳を修正」ダイアログを開ける。"""
+    panel.set_tags(dataset_tags, image_id=15)
+    panel.apply_tag_metadata({42: {"ja": "1人の女の子"}}, {}, {}, resolved_tag_ids={"1girl": 42})
+
+    captured: dict[str, object] = {}
+
+    class _StubDialog:
+        def __init__(self, canonical, translations, parent=None):
+            captured["canonical"] = canonical
+            captured["translations"] = dict(translations)
+
+        def exec(self):
+            from PySide6.QtWidgets import QDialog
+
+            return QDialog.DialogCode.Rejected
+
+    fallback: list[str] = []
+    monkeypatch.setattr(tpw, "TranslationFixDialog", _StubDialog)
+    monkeypatch.setattr(panel, "_open_translation_dialog", lambda canonical: fallback.append(canonical))
+
+    panel._open_translation_fix_dialog("1girl")
+
+    assert captured == {"canonical": "1girl", "translations": {"ja": "1人の女の子"}}
+    assert fallback == []
