@@ -35,6 +35,9 @@ class TagMetadataResult:
         translations: ``{tag_id: {language: translation}}``。
         usage_counts: ``{tag_id: {format_name: count}}`` (#990)。
         tag_types: ``{canonical: type名(小文字)}`` (#1056)。
+        resolved_tag_ids: ``{canonical: tag_id}``。``tag_id=None`` で保存されたタグ行
+            (KOHYA_DATASET 由来等、ADR 0104 §3) について canonical から解決した tag DB の
+            tag_id (#1704)。``translations`` / ``usage_counts`` はこの id でも引ける。
     """
 
     image_id: int
@@ -42,6 +45,7 @@ class TagMetadataResult:
     translations: dict[int, dict[str, str]] = field(default_factory=dict)
     usage_counts: dict[int, dict[str, int]] = field(default_factory=dict)
     tag_types: dict[str, str] = field(default_factory=dict)
+    resolved_tag_ids: dict[str, int] = field(default_factory=dict)
 
 
 def _extract_type_name(item: Any) -> str | None:
@@ -75,9 +79,29 @@ def resolve_tag_types(
     per-tag ループの N+1 は禁止 (#998)。取得失敗は空 dict (未分類扱い) に落とし、
     呼び出し側の表示を壊さない。キャンセルによるクエリ中断時は CancellationError を送出する。
     """
+    tag_types, _tag_ids = resolve_tag_types_and_ids(reader, canonicals, cancellation)
+    return tag_types
+
+
+def resolve_tag_types_and_ids(
+    reader: Any,
+    canonicals: list[str],
+    cancellation: CancellationController | None = None,
+) -> tuple[dict[str, str], dict[str, int]]:
+    """canonical -> (type 名, tag_id) を 1 回の batch 検索で解決する (#1056 / #1704)。
+
+    tag_id は保存経路 (`AnnotationRecordRepository`、``resolve_preferred=False``) と揃え、
+    alias を preferred へ置換せずタグ自身の id を採る。``tag`` の完全一致 (大小無視) を
+    ``source_tag`` 一致より優先する。per-tag ループの N+1 は禁止 (#998)。取得失敗は
+    両方空 dict に落とし、呼び出し側の表示を壊さない。キャンセルによるクエリ中断時は
+    CancellationError を送出する。
+
+    Returns:
+        ``({canonical: type名(小文字)}, {canonical: tag_id})``。
+    """
     unique = list(dict.fromkeys(c for c in canonicals if c))
     if not unique or reader is None:
-        return {}
+        return {}, {}
     from genai_tag_db_tools import search_tags_batch
 
     try:
@@ -87,20 +111,47 @@ def resolve_tag_types(
             logger.debug("Tag metadata query interrupted due to cancellation: {}", e)
             raise CancellationError("処理がキャンセルされました") from e
         logger.warning(f"タグ type の batch 解決に失敗 (未分類として表示): {e}")
-        return {}
+        return {}, {}
     tag_types: dict[str, str] = {}
+    tag_ids: dict[str, int] = {}
     for query, result in batch.items():
-        query_key = query.casefold()
-        for item in result.items:
-            tag_match = (item.tag or "").casefold() == query_key
-            source_match = (item.source_tag or "").casefold() == query_key
-            if not tag_match and not source_match:
-                continue
+        type_name, tag_id = _match_type_and_id(query, result.items)
+        if type_name:
+            tag_types[query] = type_name
+        if tag_id is not None:
+            tag_ids[query] = tag_id
+    return tag_types, tag_ids
+
+
+def _match_type_and_id(query: str, items: list[Any]) -> tuple[str | None, int | None]:
+    """検索結果から query と完全一致 (大小無視) する行の type 名と tag_id を選ぶ (#1704)。
+
+    type 名は一致行のうち最初に type を持つ行から採る (#1056 と同じ)。tag_id は ``tag``
+    一致を ``source_tag`` 一致より優先する。
+
+    Args:
+        query: 検索した canonical 文字列。
+        items: ``TagRecordPublic`` の一覧。
+
+    Returns:
+        ``(type名 or None, tag_id or None)``。
+    """
+    query_key = query.casefold()
+    type_name: str | None = None
+    tag_match_id: int | None = None
+    source_match_id: int | None = None
+    for item in items:
+        tag_match = (item.tag or "").casefold() == query_key
+        source_match = (item.source_tag or "").casefold() == query_key
+        if not tag_match and not source_match:
+            continue
+        if tag_match and tag_match_id is None:
+            tag_match_id = item.tag_id
+        elif source_match and source_match_id is None:
+            source_match_id = item.tag_id
+        if type_name is None:
             type_name = _extract_type_name(item)
-            if type_name:
-                tag_types[query] = type_name
-                break
-    return tag_types
+    return type_name, tag_match_id if tag_match_id is not None else source_match_id
 
 
 class TagMetadataWorker(LoRAIroWorkerBase[TagMetadataResult]):
@@ -169,7 +220,7 @@ class TagMetadataWorker(LoRAIroWorkerBase[TagMetadataResult]):
 
         クエリの合間で協調キャンセルを効かせる (#1024 と同型)。
         """
-        valid_tag_ids = [
+        stored_tag_ids = [
             tag_dict["tag_id"]
             for tag_dict in self._tags_list
             if isinstance(tag_dict, dict) and tag_dict.get("tag_id") is not None
@@ -179,6 +230,24 @@ class TagMetadataWorker(LoRAIroWorkerBase[TagMetadataResult]):
             for tag_dict in self._tags_list
             if isinstance(tag_dict, dict) and tag_dict.get("tag")
         ]
+        # tag_id=None で保存されたタグ行 (KOHYA_DATASET 由来等、ADR 0104 §3) の canonical (#1704)
+        canonicals_without_id = {
+            str(tag_dict["tag"])
+            for tag_dict in self._tags_list
+            if isinstance(tag_dict, dict) and tag_dict.get("tag") and tag_dict.get("tag_id") is None
+        }
+
+        # type 解決の batch 検索結果から tag_id=None 行の tag_id も補完する (追加クエリなし)
+        tag_types, tag_ids_by_canonical = resolve_tag_types_and_ids(
+            self._reader, canonicals, cancellation=self.cancellation
+        )
+        self._check_cancellation()
+        resolved_tag_ids = {
+            canonical: tag_id
+            for canonical, tag_id in tag_ids_by_canonical.items()
+            if canonical in canonicals_without_id
+        }
+        valid_tag_ids = list(dict.fromkeys([*stored_tag_ids, *resolved_tag_ids.values()]))
 
         translations: dict[int, dict[str, str]] = {}
         usage_counts: dict[int, dict[str, int]] = {}
@@ -200,12 +269,10 @@ class TagMetadataWorker(LoRAIroWorkerBase[TagMetadataResult]):
                     usage_counts[tag_id] = named
             self._check_cancellation()
 
-        tag_types = resolve_tag_types(self._reader, canonicals, cancellation=self.cancellation)
-        self._check_cancellation()
-
         logger.debug(
             f"tag metadata worker 完了: image_id={self._image_id}, gen={self._generation}, "
-            f"translations={len(translations)}, counts={len(usage_counts)}, types={len(tag_types)}"
+            f"translations={len(translations)}, counts={len(usage_counts)}, types={len(tag_types)}, "
+            f"resolved_ids={len(resolved_tag_ids)}"
         )
         return TagMetadataResult(
             image_id=self._image_id,
@@ -213,4 +280,5 @@ class TagMetadataWorker(LoRAIroWorkerBase[TagMetadataResult]):
             translations=translations,
             usage_counts=usage_counts,
             tag_types=tag_types,
+            resolved_tag_ids=resolved_tag_ids,
         )

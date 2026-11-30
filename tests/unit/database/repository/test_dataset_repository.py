@@ -232,6 +232,124 @@ def test_set_folder_trigger_word(repo: DatasetRepository) -> None:
     assert repo.get_version_snapshot(version_id).folders[0].trigger_word == "Kariginu"
 
 
+def _working_folder_with_texts(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> tuple[int, int, int]:
+    """確定済みの版 (トリガーワード Kariginu) と、そこから作った作業版のフォルダ ID を返す。"""
+    image_a = _insert_image(session_factory, "img-a")
+    image_b = _insert_image(session_factory, "img-b")
+    image_c = _insert_image(session_factory, "img-c")
+    dataset_id = repo.ensure_dataset("kariginu")
+    version_id = repo.create_version(dataset_id, "v01")
+    repo.add_folder(
+        version_id,
+        _folder(),
+        [
+            FolderImageSpec(image_id=image_a, file_stem="a", texts=[_text("Kariginu, 1girl")]),
+            FolderImageSpec(image_id=image_b, file_stem="b", texts=[_text("1girl, Kariginu")]),
+            FolderImageSpec(
+                image_id=image_c,
+                file_stem="c",
+                texts=[LearningTextSpec(extension=".caption", raw_text="Kariginu", elements=["Kariginu"])],
+            ),
+        ],
+    )
+    working = repo.create_working_version(dataset_id, base_version_id=version_id)
+    folder_id = repo.get_version_snapshot(working.id).folders[0].id
+    return version_id, working.id, folder_id
+
+
+def _elements_by_stem(repo: DatasetRepository, version_id: int) -> dict[str, list[str]]:
+    folder = repo.get_version_snapshot(version_id).folders[0]
+    return {image.file_stem: image.texts[0].elements for image in folder.images}
+
+
+def test_update_working_folder_settings_retargets_trigger_word(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """#1699: トリガーワードを変えると、.txt の先頭の旧トリガーワードを置き換え、無ければ先頭へ付ける。"""
+    version_id, working_id, folder_id = _working_folder_with_texts(repo, session_factory)
+
+    repo.update_working_folder_settings(folder_id, num_repeats=10, trigger_word=" Kari ")
+
+    folder = repo.get_version_snapshot(working_id).folders[0]
+    assert folder.trigger_word == "Kari"
+    assert folder.dir_name == "10_kariginu"
+    assert _elements_by_stem(repo, working_id) == {
+        "a": ["Kari", "1girl"],
+        # 先頭以外の旧トリガーワードは利用者のタグかもしれないので残す
+        "b": ["Kari", "1girl", "Kariginu"],
+        # .caption は書き換えない
+        "c": ["Kariginu"],
+    }
+    texts = {image.file_stem: image.texts[0] for image in folder.images}
+    assert texts["a"].is_edited is True
+    assert texts["a"].raw_text == "Kari, 1girl"
+    assert texts["c"].is_edited is False
+    # 派生元の確定済みの版は変わらない
+    assert _elements_by_stem(repo, version_id)["a"] == ["Kariginu", "1girl"]
+    assert repo.get_version_snapshot(version_id).folders[0].trigger_word == "Kariginu"
+
+
+def test_update_working_folder_settings_clears_trigger_word(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """#1699: トリガーワードを空にすると、先頭の旧トリガーワードを外す。"""
+    _, working_id, folder_id = _working_folder_with_texts(repo, session_factory)
+
+    repo.update_working_folder_settings(folder_id, num_repeats=10, trigger_word="")
+
+    assert repo.get_version_snapshot(working_id).folders[0].trigger_word is None
+    elements = _elements_by_stem(repo, working_id)
+    assert elements["a"] == ["1girl"]
+    assert elements["b"] == ["1girl", "Kariginu"]
+
+
+def test_update_working_folder_settings_changes_repeats_and_dir_name(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """#1699: 繰り返し回数を変えると、フォルダ名の先頭の数字も付け替え、学習テキストは変えない。"""
+    _, working_id, folder_id = _working_folder_with_texts(repo, session_factory)
+
+    repo.update_working_folder_settings(folder_id, num_repeats=3, trigger_word="Kariginu")
+
+    folder = repo.get_version_snapshot(working_id).folders[0]
+    assert (folder.num_repeats, folder.dir_name, folder.name) == (3, "3_kariginu", "kariginu")
+    assert all(not image.texts[0].is_edited for image in folder.images)
+
+
+def test_update_working_folder_settings_rejects_invalid_input(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """#1699: 確定済みの版・1 未満の繰り返し回数・別フォルダと重なる名前は拒否し、何も変えない。"""
+    version_id, working_id, folder_id = _working_folder_with_texts(repo, session_factory)
+    committed_folder_id = repo.get_version_snapshot(version_id).folders[0].id
+    with pytest.raises(ValueError, match="確定済みの版は編集できません"):
+        repo.update_working_folder_settings(committed_folder_id, num_repeats=3, trigger_word=None)
+    with pytest.raises(ValueError, match="1 以上"):
+        repo.update_working_folder_settings(folder_id, num_repeats=0, trigger_word=None)
+
+    # 同じ版に 5_kariginu を置き、繰り返し回数 5 への変更でフォルダ名が重なるようにする
+    with session_factory() as session:
+        session.add(
+            DatasetFolder(
+                version_id=working_id,
+                dir_name="5_kariginu",
+                name="kariginu",
+                num_repeats=5,
+                trigger_word=None,
+                position=1,
+            )
+        )
+        session.commit()
+    with pytest.raises(DatasetConflictError):
+        repo.update_working_folder_settings(folder_id, num_repeats=5, trigger_word="Kari")
+
+    folder = next(f for f in repo.get_version_snapshot(working_id).folders if f.id == folder_id)
+    assert (folder.num_repeats, folder.dir_name, folder.trigger_word) == (10, "10_kariginu", "Kariginu")
+    assert _elements_by_stem(repo, working_id)["a"] == ["Kariginu", "1girl"]
+
+
 def test_version_parent_is_recorded(repo: DatasetRepository) -> None:
     dataset_id = repo.ensure_dataset("kariginu")
     parent_id = repo.create_version(dataset_id, "v01")

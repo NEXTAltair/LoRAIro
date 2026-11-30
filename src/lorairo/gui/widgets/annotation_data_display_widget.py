@@ -286,9 +286,15 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
         translations: dict[int, dict[str, str]],
         usage_counts: dict[int, dict[str, int]],
         tag_types: dict[str, str],
+        resolved_tag_ids: dict[str, int] | None = None,
     ) -> None:
-        """worker で解決した翻訳/使用頻度/type を反映する (TagPanelWidget へ委譲、#1046)。"""
-        self._tag_panel.apply_tag_metadata(translations, usage_counts, tag_types)
+        """worker で解決した翻訳/使用頻度/type を反映する (TagPanelWidget へ委譲、#1046)。
+
+        ``resolved_tag_ids`` は tag_id=None 行の canonical→tag_id 解決結果 (#1704)。
+        """
+        self._tag_panel.apply_tag_metadata(
+            translations, usage_counts, tag_types, resolved_tag_ids=resolved_tag_ids
+        )
 
     def set_tag_metadata_pending(self, pending: bool) -> None:
         """翻訳メタデータの background 解決中フラグを設定する (TagPanelWidget へ委譲、#1054)。"""

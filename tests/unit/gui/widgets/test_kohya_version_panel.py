@@ -23,6 +23,7 @@ from lorairo.database.db_core import create_db_engine
 from lorairo.database.repository.dataset import (
     DatasetRepository,
     FolderImageSpec,
+    FolderSnapshot,
     FolderSpec,
     LearningTextSpec,
     TrainingConfigSpec,
@@ -37,6 +38,7 @@ from lorairo.database.schema import (
 )
 from lorairo.gui.widgets import kohya_version_panel as dialog_module
 from lorairo.gui.widgets.kohya_version_panel import KohyaVersionPanel
+from lorairo.gui.workers.kohya_version_workers import FolderSettingsChange
 
 pytestmark = [pytest.mark.unit, pytest.mark.gui]
 
@@ -482,6 +484,97 @@ def test_working_version_status_and_commit_discard_buttons(
     qtbot.waitUntil(lambda: dialog._worker_manager.get_active_worker_count() == 0, timeout=_TIMEOUT_MS)
 
 
+def test_create_working_edit_folder_settings_and_export(
+    qtbot: QtBot,
+    repo: DatasetRepository,
+    version_id: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1699: 取り込んだ版から作業版を作り、トリガーワード・繰り返し回数を直して確定すると書き出しに出る。"""
+    infos: list[str] = []
+    monkeypatch.setattr(dialog_module, "show_information", lambda _p, _t, text, *a: infos.append(text))
+    dialog = _open(qtbot, repo)
+    _select_first_version(qtbot, dialog)
+    # 確定済みの版は直接編集できず、作業版を作る操作だけが有効
+    assert dialog.create_working_button.isEnabled()
+    assert not dialog.edit_folders_button.isEnabled()
+
+    dialog.create_working_button.click()
+    # 作った作業版が選ばれ、編集できるようになる
+    qtbot.waitUntil(
+        lambda: (
+            dialog.version_table.rowCount() == 2
+            and dialog._detail is not None
+            and dialog._detail.version_id != version_id
+        ),
+        timeout=_TIMEOUT_MS,
+    )
+    qtbot.waitUntil(lambda: dialog.edit_folders_button.isEnabled(), timeout=_TIMEOUT_MS)
+    assert "作業版を作りました" in dialog.status_label.text()
+    # 1 データセットに作業版は 1 つまでなので、続けて作る操作は無効
+    assert not dialog.create_working_button.isEnabled()
+    working_id = dialog._detail.version_id
+    folder = dialog._detail.snapshot.folders[0]
+
+    asked: list[list[str]] = []
+
+    def fake_ask(folders: list[FolderSnapshot]) -> list[FolderSettingsChange]:
+        asked.append([f.dir_name for f in folders])
+        return [FolderSettingsChange(folder.id, 3, "Kariginu")]
+
+    monkeypatch.setattr(dialog, "_ask_folder_changes", fake_ask)
+    dialog.edit_folders_button.click()
+    qtbot.waitUntil(
+        lambda: (
+            dialog.folder_table.rowCount() == 1 and dialog.folder_table.item(0, 0).text() == "3_kariginu"
+        ),
+        timeout=_TIMEOUT_MS,
+    )
+    assert asked == [["10_kariginu"]]
+    assert dialog.folder_table.item(0, 1).text() == "3"
+    assert dialog.folder_table.item(0, 3).text() == "Kariginu"
+    assert "設定を保存しました" in dialog.status_label.text()
+
+    dialog.commit_working_button.click()
+    qtbot.waitUntil(lambda: dialog.version_table.item(1, 7).text() == "確定済", timeout=_TIMEOUT_MS)
+    out_dir = tmp_path / "out"
+    dialog.output_dir_edit.setText(str(out_dir))
+    dialog.export_button.click()
+    qtbot.waitUntil(lambda: bool(infos), timeout=_TIMEOUT_MS)
+
+    # 旧トリガーワード Kari を Kariginu に付け替え、フォルダ名と繰り返し回数も変わる
+    assert (out_dir / "3_kariginu" / "a.txt").read_text(encoding="utf-8") == "Kariginu, smile"
+    assert "num_repeats = 3" in (out_dir / "dataset_config.toml").read_text(encoding="utf-8")
+    # 取り込んだ版はそのまま
+    original = repo.get_version_snapshot(version_id).folders[0]
+    assert (original.dir_name, original.trigger_word) == ("10_kariginu", "Kari")
+    assert repo.get_version_snapshot(working_id).is_working is False
+
+
+def test_edit_folders_without_changes_saves_nothing(
+    qtbot: QtBot, repo: DatasetRepository, version_id: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1699: 値を変えずに保存したら worker を起こさない。キャンセルなら何もしない。"""
+    dataset_id = repo.ensure_dataset("kariginu")
+    repo.create_working_version(dataset_id, base_version_id=version_id)
+    dialog = _open(qtbot, repo)
+    qtbot.waitUntil(lambda: dialog.version_table.rowCount() == 2, timeout=_TIMEOUT_MS)
+    dialog.version_table.selectRow(1)
+    qtbot.waitUntil(lambda: dialog.edit_folders_button.isEnabled(), timeout=_TIMEOUT_MS)
+    started: list[str] = []
+    monkeypatch.setattr(dialog, "_start_worker", lambda worker_id, *a: started.append(worker_id))
+
+    monkeypatch.setattr(dialog, "_ask_folder_changes", lambda folders: None)
+    dialog.edit_folders_button.click()
+    monkeypatch.setattr(dialog, "_ask_folder_changes", lambda folders: [])
+    dialog.edit_folders_button.click()
+
+    assert started == []
+    assert dialog.status_label.text() == "フォルダの設定は変わっていません"
+    assert not dialog.is_busy
+
+
 def test_dialog_buttons_have_tooltips(qtbot: QtBot, repo: DatasetRepository) -> None:
     """Issue #1571: 主要アクションボタンにツールチップが設定されている。"""
     dialog = KohyaVersionPanel(repo)
@@ -492,6 +585,10 @@ def test_dialog_buttons_have_tooltips(qtbot: QtBot, repo: DatasetRepository) -> 
     assert dialog.revoke_tags_button.toolTip() != ""
     assert dialog.commit_working_button.toolTip() != ""
     assert dialog.discard_working_button.toolTip() != ""
+    assert dialog.create_working_button.toolTip() != ""
+    assert dialog.edit_folders_button.toolTip() != ""
+    # 起動時の一覧読み込みが終わる前に破棄すると QThread が実行中のまま消えて落ちるので待つ
+    qtbot.waitUntil(lambda: dialog._worker_manager.get_active_worker_count() == 0, timeout=_TIMEOUT_MS)
 
 
 def _is_gui_thread() -> bool:

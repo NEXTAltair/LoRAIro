@@ -65,7 +65,13 @@ class ImageFilterCriteriaSchema(BaseModel):
     start_date: str | None = Field(default=None, description="Inclusive start date/time in ISO 8601 form.")
     end_date: str | None = Field(default=None, description="Inclusive end date/time in ISO 8601 form.")
     include_untagged: bool = Field(default=False, description="Search only images without tags.")
-    include_nsfw: bool = Field(default=False, description="Include NSFW images in results.")
+    include_nsfw: bool = Field(
+        default=True,
+        description=(
+            "Include NSFW (R/X/XXX rated or nsfw/explicit tagged) images. Default true matches the GUI "
+            "search (#1702); pass false to exclude them."
+        ),
+    )
     include_unrated: bool = Field(default=True, description="Include images without any rating rows.")
     only_unrated: bool = Field(default=False, description="Search only images without ratings.")
     missing_model_litellm_id: str | None = Field(
@@ -2418,7 +2424,11 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     "images search": ToolSpec(
         name="images search",
         path="images search",
-        summary="Search images by JSON query. Returns image_ids for use with export create or tags commands.",
+        summary=(
+            "Search images by JSON query. Returns image_ids for use with export create or tags commands. "
+            "R/X/XXX images are included by default like the GUI search; "
+            'pass "include_nsfw": false to exclude them.'
+        ),
         read_only=True,
         side_effects=("db_read",),
         inputs=(
@@ -2454,7 +2464,15 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                     _f("score_max", "float?"),
                     _f("only_unrated", "bool", default=False),
                     _f("missing_model", "str?"),
-                    _f("include_nsfw", "bool", default=False),
+                    _f(
+                        "include_nsfw",
+                        "bool",
+                        default=True,
+                        description=(
+                            "Include R/X/XXX rated and nsfw/explicit tagged images (default true, "
+                            "same as the GUI search, #1702). Pass false to exclude them."
+                        ),
+                    ),
                     _f(
                         "width_min",
                         "int?",
