@@ -103,6 +103,13 @@ class ProgressStateService:
 
         self._show_canceled_message("バッチ登録")
 
+    def on_dataset_import_canceled(self, worker_id: str) -> None:
+        """学習データセット取り込みの中止時の進捗表示 (#1700)。"""
+        logger.info(f"データセット取り込みキャンセル: worker_id={worker_id}")
+        self.finish_progress(worker_id)
+
+        self._show_canceled_message("データセット取り込み")
+
     def on_batch_annotation_canceled(self, worker_id: str) -> None:
         """バッチアノテーションキャンセル時の進捗表示"""
         logger.info(f"バッチアノテーションキャンセル: worker_id={worker_id}")

@@ -95,3 +95,28 @@ def test_worker_service_dataset_import_signals_reach_main_window(main_window, mo
 def test_menu_action_is_named_import(main_window):
     assert main_window.actionRegisterImages.text() == "取り込み…"
     assert main_window.actionRegisterImages.shortcut().toString() == "Ctrl+I"
+
+
+@pytest.mark.integration
+@pytest.mark.gui
+def test_dataset_import_cancel_reruns_search_and_shows_canceled_status(main_window, monkeypatch, qtbot):
+    """#1700: 取り込みの中止終端で、一覧を読み直しステータスバーに中止を表示する。"""
+    from lorairo.gui.workers.terminal import CancelReason, WorkerOutcome, WorkerTerminalEvent
+
+    calls = []
+    monkeypatch.setattr(main_window.search_tab, "load_images_from_db", lambda: calls.append("search"))
+    worker_id = "dataset_import_cancel01"
+    service = main_window.worker_service
+    service.current_dataset_import_worker_id = worker_id
+    with qtbot.waitSignal(service.dataset_import_canceled, timeout=2000) as blocker:
+        service._on_worker_terminal(
+            WorkerTerminalEvent(
+                worker_id=worker_id,
+                worker_type="dataset_import",
+                outcome=WorkerOutcome.CANCELED,
+                cancel_reason=CancelReason.USER_REQUESTED,
+            )
+        )
+    assert blocker.args == [worker_id]
+    assert calls == ["search"]
+    assert main_window.statusBar().currentMessage() == "データセット取り込みをキャンセルしました"

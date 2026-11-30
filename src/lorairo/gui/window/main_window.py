@@ -2005,6 +2005,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # 学習データセットの取り込みも同じ受け取り口で知らせる (#1680)
         self.worker_service.dataset_import_finished.connect(self._on_dataset_import_finished)
         self.worker_service.dataset_import_error.connect(self._on_dataset_import_error)
+        self.worker_service.dataset_import_canceled.connect(self._on_dataset_import_canceled)
 
         # Batch import の完了/エラー/キャンセルは BatchJobsPanel が self-wire し所有する (#874)。
         # MainWindow は BatchJobsPanel からの glue シグナル経由で error_notification /
@@ -2140,6 +2141,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """学習データセットの取り込み失敗を、画像の登録と同じ形のダイアログで知らせる (#1680)。"""
         if self.result_handler_service:
             self.result_handler_service.handle_import_error(IMPORT_ERROR_TITLE, error_message)
+
+    @Slot(str)
+    def _on_dataset_import_canceled(self, worker_id: str) -> None:
+        """学習データセットの取り込み中止を知らせ、一覧を読み直す (#1700)。
+
+        作りかけの版は削除されるが、中止までに登録した画像は残るので検索をやり直す。
+        """
+        self._delegate_to_progress_state("on_dataset_import_canceled", worker_id)
+        self._reload_search_after_import(refresh_dataset_usage=True)
 
     def _reload_search_after_import(self, *, refresh_dataset_usage: bool) -> None:
         """取り込み完了後に、いまの条件で検索をやり直す (#1680)。

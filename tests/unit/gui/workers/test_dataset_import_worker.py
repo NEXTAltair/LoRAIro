@@ -197,3 +197,42 @@ def test_execute_reports_granular_progress(tmp_path, result):
     assert 95 in percentages
     assert percentages[-1] == 100
     assert len(percentages) >= 5
+
+
+def test_run_emits_canceled_when_cancel_requested_during_import(qtbot, tmp_path, result):
+    """#1700: 取り込み中に中止すると、service の中止確認で止まり canceled を発行する。"""
+    worker = _make_worker(tmp_path, [])
+
+    def import_directory(root, plan, check_cancel=None):
+        # 1 枚目の登録後に中止が要求された状況を再現する
+        worker.cancel()
+        assert check_cancel is not None
+        check_cancel()
+        return result
+
+    with patch(_SERVICE) as service_cls, patch(_REPO):
+        service = service_cls.return_value
+        service.propose_plan.return_value = _plan()
+        service.import_directory.side_effect = import_directory
+        finished: list[object] = []
+        worker.finished.connect(finished.append)
+        with qtbot.waitSignal(worker.canceled, timeout=5000):
+            worker.run()
+    assert finished == []
+
+
+def test_run_keeps_result_when_cancel_arrives_after_finalize(qtbot, tmp_path, result):
+    """#1700: 版の確定後に届いた中止では結果を捨てず finished を発行する。"""
+    worker = _make_worker(tmp_path, [])
+
+    def import_directory(root, plan, check_cancel=None):
+        worker.cancel()  # 確定後 (service が返る直前) に中止が届いた
+        return result
+
+    with patch(_SERVICE) as service_cls, patch(_REPO):
+        service = service_cls.return_value
+        service.propose_plan.return_value = _plan()
+        service.import_directory.side_effect = import_directory
+        with qtbot.waitSignal(worker.finished, timeout=5000) as blocker:
+            worker.run()
+    assert blocker.args == [result]
