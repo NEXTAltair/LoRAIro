@@ -38,13 +38,13 @@ class _FakeDbManager:
 
 
 class _FakeCaptionWriteService:
-    """update_caption 呼び出しを記録する fake。"""
+    """save_manual_caption 呼び出しを記録する fake (#1698 で update_caption から移行)。"""
 
     def __init__(self, *, result: bool = True) -> None:
         self.result = result
         self.updated: list[tuple[int, str]] = []
 
-    def update_caption(self, image_id: int, caption: str) -> bool:
+    def save_manual_caption(self, image_id: int, caption: str) -> bool:
         self.updated.append((image_id, caption))
         return self.result
 
@@ -220,3 +220,95 @@ def test_tag_move_to_caption_signal_connected_after_set_db_manager(qtbot, monkey
 
     assert caption_service.updated == [(7, "base, caption candidate")]
     assert db_manager.rejected == [(7, "caption candidate", "incorrect")]
+
+
+# タグ → キャプション移動: reject 済みの同文手動行 (#1698) ---------------------
+
+
+class _RealCaptionDbManager:
+    """in-memory SQLite の AnnotationRepository を持つ db_manager (#1698)。
+
+    caption の保存は実 SQLite に書き、タグの soft-reject は記録だけする。
+    """
+
+    def __init__(self, annotation_repo, manual_model_id: int) -> None:
+        self.annotation_repo = annotation_repo
+        self._manual_model_id = manual_model_id
+        self.rejected: list[tuple[int, str, str]] = []
+
+    def get_manual_edit_model_id(self) -> int:
+        return self._manual_model_id
+
+    def soft_reject_tag(self, image_id: int, tag: str, reason: str = "incorrect") -> None:
+        self.rejected.append((image_id, tag, reason))
+
+
+def test_tag_move_to_caption_restores_rejected_manual_caption_with_same_text(qtbot, monkeypatch) -> None:
+    """reject 済み手動行と同じ文章をタグから移動すると、その行が採用状態に戻る (#1698)。"""
+    import datetime
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from lorairo.database.repository.annotation_record import AnnotationRepository
+    from lorairo.database.schema import (
+        MANUAL_EDIT_LITELLM_ID,
+        MANUAL_EDIT_NAME,
+        Base,
+        Caption,
+        Image,
+        Model,
+    )
+    from lorairo.gui.services.image_db_write_service import ImageDBWriteService
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(engine)
+    with session_factory() as session:
+        image = Image(
+            uuid="move-caption-uuid",
+            phash="move-caption-phash",
+            original_image_path="/tmp/move.png",
+            stored_image_path="/tmp/move.png",
+            width=64,
+            height=64,
+            format="PNG",
+            extension=".png",
+            filename="move.png",
+        )
+        model = Model(name=MANUAL_EDIT_NAME, provider="manual", litellm_model_id=MANUAL_EDIT_LITELLM_ID)
+        session.add_all([image, model])
+        session.flush()
+        image_id, manual_model_id = image.id, model.id
+        session.add(
+            Caption(
+                image_id=image_id,
+                model_id=manual_model_id,
+                caption="trigger phrase",
+                rejected_at=datetime.datetime(2026, 6, 11, tzinfo=datetime.UTC),
+                reject_reason="incorrect",
+                existing=False,
+                is_edited_manually=True,
+            )
+        )
+        session.commit()
+
+    repo = AnnotationRepository(session_factory=session_factory)
+    repo.merged_reader = None
+    repo._merged_reader_initialized = True
+    db_manager = _RealCaptionDbManager(repo, manual_model_id)
+
+    widget = SelectedImageDetailsWidget()
+    qtbot.addWidget(widget)
+    monkeypatch.setattr(widget, "_reload_current_image", lambda: None)
+    widget._db_manager = db_manager  # type: ignore[assignment]
+    widget._image_db_write_service = ImageDBWriteService(db_manager)  # type: ignore[arg-type]
+    widget.current_image_id = image_id
+    widget.annotation_display.current_data.caption = ""
+
+    widget._on_tag_move_to_caption("trigger phrase")
+
+    with session_factory() as session:
+        rows = session.execute(select(Caption).where(Caption.image_id == image_id)).scalars().all()
+    assert [(r.caption, r.rejected_at, r.reject_reason) for r in rows] == [("trigger phrase", None, None)]
+    assert db_manager.rejected == [(image_id, "trigger phrase", "incorrect")]
