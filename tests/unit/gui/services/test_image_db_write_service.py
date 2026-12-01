@@ -170,17 +170,6 @@ class TestImageDBWriteService:
 
         assert result is False
 
-    def test_update_caption_db_error_returns_false(self, service, mock_db_manager):
-        """update_caption の DB エラーも False を返す (#1062)"""
-        from sqlalchemy.exc import SQLAlchemyError
-
-        mock_db_manager.annotation_repo.save_annotations.side_effect = SQLAlchemyError("locked")
-        mock_db_manager.get_manual_edit_model_id.return_value = 42
-
-        result = service.update_caption(1, "a caption")
-
-        assert result is False
-
     def test_update_score_unexpected_exception_propagates(self, service, mock_db_manager):
         """update_score の予期しない例外は伝播する (#1062)"""
         mock_db_manager.annotation_repo.save_annotations.side_effect = AttributeError("bug")

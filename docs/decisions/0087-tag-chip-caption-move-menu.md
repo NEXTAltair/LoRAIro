@@ -18,7 +18,7 @@ tags: [GUI, Tags, Captions]
 未一致の長文を対象とした隔離キューや自動降格判定は新設しない。既存のタグチップ右クリックメニューを操作ハブとして拡張する。
 
 - **「別のタグに置換…」**: 入力ダイアログで置換先を受け取り、既存の `tag_replace_requested(from, to)` と `replace_tag_for_images_batch` の経路へ流す。
-- **「キャプションに移動」**: 現在表示中のキャプション投影文字列の末尾へ `, ` 区切りでタグ文字列を追記し、既存の `ImageDBWriteService.update_caption` で新しいキャプション行として保存する。
+- **「キャプションに移動」**: 現在表示中のキャプション投影文字列の末尾へ `, ` 区切りでタグ文字列を追記し、`ImageDBWriteService.save_manual_caption` で新しいキャプション行として保存する。
 - **移動元タグの論理却下(soft-reject)**: キャプションの保存が成功した場合に限り、移動元タグを `reject_reason='incorrect'` で論理却下する。
 
 ## Rationale
