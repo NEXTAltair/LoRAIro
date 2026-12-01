@@ -632,15 +632,50 @@ def _ensure_model_types_seeded(engine: Engine) -> None:
         logger.info(f"Seeded model_types rows: {', '.join(model.name for model in missing)}")
 
 
+_MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+
+
+class MigrationScriptsUnreadableError(OSError):
+    """マイグレーションスクリプトのディレクトリを読み取れなかったことを示す (Issue #1716)。
+
+    alembic は versions ディレクトリの走査で OSError を黙って無視するため、読み取りに
+    失敗すると revision map が空になり「Can't locate revision」と誤報告する。その誤報告の
+    代わりに、I/O エラーであることが分かる形で送出する。
+    """
+
+
+def _ensure_migration_scripts_readable() -> None:
+    """versions ディレクトリを列挙できて、スクリプトが 1 つ以上あることを確かめる。
+
+    alembic の走査と同じく ``os.scandir`` (``Path.iterdir`` の内部) で読むので、alembic が
+    黙って空とみなす失敗をここでは例外として拾える。
+
+    Raises:
+        MigrationScriptsUnreadableError: 列挙が OSError になった、または .py が 1 つも見えない場合。
+    """
+    versions_dir = _MIGRATIONS_DIR / "versions"
+    try:
+        has_script = any(entry.suffix == ".py" for entry in versions_dir.iterdir())
+    except OSError as exc:
+        raise MigrationScriptsUnreadableError(
+            exc.errno,
+            f"マイグレーションスクリプトのディレクトリを読み取れません ({exc.strerror})",
+            str(versions_dir),
+        ) from exc
+    if not has_script:
+        raise MigrationScriptsUnreadableError(
+            f"マイグレーションスクリプトが 1 つも見つかりません: {versions_dir}"
+        )
+
+
 def _make_alembic_config(project_db_path: Path) -> Any:
     """Create an Alembic config pinned to the given project database."""
     from alembic.config import Config
 
-    migrations_dir = Path(__file__).resolve().parent / "migrations"
     alembic_config = Config()
     alembic_config.set_main_option(
         "script_location",
-        str(migrations_dir),
+        str(_MIGRATIONS_DIR),
     )
     alembic_config.set_main_option(
         "sqlalchemy.url",
@@ -662,15 +697,29 @@ def _has_alembic_version_table(engine: Engine) -> bool:
 def _stamp_alembic_head(project_db_path: Path) -> None:
     """Mark a metadata-created DB as current with the migration graph."""
     from alembic import command
+    from alembic.util.exc import CommandError
 
-    command.stamp(_make_alembic_config(project_db_path), "head")
+    _ensure_migration_scripts_readable()
+    try:
+        command.stamp(_make_alembic_config(project_db_path), "head")
+    except CommandError:
+        # 走査が一時的に失敗して revision を見失った場合は I/O エラーとして報告し直す (Issue #1716)
+        _ensure_migration_scripts_readable()
+        raise
 
 
 def _upgrade_alembic_head(project_db_path: Path) -> None:
     """Apply pending migrations to an Alembic-managed project database."""
     from alembic import command
+    from alembic.util.exc import CommandError
 
-    command.upgrade(_make_alembic_config(project_db_path), "head")
+    _ensure_migration_scripts_readable()
+    try:
+        command.upgrade(_make_alembic_config(project_db_path), "head")
+    except CommandError:
+        # 走査が一時的に失敗して revision を見失った場合は I/O エラーとして報告し直す (Issue #1716)
+        _ensure_migration_scripts_readable()
+        raise
 
 
 def _prepare_project_database(project_db_path: Path) -> Engine:
