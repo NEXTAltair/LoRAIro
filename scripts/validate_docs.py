@@ -2,11 +2,11 @@
 """Documentation validation script.
 
 Validates that documentation files (CLAUDE.md, docs/*.md) reference
-valid file paths and that service counts match actual codebase structure.
+valid file paths and that every service module is listed in docs/services.md.
 
 Usage:
     python scripts/validate_docs.py                    # Full validation
-    python scripts/validate_docs.py --check-services   # Service count only
+    python scripts/validate_docs.py --check-services   # Service catalog coverage only
     python scripts/validate_docs.py --check-paths      # File paths only
 """
 
@@ -98,62 +98,57 @@ class DocValidator:
         return ValidationResult(passed=True, message=f"All {total_paths} file paths are valid")
 
     def validate_service_counts(self) -> ValidationResult:
-        """Validate service count matches actual files.
+        """Validate every service module is listed in docs/services.md.
+
+        件数の期待値は持たない。実モジュールを数え、各モジュールのパスが
+        ``docs/services.md`` に載っているかを検査する (手で直す定数を無くすため)。
+        存在しないパスを載せている逆方向のずれは ``validate_file_paths`` が検出する。
 
         Returns:
             ValidationResult with check status
         """
         print("Validating service counts...")
 
-        # Count actual service files
-        services_dir = self.project_root / "src" / "lorairo" / "services"
-        gui_services_dir = self.project_root / "src" / "lorairo" / "gui" / "services"
-
-        business_services = [
-            f for f in services_dir.glob("*.py") if f.name != "__init__.py" and not f.name.startswith("_")
-        ]
-
-        gui_services = [
-            f
-            for f in gui_services_dir.glob("*.py")
-            if f.name != "__init__.py" and not f.name.startswith("_")
-        ]
-
-        actual_count = len(business_services) + len(gui_services)
-
-        # Reviewed inventory through CLI resume/diagnostic services (#1402):
-        # annotation_run_ledger, duplicate_report_service and tag_health_service add three modules.
-        # folder_common_tags adds one module for subfolder common tags on import (#1409 / #1448).
-        # db_maintenance_check_service adds the read-only maintenance check (#1358 / ADR 0099).
-        # crop_batch_service and crop_rect_jsonl_provider add bulk crop creation (#1340 / ADR 0103).
-        # dataset_version_diff adds one module for comparing Kohya dataset versions (#1455).
-        # image_comparison adds the read-only two-image tag/caption comparison (#1399 / #1484).
-        # generation_metadata_parser adds generation metadata reading/parsing (#1481 / ADR 0105).
-        # annotation_execution_policy controls local model admission (#1612).
-        # crop_detect_provider runs bulk crop detection (#1613).
-        # crop_review_targets selects crop children for CLI review (#1633).
-        # caption_batch_edit, dataset_version_build_service, project_merge_service,
-        # project_transfer_service and search_condition_summary were added without updating this count.
-        # quality_issue_detection_service was removed with the results tab (#1688).
-        expected_business_count = 68
-        expected_gui_count = 9
-        expected_count = expected_business_count + expected_gui_count
-
-        if actual_count != expected_count:
+        service_dirs = {
+            "business": Path("src") / "lorairo" / "services",
+            "GUI": Path("src") / "lorairo" / "gui" / "services",
+        }
+        catalog_file = self.project_root / "docs" / "services.md"
+        if not catalog_file.exists():
             return ValidationResult(
                 passed=False,
-                message=f"Service count mismatch: expected {expected_count}, found {actual_count}",
-                details=[
-                    f"Business services: {len(business_services)} (expected {expected_business_count})",
-                    f"GUI services: {len(gui_services)} (expected {expected_gui_count})",
-                ],
+                message=f"Service catalog missing: {catalog_file}",
+            )
+        catalog = catalog_file.read_text()
+
+        counts: dict[str, int] = {}
+        unlisted: list[str] = []
+        for label, relative_dir in service_dirs.items():
+            modules = sorted(
+                f
+                for f in (self.project_root / relative_dir).glob("*.py")
+                if f.name != "__init__.py" and not f.name.startswith("_")
+            )
+            counts[label] = len(modules)
+            unlisted.extend(
+                f"{(relative_dir / f.name).as_posix()} is not listed in docs/services.md"
+                for f in modules
+                if f"`{(relative_dir / f.name).as_posix()}`" not in catalog
+            )
+
+        total = sum(counts.values())
+        if unlisted:
+            return ValidationResult(
+                passed=False,
+                message=f"Found {len(unlisted)} service modules missing from docs/services.md",
+                details=unlisted,
             )
 
         return ValidationResult(
             passed=True,
             message=(
-                f"Service count matches: {actual_count} services "
-                f"({expected_business_count} business + {expected_gui_count} GUI)"
+                f"All {total} service modules are listed in docs/services.md "
+                f"({counts['business']} business + {counts['GUI']} GUI)"
             ),
         )
 
@@ -205,7 +200,7 @@ def main() -> int:
     parser.add_argument(
         "--check-services",
         action="store_true",
-        help="Check service counts only",
+        help="Check service catalog coverage only",
     )
     parser.add_argument(
         "--check-paths",

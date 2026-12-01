@@ -107,6 +107,11 @@ Qt 依存のないビジネスロジックサービス群である。CLI、GUI�
 - **目的**: 画像 ID をキーとしたペイロードから、AI アノテーション結果を DB へ保存する
 - **操作**: プロバイダーバッチおよび正規化済みアノテーション結果の保存、スキップ・エラー件数の集計
 
+#### AnnotationRunLedger
+- **パス**: `src/lorairo/services/annotation_run_ledger.py`
+- **クラス**: `AnnotationRunLedger`
+- **目的**: CLI のアノテーション再開用に、実行の進捗をプロジェクト配下の SQLite へ永続化する(opt-in)。送信前に commit し、送信結果が不明な画像は自動再送しない
+
 #### ModerationPreflightService
 - **パス**: `src/lorairo/services/moderation_preflight_service.py`
 - **目的**: WebAPI アノテーション送信前に OpenAI moderation preflight を実行する。画像ごとに moderation モデルを通し、フラグ付き画像を送信対象から除外する
@@ -146,6 +151,16 @@ Qt 依存のないビジネスロジックサービス群である。CLI、GUI�
 - **パス**: `src/lorairo/services/crop_detect_provider.py`
 - **クラス**: `DetectorCropRectProvider`(検出器境界: `ObjectDetector`、実装: `LibObjectDetector`)
 - **目的**: `image-annotator-lib` の物体検出器(`person`、`face`、`head`)で矩形を決める `CropRectProvider`(ADR 0110)。余白、閾値、最小長辺、既存クロップとの IoU を判定し、作成対象外の矩形は理由コード付き候補として返す。検出 0 件や失敗は `CropRectNotice` で通知し、ライブラリ本体は検出実行時までインポートしない
+
+#### crop_service(Qt-free)
+- **パス**: `src/lorairo/services/crop_service.py`
+- **関数**: `create_crop_image()`、`get_crop_source_info()`
+- **目的**: クロップ画像(親画像の一部を切り出した独立画像)を 1 件作成する(ADR 0092)。矩形の出所を知らず、GUI の手動選択も物体検出も同じ関数を呼ぶ
+
+#### crop_review_targets(Qt-free)
+- **パス**: `src/lorairo/services/crop_review_targets.py`
+- **関数**: `resolve_crop_child_image_ids()`
+- **目的**: クロップ子画像を注釈チェックの対象画像 ID 集合へ解決する(ADR 0092)
 
 #### ExportOverlay(Qt-free)
 - **パス**: `src/lorairo/services/export_overlay.py`
@@ -198,6 +213,11 @@ Qt 依存のないビジネスロジックサービス群である。CLI、GUI�
 - **パス**: `src/lorairo/services/search_models.py`
 - **目的**: 検索用のデータモデルを定義する
 
+#### search_condition_summary(ヘルパー)
+- **パス**: `src/lorairo/services/search_condition_summary.py`
+- **関数**: `describe_search_conditions()`
+- **目的**: 検索条件の表示名を作る対応表。検索パネルの「効いている条件」一覧と条件の説明文の両方がここから作る
+
 ### 状態管理
 
 #### SelectionStateService
@@ -211,6 +231,16 @@ Qt 依存のないビジネスロジックサービス群である。CLI、GUI�
 - **パス**: `src/lorairo/services/db_maintenance_check_service.py`
 - **クラス**: `DbMaintenanceCheckService`
 - **目的**: Provider Batch の DB 状態の整合性と、画像実ファイルの欠損を読み取り専用で点検する(`maintenance check`、ADR 0099)
+
+#### DuplicateReportService(Qt-free)
+- **パス**: `src/lorairo/services/duplicate_report_service.py`
+- **クラス**: `DuplicateReportService`
+- **目的**: 保存済みの 64 bit pHash から、重複候補を読み取り専用で件数上限付きに集計する
+
+#### TagHealthService(Qt-free)
+- **パス**: `src/lorairo/services/tag_health_service.py`
+- **クラス**: `TagHealthService`
+- **目的**: 保存済みタグの統計と、表記ゆれ・不足タグの控えめな提案を読み取り専用で返す
 
 #### DateFormatter
 - **パス**: `src/lorairo/services/date_formatter.py`
@@ -399,6 +429,18 @@ Qt 依存の GUI サービス群である。Signal/Slot によるウィジェッ
 - **統合**: `MainWindow` へ統合済み
 - **シグナル**: 検索結果およびフィルタ状態の変更通知
 
+### クロップ
+
+#### CropDialogLauncher
+- **パス**: `src/lorairo/gui/services/crop_dialog_launcher.py`
+- **クラス**: `CropDialogLauncher`
+- **目的**: クロップ作成ダイアログの起動と保存配線を集約する。タブと `MainWindow` は `crop_requested(image_id)` を上げるだけにする
+
+#### CropRelationService
+- **パス**: `src/lorairo/gui/services/crop_relation_service.py`
+- **クラス**: `CropRelationService`
+- **目的**: クロップの親子関係を詳細カラム表示用の `RelatedImageEntry` へ射影する薄い変換層
+
 ### パイプライン制御
 
 #### PipelineControlService
@@ -417,6 +459,11 @@ Qt 依存の GUI サービス群である。Signal/Slot によるウィジェッ
 - **パス**: `src/lorairo/gui/services/result_handler_service.py`
 - **クラス**: `ResultHandlerService`
 - **目的**: 処理結果のハンドリングと UI 反映を担う
+
+#### operation_events
+- **パス**: `src/lorairo/gui/services/operation_events.py`
+- **クラス**: `OperationType`、`OperationOutcome`、`OperationContext`、`WorkerOperationEvent`
+- **目的**: ワーカーの終了事実から導く操作ライフサイクルイベント(種別・結果・現行/陳腐化の判定)の型定義
 
 ### データベース統合
 
