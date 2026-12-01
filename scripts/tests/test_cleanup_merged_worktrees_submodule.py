@@ -1,4 +1,4 @@
-"""submodule を含む merged worktree の cleanup 扱い (#1724) を一時 git repo で検証する。"""
+"""submodule を含む merged worktree は自動削除せず、手動手順付きで skip する (#1724)。一時 git repo で検証する。"""
 
 import subprocess
 import sys
@@ -68,39 +68,28 @@ def no_real_gh(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_git_refuses_submodule_worktree_without_force(repo: Path) -> None:
+    """自動削除しない理由の前提: git は初期化済み submodule を含む worktree の削除を拒否する。"""
     worktree = add_worktree(repo, "refuse", with_submodule=True)
     result = cleanup.remove_worktree(worktree, repo=repo, force=False)
     assert result.returncode != 0
     assert worktree.path.exists()
 
 
-def test_clean_submodule_worktree_is_removed_with_force(repo: Path) -> None:
+def test_clean_submodule_worktree_is_skipped_with_manual_steps(repo: Path) -> None:
     worktree = add_worktree(repo, "clean-sub", with_submodule=True)
     assert cleanup.has_submodule_checkout(worktree.path)
 
     assessment = assess(repo, worktree)
 
     assert assessment is not None
-    assert assessment.remove
-    assert assessment.force
-    assert "submodule" in assessment.reason
-    result = cleanup.remove_worktree(worktree, repo=repo, force=assessment.force)
-    assert result.returncode == 0, result.stderr
-    assert not worktree.path.exists()
+    assert not assessment.remove
+    assert "contains submodule checkout" in assessment.reason
+    assert f"git -C {worktree.path} status --porcelain" in assessment.reason
+    assert f"git worktree remove --force {worktree.path}" in assessment.reason
+    assert "deinit" not in assessment.reason
 
 
-def test_uninitialized_submodule_worktree_needs_no_force(repo: Path) -> None:
-    worktree = add_worktree(repo, "plain-sub", with_submodule=False)
-    assert not cleanup.has_submodule_checkout(worktree.path)
-
-    assessment = assess(repo, worktree)
-
-    assert assessment is not None
-    assert assessment.remove
-    assert not assessment.force
-
-
-def test_untracked_file_inside_submodule_is_skipped(repo: Path) -> None:
+def test_dirty_submodule_worktree_is_also_skipped(repo: Path) -> None:
     worktree = add_worktree(repo, "dirty-sub", with_submodule=True)
     (worktree.path / "libs" / "sub" / "scratch.txt").write_text("wip\n", encoding="utf-8")
 
@@ -108,100 +97,30 @@ def test_untracked_file_inside_submodule_is_skipped(repo: Path) -> None:
 
     assert assessment is not None
     assert not assessment.remove
-    assert "uncommitted" in assessment.reason
-    assert worktree.path.exists()
 
 
-def test_untracked_file_is_detected_even_if_user_hides_untracked_files(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """グローバル設定 status.showUntrackedFiles=no でも未追跡ファイルを差分として扱う。"""
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", "status.showUntrackedFiles")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "no")
-    worktree = add_worktree(repo, "hidden-untracked", with_submodule=True)
-    (worktree.path / "libs" / "sub" / "scratch.txt").write_text("wip\n", encoding="utf-8")
+def test_uninitialized_submodule_worktree_is_removable(repo: Path) -> None:
+    worktree = add_worktree(repo, "plain-sub", with_submodule=False)
+    assert not cleanup.has_submodule_checkout(worktree.path)
 
     assessment = assess(repo, worktree)
 
     assert assessment is not None
-    assert not assessment.remove
+    assert assessment.remove
+    result = cleanup.remove_worktree(worktree, repo=repo, force=False)
+    assert result.returncode == 0, result.stderr
+    assert not worktree.path.exists()
 
 
-def test_submodule_stash_is_skipped(repo: Path) -> None:
-    """submodule の gitdir は worktree と共に消えるため、stash があれば自動 --force しない。"""
-    worktree = add_worktree(repo, "stash-sub", with_submodule=True)
-    sub = worktree.path / "libs" / "sub"
-    (sub / "README").write_text("stashed\n", encoding="utf-8")
-    git(sub, "stash", "push", "-q")
-    assert not cleanup.has_local_changes(worktree.path)
-
-    assessment = assess(repo, worktree)
-
-    assert assessment is not None
-    assert not assessment.remove
-    assert "local-only history" in assessment.reason
-
-
-def test_submodule_unpushed_commit_is_skipped(repo: Path) -> None:
-    worktree = add_worktree(repo, "unpushed-sub", with_submodule=True)
-    sub = worktree.path / "libs" / "sub"
-    git(sub, "switch", "-q", "-c", "local-work")
-    (sub / "extra.txt").write_text("e\n", encoding="utf-8")
-    git(sub, "add", "extra.txt")
-    git(sub, "commit", "-q", "-m", "local only")
-    # コミット済みでも superproject 側は submodule ポインタ変更として差分になるため、
-    # ここでは履歴判定だけを直接確認する
-    assert cleanup.has_submodule_local_only_history(worktree.path)
-
-
-def test_submodule_annotated_tag_on_pushed_commit_is_skipped(repo: Path) -> None:
-    """tag オブジェクト自体の publish 状況は検証できないため、tag があれば skip する。"""
-    worktree = add_worktree(repo, "tag-sub", with_submodule=True)
-    git(worktree.path / "libs" / "sub", "tag", "-a", "-m", "local note", "v-local")
-    assert not cleanup.has_local_changes(worktree.path)
-
-    assessment = assess(repo, worktree)
-
-    assert assessment is not None
-    assert not assessment.remove
-    assert "local-only history" in assessment.reason
-
-
-def test_submodule_linked_worktree_is_skipped(repo: Path, tmp_path: Path) -> None:
-    """submodule の gitdir に別 checkout (linked worktree) が依存していれば skip する。"""
-    worktree = add_worktree(repo, "linked-sub", with_submodule=True)
-    sub = worktree.path / "libs" / "sub"
-    linked = tmp_path / "sub-linked"
-    git(sub, "worktree", "add", "-q", "--detach", str(linked))
-    (linked / "x.txt").write_text("x\n", encoding="utf-8")
-    git(linked, "add", "x.txt")
-    git(linked, "commit", "-q", "-m", "detached unpublished")
-    assert not cleanup.has_local_changes(worktree.path)
-
-    assessment = assess(repo, worktree)
-
-    assert assessment is not None
-    assert not assessment.remove
-    assert "local-only history" in assessment.reason
-
-
-def test_clean_pushed_submodule_has_no_local_only_history(repo: Path) -> None:
-    worktree = add_worktree(repo, "pushed-sub", with_submodule=True)
-    assert not cleanup.has_submodule_local_only_history(worktree.path)
-
-
-def test_modified_superproject_file_is_skipped(repo: Path) -> None:
-    worktree = add_worktree(repo, "dirty-top", with_submodule=True)
+def test_dirty_worktree_without_submodule_stays_silent(repo: Path) -> None:
+    """submodule を含まない worktree の既存挙動 (差分ありは対象外) を変えない。"""
+    worktree = add_worktree(repo, "dirty-plain", with_submodule=False)
     (worktree.path / "README").write_text("changed\n", encoding="utf-8")
 
-    assessment = assess(repo, worktree)
-
-    assert assessment is not None
-    assert not assessment.remove
+    assert assess(repo, worktree) is None
 
 
-def test_unmerged_worktree_is_not_reported(repo: Path) -> None:
+def test_unmerged_submodule_worktree_is_not_reported(repo: Path) -> None:
     worktree = add_worktree(repo, "unmerged", with_submodule=True)
     (worktree.path / "new.txt").write_text("n\n", encoding="utf-8")
     git(worktree.path, "add", "new.txt")
@@ -213,20 +132,25 @@ def test_unmerged_worktree_is_not_reported(repo: Path) -> None:
     assert assess(repo, ahead) is None
 
 
-def test_dry_run_prints_handling_for_each_case(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_main_never_removes_submodule_worktree_and_prints_skip(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], dry_run: bool
 ) -> None:
-    clean = add_worktree(repo, "clean-sub", with_submodule=True)
-    dirty = add_worktree(repo, "dirty-sub", with_submodule=True)
-    (dirty.path / "libs" / "sub" / "scratch.txt").write_text("wip\n", encoding="utf-8")
+    with_sub = add_worktree(repo, "with-sub", with_submodule=True)
+    without_sub = add_worktree(repo, "without-sub", with_submodule=False)
     monkeypatch.chdir(repo)
-    monkeypatch.setattr(sys, "argv", ["cleanup_merged_worktrees.py", "--dry-run", "--base", "main"])
+    argv = ["cleanup_merged_worktrees.py", "--base", "main", "--force"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--dry-run"] if dry_run else argv)
 
     assert cleanup.main() == 0
 
     out = capsys.readouterr().out
-    assert f"would remove {clean.path}" in out
-    assert "contains submodule checkout, clean verified" in out
-    assert f"skip {dirty.path}" in out
-    assert clean.path.exists()
-    assert dirty.path.exists()
+    assert f"skip {with_sub.path}" in out
+    assert "contains submodule checkout, not removed automatically" in out
+    assert with_sub.path.exists()
+    if dry_run:
+        assert f"would remove {without_sub.path}" in out
+        assert without_sub.path.exists()
+    else:
+        assert f"removed {without_sub.path}" in out
+        assert not without_sub.path.exists()

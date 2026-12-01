@@ -73,7 +73,6 @@ class Assessment:
 
     remove: bool
     reason: str
-    force: bool = False
 
 
 def has_submodule_checkout(path: Path) -> bool:
@@ -87,57 +86,7 @@ def has_submodule_checkout(path: Path) -> bool:
 
 
 def has_local_changes(path: Path) -> bool:
-    """未コミット差分 (未追跡含む) があるか。submodule 内部も再帰的に確認する。
-
-    `status.showUntrackedFiles=no` 等のユーザー設定で未追跡ファイルが見えなくならないよう、
-    `--untracked-files=all` を明示する (--force 削除の安全確認なので設定に依存させない)。
-    """
-    status_args = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]
-    if run_git(status_args, cwd=path).stdout.strip():
-        return True
-    nested = run_git(
-        [
-            "submodule",
-            "foreach",
-            "--recursive",
-            "--quiet",
-            "git status --porcelain --untracked-files=all --ignore-submodules=none",
-        ],
-        cwd=path,
-        check=False,
-    )
-    return bool(nested.stdout.strip())
-
-
-def has_submodule_local_only_history(path: Path) -> bool:
-    """submodule 内に remote へ未 push のコミット・ブランチ・タグ・stash があるか。
-
-    submodule の gitdir は `.git/worktrees/<name>/modules/` 配下にあり、worktree 削除と一緒に
-    消える。`git status` では見えない stash や未 push コミットを失わないよう確認する。
-    remote が 1 つも無い場合は全コミットが未 push 扱いになり、安全側 (skip) に倒れる。
-    tag は remote に publish 済みかをオフラインで検証できない (annotated tag は指す commit が
-    push 済みでも tag オブジェクト自体が未 push たり得る) ので、ローカル tag が 1 つでもあれば
-    安全側で未 push 扱いにする。submodule 自身の linked worktree が同じ gitdir に依存している
-    場合も、その checkout の未 push コミットや gitdir を失うため対象にする。
-    """
-    result = run_git(
-        [
-            "submodule",
-            "foreach",
-            "--recursive",
-            "--quiet",
-            (
-                "git rev-list -n 1 --branches HEAD --not --remotes; "
-                "git stash list; "
-                "git for-each-ref --count=1 refs/tags; "
-                # submodule 自身の linked worktree が同じ gitdir に依存している場合
-                "if [ \"$(git worktree list --porcelain | grep -c '^worktree ')\" -gt 1 ]; "
-                "then echo linked-worktree; fi"
-            ),
-        ],
-        cwd=path,
-        check=False,
-    )
+    result = run_git(["status", "--porcelain"], cwd=path)
     return bool(result.stdout.strip())
 
 
@@ -184,42 +133,45 @@ def assess_worktree(
 ) -> Assessment | None:
     """cleanup 対象 root 配下の merged worktree について扱いを決める。
 
-    対象外 (root 外・実体なし・未 merged) は None を返し、出力しない。
-    submodule を含む worktree は、submodule 内も含め差分が無いと確認できた場合だけ
-    --force で削除する。`submodule deinit` は共有 venv の editable install を壊すため使わない。
+    対象外 (root 外・実体なし・未 merged・差分あり) は None を返し、出力しない。
+    初期化済み submodule を含む worktree は自動削除しない。submodule の gitdir は
+    `.git/worktrees/<name>/modules/` にあり、`git worktree remove --force` で stash・未 push 履歴・
+    tag ごと失われるため、確認と削除は人が行う (`submodule deinit` は共有 venv の editable
+    install を壊すので案内しない)。
     """
     if not any(root in worktree.path.parents for root in roots):
         return None
     if not worktree.path.exists():
         return None
 
-    if pr_is_merged(worktree, repo=repo):
-        merged_reason = "merged PR"
-    elif head_is_merged(worktree, repo=repo, base=base):
-        merged_reason = f"HEAD is ancestor of {base}"
-    else:
-        return None
-
-    if has_local_changes(worktree.path):
+    if has_submodule_checkout(worktree.path):
+        merged_reason = merged_worktree_reason(worktree, repo=repo, base=base)
+        if merged_reason is None:
+            return None
         return Assessment(
             remove=False,
-            reason=f"{merged_reason}, but has uncommitted changes (including submodules); skipped",
+            reason=(
+                f"{merged_reason}; contains submodule checkout, not removed automatically. "
+                f"Verify and remove manually: git -C {worktree.path} status --porcelain "
+                f"(also check submodule stash/unpushed commits); "
+                f"git worktree remove --force {worktree.path}"
+            ),
         )
-    if has_submodule_checkout(worktree.path):
-        if has_submodule_local_only_history(worktree.path):
-            return Assessment(
-                remove=False,
-                reason=(
-                    f"{merged_reason}, but a submodule has local-only history "
-                    "(unpushed commits/branches, tags, stash or linked worktrees) that removal would delete; skipped"
-                ),
-            )
-        return Assessment(
-            remove=True,
-            reason=f"{merged_reason}; contains submodule checkout, clean verified -> git worktree remove --force",
-            force=True,
-        )
+
+    if has_local_changes(worktree.path):
+        return None
+    merged_reason = merged_worktree_reason(worktree, repo=repo, base=base)
+    if merged_reason is None:
+        return None
     return Assessment(remove=True, reason=merged_reason)
+
+
+def merged_worktree_reason(worktree: Worktree, *, repo: Path, base: str) -> str | None:
+    if pr_is_merged(worktree, repo=repo):
+        return "merged PR"
+    if head_is_merged(worktree, repo=repo, base=base):
+        return f"HEAD is ancestor of {base}"
+    return None
 
 
 def removable_reason(worktree: Worktree, *, repo: Path, base: str, roots: tuple[Path, ...]) -> str | None:
@@ -274,7 +226,7 @@ def main() -> int:
             print(f"would remove {worktree.path} [{branch}]: {reason}")
             continue
 
-        result = remove_worktree(worktree, repo=repo, force=args.force or assessment.force)
+        result = remove_worktree(worktree, repo=repo, force=args.force)
         if result.returncode == 0:
             removed += 1
             print(f"removed {worktree.path} [{branch}]: {reason}")
