@@ -47,9 +47,16 @@ class FakeMergedTagReader:
     「翻訳解決の完了前にダイアログが閉じる」順序をテストから制御できる。
     """
 
-    def __init__(self, translations: dict[int, dict[str, str]], gate: threading.Event | None = None):
+    def __init__(
+        self,
+        translations: dict[int, dict[str, str]],
+        gate: threading.Event | None = None,
+        canonical_tag_ids: dict[str, int] | None = None,
+    ):
         self._translations = translations
         self._gate = gate
+        # canonical -> tag_id。tag_id=None で保存されたタグの解決 (search_tags_batch) 用 (#1721)
+        self._canonical_tag_ids = canonical_tag_ids or {}
 
     def get_translations_batch(self, tag_ids: list[int]) -> dict[int, list[_FakeTranslationRow]]:
         if self._gate is not None:
@@ -75,7 +82,24 @@ class FakeMergedTagReader:
         return sorted({language for values in self._translations.values() for language in values})
 
     def search_tags_bulk_all(self, queries: list[str], **kwargs: Any) -> dict[str, list[Any]]:
-        return {}
+        return {
+            query: [
+                {
+                    "tag": query,
+                    "source_tag": None,
+                    "tag_id": self._canonical_tag_ids[query],
+                    "usage_count": 0,
+                    "alias": False,
+                    "deprecated": False,
+                    "type_id": None,
+                    "type_name": "",
+                    "translations": {},
+                    "format_statuses": {},
+                }
+            ]
+            for query in queries
+            if query in self._canonical_tag_ids
+        }
 
 
 PARENT_WIDTH = 1600
@@ -401,6 +425,49 @@ def test_translations_reach_dialog_after_open(
     assert dialog.candidate_labels() == ["blue hair / 青い髪", "smile / 笑顔", "手動タグ"]
     # tag_id を持たない手動タグは原文のまま、原文タグ側は変わらない
     assert dialog.candidate_tags() == ["blue hair", "smile", "手動タグ"]
+
+
+@pytest.mark.gui
+def test_translations_reach_dialog_for_tag_without_tag_id(
+    qtbot,
+    crop_db_manager: ImageDatabaseManager,
+    fs_manager: FileSystemManager,
+    tmp_path: Path,
+) -> None:
+    """tag_id=None で保存されたタグも canonical から tag_id を解決して翻訳が出る (#1721)。"""
+    source = tmp_path / "kohya_parent.png"
+    Image.new("RGB", (256, 256), (30, 60, 90)).save(source)
+    registered = crop_db_manager.register_original_image(source, fs_manager)
+    assert registered is not None
+    parent_id: int = registered[0]
+    crop_db_manager.save_tags(
+        parent_id,
+        [
+            {
+                "tag": tag,
+                "tag_id": None,
+                "model_id": None,
+                "existing": True,
+                "is_edited_manually": False,
+                "confidence_score": None,
+            }
+            for tag in ("blue hair", "未登録タグ")
+        ],
+    )
+    launcher = CropDialogLauncher(
+        db_manager=crop_db_manager,
+        fsm=fs_manager,
+        merged_reader=FakeMergedTagReader(TAG_TRANSLATIONS, canonical_tag_ids={"blue hair": 101}),
+    )
+
+    dialog = launcher.open_for_image(parent_id)
+
+    assert dialog is not None
+    qtbot.addWidget(dialog)
+    qtbot.waitUntil(dialog.is_language_selector_visible, timeout=15000)
+    # tag DB に無いタグは原文のまま
+    assert dialog.candidate_labels() == ["blue hair / 青い髪", "未登録タグ"]
+    assert dialog.candidate_tags() == ["blue hair", "未登録タグ"]
 
 
 @pytest.mark.gui
