@@ -34,7 +34,8 @@ def _make_project(root: Path, *, listed: list[str], business: list[str], gui: li
         (services / name).write_text("")
     for name in gui:
         (gui_services / name).write_text("")
-    (docs / "services.md").write_text("\n".join(f"- **パス**: `{path}`" for path in listed))
+    catalog = "\n".join(f"- **パス**: `{path}`" for path in listed)
+    (docs / "services.md").write_text(catalog, encoding="utf-8")
 
 
 @pytest.mark.unit
