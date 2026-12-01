@@ -1,7 +1,7 @@
 """取り込みダイアログの「学習に使ったデータセット」ページ (#1680)。
 
-`<数字>_<名前>` フォルダごとに取捨・繰り返し回数・トリガーワードを確認して確定する。
-トリガーワード候補は横に表示するだけで、採用ボタンを押したときだけ入力欄に入る
+`<数字>_<名前>` フォルダごとに取捨・繰り返し回数・フォルダのトリガーワードを確認して確定する。
+フォルダのトリガーワード候補は横に表示するだけで、採用ボタンを押したときだけ入力欄に入る
 (Issue #1452、ADR 0098)。設定 JSON は任意で、版に学習設定として保存する (Issue #1453)。
 """
 
@@ -50,7 +50,16 @@ NO_TEXT_COLUMN = 4
 TRIGGER_COLUMN = 5
 CANDIDATE_COLUMN = 6
 ADOPT_COLUMN = 7
-_HEADERS = ("取り込む", "フォルダ", "繰り返し", "画像数", "テキスト無し", "トリガーワード", "候補", "")
+_HEADERS = (
+    "取り込む",
+    "フォルダ",
+    "繰り返し",
+    "画像数",
+    "テキスト無し",
+    "フォルダのトリガーワード",
+    "候補",
+    "",
+)
 _MAX_REPEATS = 9999
 _NO_PARENT_VERSION_LABEL = "なし (親の版を指定しない)"
 
@@ -163,7 +172,7 @@ class KohyaImportPage(QWidget):
         layout.addLayout(form)
 
         folder_label = QLabel(
-            "取り込むフォルダ (トリガーワード候補は確定値ではありません。採用を押すと入力欄に入ります)"
+            "取り込むフォルダ (フォルダのトリガーワード候補は確定値ではありません。採用を押すと入力欄に入ります)"
         )
         folder_label.setWordWrap(True)
         layout.addWidget(folder_label)
@@ -339,7 +348,7 @@ class KohyaImportPage(QWidget):
         self.folder_table.setItem(row, CANDIDATE_COLUMN, candidate_item)
 
         adopt = QPushButton("採用")
-        adopt.setToolTip("トリガーワード候補を入力欄に採用")
+        adopt.setToolTip("フォルダのトリガーワード候補を入力欄に採用")
         adopt.setEnabled(candidate is not None)
         if candidate is not None:
             adopt.clicked.connect(lambda _checked=False, r=row: self.adopt_trigger(r))
@@ -476,7 +485,7 @@ class KohyaImportPage(QWidget):
     def _update_view(self) -> None:
         """未設定表示と削除ボタンを更新する。"""
         unset = self.unset_trigger_count() if self._table_is_current() else 0
-        self.unset_trigger_label.setText(f"トリガーワード未設定: {unset} フォルダ")
+        self.unset_trigger_label.setText(f"フォルダのトリガーワード未設定: {unset} フォルダ")
         self.unset_trigger_label.setVisible(unset > 0)
         self.remove_config_button.setEnabled(len(self.config_list.selectedItems()) > 0)
 

@@ -110,7 +110,7 @@ class DatasetVersionBuildDialog(QDialog):
         form.addRow("データセット名", self.dataset_edit)
         form.addRow("版の名前", self.version_edit)
         form.addRow("フォルダ名", self.folder_edit)
-        form.addRow("トリガーワード", self.trigger_edit)
+        form.addRow("フォルダのトリガーワード", self.trigger_edit)
         root.addLayout(form)
         for edit in (self.dataset_edit, self.version_edit, self.folder_edit, self.trigger_edit):
             edit.textChanged.connect(self._update_buttons)

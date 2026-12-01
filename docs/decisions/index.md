@@ -112,3 +112,4 @@
 * [プロジェクトを横断した画像の検索・コピーと由来の記録](0112-cross-project-image-copy-and-origins.md)
 * [複数プロジェクトを画像・タグ・データセットの版履歴ごと統合する](0113-project-merge-with-version-history.md)
 * [GUI は 1 画面 1 作業で組み、取り込みは 1 つのダイアログで作業を切り替える](0114-gui-one-screen-one-task.md)
+* [トリガーワード系の 4 経路は用語を分けて明示し、保存先は変えない](0115-trigger-word-terminology-and-storage.md)

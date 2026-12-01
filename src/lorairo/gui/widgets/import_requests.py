@@ -34,7 +34,7 @@ class KohyaImportRequest:
         dataset_name: データセット名。
         version_name: 版名。空なら service が候補を作る。
         config_files: 版に学習設定として保存する設定 JSON。
-        folder_overrides: フォルダごとの確定値 (取捨・繰り返し回数・トリガーワード)。
+        folder_overrides: フォルダごとの確定値 (取捨・繰り返し回数・フォルダのトリガーワード)。
             フォルダ表が directory のものでない場合は None (走査結果のまま取り込む)。
         parent_version_id: 親の版 ID。指定しなければ None。
     """

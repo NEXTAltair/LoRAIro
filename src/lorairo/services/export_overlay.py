@@ -8,7 +8,7 @@ ADR 0080 §1-§4 に従い、export 時の per-image タグ変換パイプライ
     2. exclude 除去
     3. convert（alias→preferred + meta 除外。reader=None なら素通し）
     4. add を先頭に literal prepend（convert バイパス）
-    5. 順序保持 dedup（先頭=trigger 側を優先して残す）
+    5. 順序保持 dedup（先頭=「出力時に先頭へ付ける語」側を優先して残す）
 """
 
 from __future__ import annotations
@@ -27,7 +27,8 @@ class ExportTagOverlay:
     """1 つの overlay ルールが持つタグ変換指示。Qt-free・immutable-friendly。
 
     Attributes:
-        add: 先頭に literal prepend する trigger word 等。convert を通さない。
+        add: 出力時に先頭へ literal prepend する語（GUI 表記「出力時に先頭へ付ける語」。DB には保存しない）。
+            convert を通さない。
         exclude: 出力から除外するタグ名の集合。convert 前に適用する。
         replace: 1:1 置換マッピング（X→Y）。convert 前に適用する。
             削除したいタグは exclude に指定する（to が非空である前提）。
@@ -134,9 +135,9 @@ def apply_overlay(
         5. 順序保持 dedup（先頭=trigger 側を優先して残す）
 
     不変条件（ADR 0080 §2）:
-    - trigger はリテラル: add は convert を通らない。
+    - 「出力時に先頭へ付ける語」はリテラル: add は convert を通らない。
     - exclude タグは出力に出ない: replace 産 Y も exclude 指定なら消える。
-    - dedup 先頭優先: trigger と本文が重複したら trigger（先頭）を残す。
+    - dedup 先頭優先: 先頭へ付ける語と本文が重複したら先頭へ付ける語を残す。
     - reader=None graceful degradation: convert スキップでも replace/exclude/add は機能。
 
     Args:

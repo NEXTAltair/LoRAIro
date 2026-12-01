@@ -1,6 +1,6 @@
 """エクスポート前タグ編集パネルの下部 ExportOverlayBar ウィジェット（Issue #948）。
 
-Epic #942 の下部バー。trigger 語彙補完・overlay chip 一覧・適用先スコープ・
+Epic #942 の下部バー。「出力時に先頭へ付ける語」の語彙補完・overlay chip 一覧・適用先スコープ・
 出力プレビュー (必要時に開くダイアログ、#1685)・エクスポート操作を 1 行で提供する。配線は後続 #949 が行うため、
 本ウィジェットはシグナル emit と公開メソッドまで担当する。
 
@@ -10,7 +10,7 @@ Epic #942 の下部バー。trigger 語彙補完・overlay chip 一覧・適用�
 
 依存:
     - apply_overlay / ExportTagOverlay（#944、ADR 0080 S1a）: ライブプレビュー生成。
-    - TriggerVocabService（#946、S1c）: trigger 語彙補完。未注入なら in-memory スタブ。
+    - TriggerVocabService（#946、S1c）: 「出力時に先頭へ付ける語」の語彙補完。未注入なら in-memory スタブ。
 """
 
 from __future__ import annotations
@@ -88,9 +88,9 @@ class _InMemoryTriggerVocab:
 
 
 class ExportOverlayBar(QWidget):
-    """trigger 補完・overlay 一覧・スコープ・ライブプレビュー・エクスポートの下部バー。
+    """先頭へ付ける語の補完・overlay 一覧・スコープ・ライブプレビュー・エクスポートの下部バー。
 
-    overlay（trigger 追加 / 出力除外 / 置換）を保持し、変更のたびに ``overlay_changed``
+    overlay（出力時に先頭へ付ける語の追加 / 出力除外 / 置換）を保持し、変更のたびに ``overlay_changed``
     を ExportTagOverlay で emit する。選択画像の DB タグへ ``apply_overlay`` を適用した
     最終 .txt 行を等幅プレビューに表示する（overlay 変更・選択変更で即更新）。
     プレビューは常設せず「プレビュー」ボタンで開くダイアログに置く (#1685)。
@@ -300,17 +300,17 @@ class ExportOverlayBar(QWidget):
         self._build_preview()
 
     def _build_trigger_row(self) -> QHBoxLayout:
-        """trigger 入力 + 補完 + 追加ボタンの行を構築する。"""
+        """「出力時に先頭へ付ける語」の入力 + 補完 + 追加ボタンの行を構築する。"""
         row = QHBoxLayout()
         row.setSpacing(6)
 
-        label = QLabel("trigger")
+        label = QLabel("出力時に先頭へ付ける語")
         label.setStyleSheet(f"color: {theme.INK_SOFT}; font-size: {theme.FONT_SIZE_SMALL}px;")
         row.addWidget(label)
 
         self._trigger_edit = QLineEdit()
         self._trigger_edit.setObjectName("triggerEdit")
-        self._trigger_edit.setPlaceholderText("trigger word を入力（漢字可）…")
+        self._trigger_edit.setPlaceholderText("出力時に先頭へ付ける語を入力（漢字可）…")
         self._trigger_edit.setStyleSheet(
             f"QLineEdit {{ border: 1px solid {theme.LINE}; border-radius: {theme.RADIUS}px;"
             f" padding: 4px 6px; background: {theme.CARD}; color: {theme.INK};"
@@ -326,7 +326,7 @@ class ExportOverlayBar(QWidget):
         self._suggest_combo = QComboBox()
         self._suggest_combo.setObjectName("triggerSuggest")
         self._suggest_combo.setMinimumWidth(100)
-        self._suggest_combo.setToolTip("登録済み trigger 語彙の補完候補")
+        self._suggest_combo.setToolTip("登録済みの「先頭へ付ける語」の補完候補")
         self._suggest_combo.activated.connect(self._on_suggest_activated)
         row.addWidget(self._suggest_combo)
 

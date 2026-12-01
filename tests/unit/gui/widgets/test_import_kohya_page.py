@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFileDialog
 
 from lorairo.gui.widgets.ds_no_scroll_combo_box import DsNoScrollComboBox
-from lorairo.gui.widgets.import_kohya_page import KohyaImportPage
+from lorairo.gui.widgets.import_kohya_page import TRIGGER_COLUMN, KohyaImportPage
 from lorairo.services.dataset_import_service import FolderOverride, FolderScanSummary
 
 
@@ -57,12 +57,12 @@ def test_candidates_are_not_adopted_until_pressed(qtbot, tmp_path):
     _scanned(qtbot, page, tmp_path / "mychar")
     assert page.unset_trigger_count() == 2
     assert page.unset_trigger_label.isVisibleTo(page)
-    assert page.unset_trigger_label.text() == "トリガーワード未設定: 2 フォルダ"
+    assert page.unset_trigger_label.text() == "フォルダのトリガーワード未設定: 2 フォルダ"
     # #1699: 取り込み後に直す導線を示す
     assert "フォルダを編集" in page.unset_trigger_label.toolTip()
     page.adopt_trigger(0)
     assert page.unset_trigger_count() == 1
-    assert page.unset_trigger_label.text() == "トリガーワード未設定: 1 フォルダ"
+    assert page.unset_trigger_label.text() == "フォルダのトリガーワード未設定: 1 フォルダ"
     page.shutdown()
 
 
@@ -284,3 +284,12 @@ def test_stale_scan_result_is_discarded_when_directory_changes(qtbot, tmp_path):
     assert page.build_request(root_b).folder_overrides == (
         FolderOverride("7_only_b", include=True, num_repeats=7, trigger_word=None),
     )
+
+
+def test_folder_table_header_says_folder_trigger_word(qtbot, tmp_path):
+    """経路 B: フォルダ単位の値は「フォルダのトリガーワード」と明記する (ADR 0115)。"""
+    page = _page(qtbot)
+    _scanned(qtbot, page, tmp_path / "mychar")
+    header_item = page.folder_table.horizontalHeaderItem(TRIGGER_COLUMN)
+    assert header_item is not None
+    assert header_item.text() == "フォルダのトリガーワード"
