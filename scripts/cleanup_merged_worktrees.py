@@ -67,9 +67,35 @@ def _worktree_from_record(record: dict[str, str]) -> Worktree:
     return Worktree(path=Path(record["worktree"]), head=record.get("HEAD"), branch=branch)
 
 
+@dataclass(frozen=True)
+class Assessment:
+    """merged 判定済み worktree に対する扱い (削除 / skip) と、その理由。"""
+
+    remove: bool
+    reason: str
+    force: bool = False
+
+
+def has_submodule_checkout(path: Path) -> bool:
+    """初期化済み (checkout 済み) の submodule を持つか。
+
+    `git worktree remove` はこの場合 --force なしだと拒否する。
+    `git submodule status` の先頭 `-` は未初期化なので除外する。
+    """
+    result = run_git(["submodule", "status"], cwd=path, check=False)
+    return any(line and not line.startswith("-") for line in result.stdout.splitlines())
+
+
 def has_local_changes(path: Path) -> bool:
-    result = run_git(["status", "--porcelain"], cwd=path)
-    return bool(result.stdout.strip())
+    """未コミット差分 (未追跡含む) があるか。submodule 内部も再帰的に確認する。"""
+    if run_git(["status", "--porcelain"], cwd=path).stdout.strip():
+        return True
+    nested = run_git(
+        ["submodule", "foreach", "--recursive", "--quiet", "git status --porcelain"],
+        cwd=path,
+        check=False,
+    )
+    return bool(nested.stdout.strip())
 
 
 def head_is_merged(worktree: Worktree, *, repo: Path, base: str) -> bool:
@@ -110,18 +136,46 @@ def pr_is_merged(worktree: Worktree, *, repo: Path) -> bool:
     return bool(prs)
 
 
-def removable_reason(worktree: Worktree, *, repo: Path, base: str, roots: tuple[Path, ...]) -> str | None:
+def assess_worktree(
+    worktree: Worktree, *, repo: Path, base: str, roots: tuple[Path, ...]
+) -> Assessment | None:
+    """cleanup 対象 root 配下の merged worktree について扱いを決める。
+
+    対象外 (root 外・実体なし・未 merged) は None を返し、出力しない。
+    submodule を含む worktree は、submodule 内も含め差分が無いと確認できた場合だけ
+    --force で削除する。`submodule deinit` は共有 venv の editable install を壊すため使わない。
+    """
     if not any(root in worktree.path.parents for root in roots):
         return None
     if not worktree.path.exists():
         return None
-    if has_local_changes(worktree.path):
-        return None
+
     if pr_is_merged(worktree, repo=repo):
-        return "merged PR"
-    if head_is_merged(worktree, repo=repo, base=base):
-        return f"HEAD is ancestor of {base}"
-    return None
+        merged_reason = "merged PR"
+    elif head_is_merged(worktree, repo=repo, base=base):
+        merged_reason = f"HEAD is ancestor of {base}"
+    else:
+        return None
+
+    if has_local_changes(worktree.path):
+        return Assessment(
+            remove=False,
+            reason=f"{merged_reason}, but has uncommitted changes (including submodules); skipped",
+        )
+    if has_submodule_checkout(worktree.path):
+        return Assessment(
+            remove=True,
+            reason=f"{merged_reason}; contains submodule checkout, clean verified -> git worktree remove --force",
+            force=True,
+        )
+    return Assessment(remove=True, reason=merged_reason)
+
+
+def removable_reason(worktree: Worktree, *, repo: Path, base: str, roots: tuple[Path, ...]) -> str | None:
+    assessment = assess_worktree(worktree, repo=repo, base=base, roots=roots)
+    if assessment is None or not assessment.remove:
+        return None
+    return assessment.reason
 
 
 def remove_worktree(worktree: Worktree, *, repo: Path, force: bool) -> subprocess.CompletedProcess[str]:
@@ -154,17 +208,22 @@ def main() -> int:
     matched = 0
     removed = 0
     for worktree in worktrees:
-        reason = removable_reason(worktree, repo=repo, base=args.base, roots=roots)
-        if reason is None:
+        assessment = assess_worktree(worktree, repo=repo, base=args.base, roots=roots)
+        if assessment is None:
             continue
 
-        matched += 1
         branch = worktree.branch or "(detached)"
+        if not assessment.remove:
+            print(f"skip {worktree.path} [{branch}]: {assessment.reason}")
+            continue
+
+        reason = assessment.reason
+        matched += 1
         if args.dry_run:
             print(f"would remove {worktree.path} [{branch}]: {reason}")
             continue
 
-        result = remove_worktree(worktree, repo=repo, force=args.force)
+        result = remove_worktree(worktree, repo=repo, force=args.force or assessment.force)
         if result.returncode == 0:
             removed += 1
             print(f"removed {worktree.path} [{branch}]: {reason}")

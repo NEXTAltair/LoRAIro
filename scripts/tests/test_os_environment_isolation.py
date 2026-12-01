@@ -42,7 +42,11 @@ def test_default_profile_shares_rw_host_checkout_and_keeps_homes_separate():
     ):
         assert f"source={name},target={target},type=volume" in text
     # 独立 Linux checkout (#1395) は撤回済み
-    for retired in (text, dockerfile, (ROOT / ".devcontainer/postCreateCommand.sh").read_text(encoding="utf-8")):
+    for retired in (
+        text,
+        dockerfile,
+        (ROOT / ".devcontainer/postCreateCommand.sh").read_text(encoding="utf-8"),
+    ):
         assert "LoRAIro-linux" not in retired
         assert "initialize-linux-workspace" not in retired
     assert not (ROOT / ".devcontainer/initialize-linux-workspace.sh").exists()
