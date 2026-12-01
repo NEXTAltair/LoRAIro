@@ -119,7 +119,7 @@ class DocValidator:
                 passed=False,
                 message=f"Service catalog missing: {catalog_file}",
             )
-        catalog = catalog_file.read_text()
+        catalog = catalog_file.read_text(encoding="utf-8")
 
         counts: dict[str, int] = {}
         unlisted: list[str] = []
