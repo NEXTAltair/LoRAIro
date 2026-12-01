@@ -79,8 +79,8 @@ class CropDialogLauncher(QObject):
         # タグ翻訳解決 worker (#1355)。worker/QThread の所有は WorkerManager が持つ。
         self._tag_metadata_manager: WorkerManager | None = None
         self._tag_metadata_generation = 0
-        # worker_id -> (ダイアログ, tag_id -> 原文タグ)。結果到着時の逆引きに使う。
-        self._tag_metadata_targets: dict[str, tuple[CropDialog, dict[int, str]]] = {}
+        # worker_id -> (ダイアログ, 原文タグ -> 保存済み tag_id or None)。結果到着時の逆引きに使う。
+        self._tag_metadata_targets: dict[str, tuple[CropDialog, dict[str, int | None]]] = {}
         self._closing = False
         # 受信側 (self) は GUI スレッド所属の QObject なので AutoConnection で queued になる
         self._tag_metadata_done.connect(self._on_tag_metadata_finished)
@@ -153,8 +153,9 @@ class CropDialogLauncher(QObject):
     def _start_tag_metadata_worker(self, dialog: CropDialog, source: CropSourceInfo, image_id: int) -> None:
         """候補タグの翻訳を非同期解決する worker を起動する (#1355)。
 
-        tag DB が使えない (reader 未注入) 場合や tag_id を持つ候補タグが無い場合は
-        何もしない (翻訳なしで原文表示のまま)。
+        tag DB が使えない (reader 未注入) 場合や候補タグが無い場合は何もしない
+        (翻訳なしで原文表示のまま)。``tag_id=None`` で保存された候補タグ (KOHYA_DATASET 由来等)
+        も worker に渡し、canonical から tag_id を解決させる (#1721)。
 
         Args:
             dialog: 結果を反映するダイアログ。
@@ -164,17 +165,15 @@ class CropDialogLauncher(QObject):
         if self._merged_reader is None:
             logger.debug("MergedTagReader 未注入 - クロップダイアログのタグ翻訳をスキップ")
             return
-        # tag_id -> 原文タグ (候補の表示順を保つ)。worker には行形式に直して渡す。
-        tag_by_id = {
-            source.candidate_tag_ids[tag]: tag
-            for tag in source.candidate_tags
-            if tag in source.candidate_tag_ids
+        # 原文タグ -> 保存済み tag_id (無ければ None。候補の表示順を保つ)。worker には行形式で渡す。
+        stored_tag_ids: dict[str, int | None] = {
+            tag: source.candidate_tag_ids.get(tag) for tag in source.candidate_tags
         }
-        tags_list: list[dict[str, str | int]] = [
-            {"tag": tag, "tag_id": tag_id} for tag_id, tag in tag_by_id.items()
+        tags_list: list[dict[str, str | int | None]] = [
+            {"tag": tag, "tag_id": tag_id} for tag, tag_id in stored_tag_ids.items()
         ]
         if not tags_list:
-            logger.debug("tag_id を持つ候補タグが無いため、クロップダイアログのタグ翻訳をスキップ")
+            logger.debug("候補タグが無いため、クロップダイアログのタグ翻訳をスキップ")
             return
 
         if self._closing:
@@ -184,7 +183,7 @@ class CropDialogLauncher(QObject):
             self._tag_metadata_manager = WorkerManager(self)
         self._tag_metadata_generation += 1
         worker_id = f"crop_tag_metadata_{self._tag_metadata_generation}"
-        self._tag_metadata_targets[worker_id] = (dialog, tag_by_id)
+        self._tag_metadata_targets[worker_id] = (dialog, stored_tag_ids)
 
         worker = TagMetadataWorker(
             self._merged_reader,
@@ -212,7 +211,7 @@ class CropDialogLauncher(QObject):
         target = self._tag_metadata_targets.pop(worker_id, None)
         if target is None or not isinstance(result, TagMetadataResult):
             return
-        dialog, tag_by_id = target
+        dialog, stored_tag_ids = target
         if dialog not in self._open_dialogs or not shiboken6.isValid(dialog):
             # 解決完了より先に閉じられた: 破棄済みウィジェットに触れない
             logger.debug(f"クロップダイアログが閉じているため翻訳を破棄: worker_id={worker_id}")
@@ -220,11 +219,14 @@ class CropDialogLauncher(QObject):
 
         translations: dict[str, dict[str, str]] = {}
         languages: list[str] = []
-        for tag_id, by_language in result.translations.items():
-            tag = tag_by_id.get(tag_id)
-            if tag is None:
+        for tag, stored_tag_id in stored_tag_ids.items():
+            # 保存済み tag_id を優先し、無ければ worker が canonical から解決した id を使う (#1721)
+            tag_id = stored_tag_id if stored_tag_id is not None else result.resolved_tag_ids.get(tag)
+            if tag_id is None:
                 continue
-            resolved = {language: text for language, text in by_language.items() if text}
+            resolved = {
+                language: text for language, text in result.translations.get(tag_id, {}).items() if text
+            }
             if not resolved:
                 continue
             translations[tag] = resolved
