@@ -168,6 +168,24 @@ def test_submodule_annotated_tag_on_pushed_commit_is_skipped(repo: Path) -> None
     assert "local-only history" in assessment.reason
 
 
+def test_submodule_linked_worktree_is_skipped(repo: Path, tmp_path: Path) -> None:
+    """submodule の gitdir に別 checkout (linked worktree) が依存していれば skip する。"""
+    worktree = add_worktree(repo, "linked-sub", with_submodule=True)
+    sub = worktree.path / "libs" / "sub"
+    linked = tmp_path / "sub-linked"
+    git(sub, "worktree", "add", "-q", "--detach", str(linked))
+    (linked / "x.txt").write_text("x\n", encoding="utf-8")
+    git(linked, "add", "x.txt")
+    git(linked, "commit", "-q", "-m", "detached unpublished")
+    assert not cleanup.has_local_changes(worktree.path)
+
+    assessment = assess(repo, worktree)
+
+    assert assessment is not None
+    assert not assessment.remove
+    assert "local-only history" in assessment.reason
+
+
 def test_clean_pushed_submodule_has_no_local_only_history(repo: Path) -> None:
     worktree = add_worktree(repo, "pushed-sub", with_submodule=True)
     assert not cleanup.has_submodule_local_only_history(worktree.path)

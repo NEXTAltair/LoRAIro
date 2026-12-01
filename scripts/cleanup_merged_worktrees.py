@@ -117,7 +117,8 @@ def has_submodule_local_only_history(path: Path) -> bool:
     remote が 1 つも無い場合は全コミットが未 push 扱いになり、安全側 (skip) に倒れる。
     tag は remote に publish 済みかをオフラインで検証できない (annotated tag は指す commit が
     push 済みでも tag オブジェクト自体が未 push たり得る) ので、ローカル tag が 1 つでもあれば
-    安全側で未 push 扱いにする。
+    安全側で未 push 扱いにする。submodule 自身の linked worktree が同じ gitdir に依存している
+    場合も、その checkout の未 push コミットや gitdir を失うため対象にする。
     """
     result = run_git(
         [
@@ -125,7 +126,14 @@ def has_submodule_local_only_history(path: Path) -> bool:
             "foreach",
             "--recursive",
             "--quiet",
-            "git rev-list -n 1 --branches HEAD --not --remotes; git stash list; git for-each-ref --count=1 refs/tags",
+            (
+                "git rev-list -n 1 --branches HEAD --not --remotes; "
+                "git stash list; "
+                "git for-each-ref --count=1 refs/tags; "
+                # submodule 自身の linked worktree が同じ gitdir に依存している場合
+                "if [ \"$(git worktree list --porcelain | grep -c '^worktree ')\" -gt 1 ]; "
+                "then echo linked-worktree; fi"
+            ),
         ],
         cwd=path,
         check=False,
@@ -203,7 +211,7 @@ def assess_worktree(
                 remove=False,
                 reason=(
                     f"{merged_reason}, but a submodule has local-only history "
-                    "(unpushed commits/branches, tags or stash) that removal would delete; skipped"
+                    "(unpushed commits/branches, tags, stash or linked worktrees) that removal would delete; skipped"
                 ),
             )
         return Assessment(
