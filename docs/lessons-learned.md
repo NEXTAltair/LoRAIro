@@ -127,6 +127,11 @@ Base DB が存在しない環境でも User DB は単独で動作する必要が
 - **対策**: `StaticPool` が必須なのは接続ごとに別 DB になってしまう `:memory:` テストだけである。実ファイル DB では既定の `QueuePool`(スレッドごとに独立コネクション)を使う。`create_db_engine()` は `":memory:" in database_url` の場合のみ `StaticPool` を使う分岐にする。
 - **補足**: WAL モードと `busy_timeout`(Issue #767)は複数コネクションの安全な共存のための設定であり、`StaticPool` 下では機能しない。LoRAIro の `db_core.py` とサブモジュール `genai-tag-db-tools/db/runtime.py` の両方に同じ問題があったため、双方を修正した。
 
+### alembic は versions の読み取り失敗を「revision が無い」と誤報告する(Issue #1716)
+- **現象**: 9p マウントの devcontainer でメモリが逼迫していた時間帯に、`command.upgrade(..., "head")` が存在する revision に対して `Can't locate revision identified by 'c1d2e3f4a5b6'` で失敗した。alembic の `ScriptDirectory._load_revisions` は `Path.walk`(内部は `os.walk`、`on_error=None`)で versions を走査するため、`os.scandir` の OSError(同時刻に `[Errno 12] Cannot allocate memory` を観測)が黙って無視され、revision map が空になる。
+- **対策**: `db_core` の `_upgrade_alembic_head` / `_stamp_alembic_head` は、実行前と `CommandError` 発生時に versions を alembic の走査と同じ `os.scandir` で列挙し(`Path.iterdir()` は Python 3.12 では `os.listdir` を使うので不可)、失敗すれば `MigrationScriptsUnreadableError`(`OSError` のサブクラス)を送出する。元の `CommandError` は例外の連鎖に残る。
+- **採らなかった案**: 再試行は原因の分からない失敗を隠し、9p の I/O エラーがメモリ逼迫以外の理由でも黙って通ってしまうため採らない。記録だけで済ませる案は、次に同じ誤報告が出たとき原因の切り分けに同じ時間がかかるため採らない。
+
 ## 外部連携・インテグレーション
 
 ### `image-annotator-lib` との境界設計
