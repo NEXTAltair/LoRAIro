@@ -109,6 +109,27 @@ def has_local_changes(path: Path) -> bool:
     return bool(nested.stdout.strip())
 
 
+def has_submodule_local_only_history(path: Path) -> bool:
+    """submodule 内に remote へ未 push のコミット・ブランチ・タグ・stash があるか。
+
+    submodule の gitdir は `.git/worktrees/<name>/modules/` 配下にあり、worktree 削除と一緒に
+    消える。`git status` では見えない stash や未 push コミットを失わないよう確認する。
+    remote が 1 つも無い場合は全コミットが未 push 扱いになり、安全側 (skip) に倒れる。
+    """
+    result = run_git(
+        [
+            "submodule",
+            "foreach",
+            "--recursive",
+            "--quiet",
+            "git rev-list -n 1 --branches --tags HEAD --not --remotes; git stash list",
+        ],
+        cwd=path,
+        check=False,
+    )
+    return bool(result.stdout.strip())
+
+
 def head_is_merged(worktree: Worktree, *, repo: Path, base: str) -> bool:
     if not worktree.head:
         return False
@@ -174,6 +195,14 @@ def assess_worktree(
             reason=f"{merged_reason}, but has uncommitted changes (including submodules); skipped",
         )
     if has_submodule_checkout(worktree.path):
+        if has_submodule_local_only_history(worktree.path):
+            return Assessment(
+                remove=False,
+                reason=(
+                    f"{merged_reason}, but a submodule has local-only history "
+                    "(unpushed commits/branches/tags or stash) that removal would delete; skipped"
+                ),
+            )
         return Assessment(
             remove=True,
             reason=f"{merged_reason}; contains submodule checkout, clean verified -> git worktree remove --force",

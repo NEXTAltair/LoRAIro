@@ -128,6 +128,38 @@ def test_untracked_file_is_detected_even_if_user_hides_untracked_files(
     assert not assessment.remove
 
 
+def test_submodule_stash_is_skipped(repo: Path) -> None:
+    """submodule の gitdir は worktree と共に消えるため、stash があれば自動 --force しない。"""
+    worktree = add_worktree(repo, "stash-sub", with_submodule=True)
+    sub = worktree.path / "libs" / "sub"
+    (sub / "README").write_text("stashed\n", encoding="utf-8")
+    git(sub, "stash", "push", "-q")
+    assert not cleanup.has_local_changes(worktree.path)
+
+    assessment = assess(repo, worktree)
+
+    assert assessment is not None
+    assert not assessment.remove
+    assert "local-only history" in assessment.reason
+
+
+def test_submodule_unpushed_commit_is_skipped(repo: Path) -> None:
+    worktree = add_worktree(repo, "unpushed-sub", with_submodule=True)
+    sub = worktree.path / "libs" / "sub"
+    git(sub, "switch", "-q", "-c", "local-work")
+    (sub / "extra.txt").write_text("e\n", encoding="utf-8")
+    git(sub, "add", "extra.txt")
+    git(sub, "commit", "-q", "-m", "local only")
+    # コミット済みでも superproject 側は submodule ポインタ変更として差分になるため、
+    # ここでは履歴判定だけを直接確認する
+    assert cleanup.has_submodule_local_only_history(worktree.path)
+
+
+def test_clean_pushed_submodule_has_no_local_only_history(repo: Path) -> None:
+    worktree = add_worktree(repo, "pushed-sub", with_submodule=True)
+    assert not cleanup.has_submodule_local_only_history(worktree.path)
+
+
 def test_modified_superproject_file_is_skipped(repo: Path) -> None:
     worktree = add_worktree(repo, "dirty-top", with_submodule=True)
     (worktree.path / "README").write_text("changed\n", encoding="utf-8")
