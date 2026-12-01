@@ -112,6 +112,22 @@ def test_untracked_file_inside_submodule_is_skipped(repo: Path) -> None:
     assert worktree.path.exists()
 
 
+def test_untracked_file_is_detected_even_if_user_hides_untracked_files(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """グローバル設定 status.showUntrackedFiles=no でも未追跡ファイルを差分として扱う。"""
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "status.showUntrackedFiles")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "no")
+    worktree = add_worktree(repo, "hidden-untracked", with_submodule=True)
+    (worktree.path / "libs" / "sub" / "scratch.txt").write_text("wip\n", encoding="utf-8")
+
+    assessment = assess(repo, worktree)
+
+    assert assessment is not None
+    assert not assessment.remove
+
+
 def test_modified_superproject_file_is_skipped(repo: Path) -> None:
     worktree = add_worktree(repo, "dirty-top", with_submodule=True)
     (worktree.path / "README").write_text("changed\n", encoding="utf-8")

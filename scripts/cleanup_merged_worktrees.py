@@ -87,11 +87,22 @@ def has_submodule_checkout(path: Path) -> bool:
 
 
 def has_local_changes(path: Path) -> bool:
-    """未コミット差分 (未追跡含む) があるか。submodule 内部も再帰的に確認する。"""
-    if run_git(["status", "--porcelain"], cwd=path).stdout.strip():
+    """未コミット差分 (未追跡含む) があるか。submodule 内部も再帰的に確認する。
+
+    `status.showUntrackedFiles=no` 等のユーザー設定で未追跡ファイルが見えなくならないよう、
+    `--untracked-files=all` を明示する (--force 削除の安全確認なので設定に依存させない)。
+    """
+    status_args = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]
+    if run_git(status_args, cwd=path).stdout.strip():
         return True
     nested = run_git(
-        ["submodule", "foreach", "--recursive", "--quiet", "git status --porcelain"],
+        [
+            "submodule",
+            "foreach",
+            "--recursive",
+            "--quiet",
+            "git status --porcelain --untracked-files=all --ignore-submodules=none",
+        ],
         cwd=path,
         check=False,
     )
