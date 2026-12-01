@@ -4,7 +4,6 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ...database.db_manager import ImageDatabaseManager
 from ...database.schema import (
-    CaptionAnnotationData,
     RatingAnnotationData,
     ScoreAnnotationData,
     TagAnnotationData,
@@ -33,7 +32,6 @@ class ImageDBWriteService:
     - update_rating: Rating更新
     - update_score: Score更新
     - update_tags: Tags更新（カンマ区切り文字列）
-    - update_caption: Caption更新
     """
 
     def __init__(self, db_manager: ImageDatabaseManager):
@@ -178,46 +176,6 @@ class ImageDBWriteService:
             return False
         except SQLAlchemyError:
             logger.opt(exception=True).error(f"DB error updating tags for image_id {image_id}")
-            return False
-
-    def update_caption(self, image_id: int, caption: str) -> bool:
-        """
-        Caption情報をデータベースに書き込み
-
-        Args:
-            image_id: 更新対象の画像ID
-            caption: キャプション文字列
-
-        Returns:
-            bool: 更新成功/失敗
-        """
-        try:
-            if not caption.strip():
-                logger.warning(f"Empty caption for image_id {image_id}")
-                return False
-
-            # CaptionAnnotationData を作成
-            caption_data: CaptionAnnotationData = {
-                "model_id": self.db_manager.get_manual_edit_model_id(),
-                "caption": caption.strip(),
-                "existing": False,  # 手動編集時は新規作成
-                "is_edited_manually": True,
-            }
-
-            # Repositoryの save_annotations を呼び出し
-            self.db_manager.annotation_repo.save_annotations(
-                image_id=image_id,
-                annotations={"captions": [caption_data]},
-            )
-
-            logger.info(f"Caption updated successfully for image_id {image_id}")
-            return True
-
-        except ValueError:
-            logger.warning(f"Caption update skipped: image_id {image_id} not found")
-            return False
-        except SQLAlchemyError:
-            logger.opt(exception=True).error(f"DB error updating caption for image_id {image_id}")
             return False
 
     def save_manual_caption(self, image_id: int, caption: str) -> bool:
