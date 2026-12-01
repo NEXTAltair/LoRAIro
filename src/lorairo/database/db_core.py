@@ -5,6 +5,7 @@
 `config/lorairo.toml` から読み込まれます。
 """
 
+import os
 import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -647,15 +648,17 @@ class MigrationScriptsUnreadableError(OSError):
 def _ensure_migration_scripts_readable() -> None:
     """versions ディレクトリを列挙できて、スクリプトが 1 つ以上あることを確かめる。
 
-    alembic の走査と同じく ``os.scandir`` (``Path.iterdir`` の内部) で読むので、alembic が
-    黙って空とみなす失敗をここでは例外として拾える。
+    alembic の走査 (``os.walk``) と同じ ``os.scandir`` で読むので、alembic が黙って空と
+    みなす失敗をここでは例外として拾える。``Path.iterdir`` は Python 3.12 では
+    ``os.listdir`` を使い、同じ操作を確かめられないため使わない。
 
     Raises:
         MigrationScriptsUnreadableError: 列挙が OSError になった、または .py が 1 つも見えない場合。
     """
     versions_dir = _MIGRATIONS_DIR / "versions"
     try:
-        has_script = any(entry.suffix == ".py" for entry in versions_dir.iterdir())
+        with os.scandir(versions_dir) as entries:
+            has_script = any(entry.name.endswith(".py") for entry in entries)
     except OSError as exc:
         raise MigrationScriptsUnreadableError(
             exc.errno,
