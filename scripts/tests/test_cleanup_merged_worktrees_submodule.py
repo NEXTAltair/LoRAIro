@@ -155,6 +155,19 @@ def test_submodule_unpushed_commit_is_skipped(repo: Path) -> None:
     assert cleanup.has_submodule_local_only_history(worktree.path)
 
 
+def test_submodule_annotated_tag_on_pushed_commit_is_skipped(repo: Path) -> None:
+    """tag オブジェクト自体の publish 状況は検証できないため、tag があれば skip する。"""
+    worktree = add_worktree(repo, "tag-sub", with_submodule=True)
+    git(worktree.path / "libs" / "sub", "tag", "-a", "-m", "local note", "v-local")
+    assert not cleanup.has_local_changes(worktree.path)
+
+    assessment = assess(repo, worktree)
+
+    assert assessment is not None
+    assert not assessment.remove
+    assert "local-only history" in assessment.reason
+
+
 def test_clean_pushed_submodule_has_no_local_only_history(repo: Path) -> None:
     worktree = add_worktree(repo, "pushed-sub", with_submodule=True)
     assert not cleanup.has_submodule_local_only_history(worktree.path)

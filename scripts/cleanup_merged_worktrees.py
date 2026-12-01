@@ -115,6 +115,9 @@ def has_submodule_local_only_history(path: Path) -> bool:
     submodule の gitdir は `.git/worktrees/<name>/modules/` 配下にあり、worktree 削除と一緒に
     消える。`git status` では見えない stash や未 push コミットを失わないよう確認する。
     remote が 1 つも無い場合は全コミットが未 push 扱いになり、安全側 (skip) に倒れる。
+    tag は remote に publish 済みかをオフラインで検証できない (annotated tag は指す commit が
+    push 済みでも tag オブジェクト自体が未 push たり得る) ので、ローカル tag が 1 つでもあれば
+    安全側で未 push 扱いにする。
     """
     result = run_git(
         [
@@ -122,7 +125,7 @@ def has_submodule_local_only_history(path: Path) -> bool:
             "foreach",
             "--recursive",
             "--quiet",
-            "git rev-list -n 1 --branches --tags HEAD --not --remotes; git stash list",
+            "git rev-list -n 1 --branches HEAD --not --remotes; git stash list; git for-each-ref --count=1 refs/tags",
         ],
         cwd=path,
         check=False,
@@ -200,7 +203,7 @@ def assess_worktree(
                 remove=False,
                 reason=(
                     f"{merged_reason}, but a submodule has local-only history "
-                    "(unpushed commits/branches/tags or stash) that removal would delete; skipped"
+                    "(unpushed commits/branches, tags or stash) that removal would delete; skipped"
                 ),
             )
         return Assessment(
