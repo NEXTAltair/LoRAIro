@@ -1,6 +1,6 @@
 """データセットの版の一覧・詳細・版操作・Kohya-ss 形式での書き出しを行うパネル (Issue #1456, #1683)。
 
-確定済みの版は書き換えない (ADR 0098 §3)。フォルダの繰り返し回数・トリガーワードを直すときは
+確定済みの版は書き換えない (ADR 0098 §3)。フォルダの繰り返し回数・フォルダのトリガーワードを直すときは
 「作業版を作る」で確定済みの版から作業版を作り、「フォルダを編集…」で直してから確定する (#1699)。
 
 メインの「データセット」タブ (`DatasetTabWidget`) に埋め込む。旧 `KohyaVersionExportDialog`
@@ -73,7 +73,7 @@ from .kohya_folder_edit_dialog import KohyaFolderEditDialog
 from .unregistered_tags_dialog import UnregisteredTagsDialog
 
 _VERSION_HEADERS = ["データセット", "版", "版 ID", "親の版", "フォルダ", "画像", "作成日", "状態"]
-_FOLDER_HEADERS = ["フォルダ", "繰り返し回数", "画像", "トリガーワード"]
+_FOLDER_HEADERS = ["フォルダ", "繰り返し回数", "画像", "フォルダのトリガーワード"]
 
 
 def _unmapped_keys(config: TrainingConfigSnapshot) -> list[str]:
@@ -210,13 +210,15 @@ class KohyaVersionPanel(QWidget):
         self.create_working_button = QPushButton("作業版を作る")
         self.create_working_button.setObjectName("kohyaCreateWorkingButton")
         self.create_working_button.setToolTip(
-            "選択中の確定済みの版をコピーして、フォルダの繰り返し回数・トリガーワードなどを直せる作業版を作る"
+            "選択中の確定済みの版をコピーして、フォルダの繰り返し回数・フォルダのトリガーワードなどを直せる作業版を作る"
         )
         self.create_working_button.setEnabled(False)
         self.create_working_button.clicked.connect(self._on_create_working_clicked)
         self.edit_folders_button = QPushButton("フォルダを編集…")
         self.edit_folders_button.setObjectName("kohyaEditFoldersButton")
-        self.edit_folders_button.setToolTip("作業版のフォルダの繰り返し回数・トリガーワードを編集する")
+        self.edit_folders_button.setToolTip(
+            "作業版のフォルダの繰り返し回数・フォルダのトリガーワードを編集する"
+        )
         self.edit_folders_button.setEnabled(False)
         self.edit_folders_button.clicked.connect(self._on_edit_folders_clicked)
         self.commit_working_button = QPushButton("作業版を確定")
@@ -561,7 +563,7 @@ class KohyaVersionPanel(QWidget):
 
     @Slot()
     def _on_edit_folders_clicked(self) -> None:
-        """作業版のフォルダの繰り返し回数・トリガーワードを編集して保存する (#1699)。"""
+        """作業版のフォルダの繰り返し回数・フォルダのトリガーワードを編集して保存する (#1699)。"""
         detail = self._detail
         if detail is None or self._exporting or not self.edit_folders_button.isEnabled():
             return

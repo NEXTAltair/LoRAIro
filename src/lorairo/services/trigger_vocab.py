@@ -1,4 +1,4 @@
-"""trigger word 語彙のユーザー DB 登録・補完サービス（Issue #946）。
+"""「出力時に先頭へ付ける語」(コード上は trigger word) 語彙のユーザー DB 登録・補完サービス（Issue #946）。
 
 ExportOverlayBar (#948) の trigger 補完リストへ語彙を供給する Qt-free サービス。
 genai-tag-db-tools の安定 public API のみを使い、trigger word を

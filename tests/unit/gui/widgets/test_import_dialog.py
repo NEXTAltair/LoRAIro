@@ -3,7 +3,7 @@
 import threading
 from pathlib import Path
 
-from PySide6.QtWidgets import QDialogButtonBox, QFileDialog
+from PySide6.QtWidgets import QDialogButtonBox, QFileDialog, QLabel
 
 from lorairo.gui.widgets.import_dialog import MODE_KOHYA, MODE_PAIR, ImportDialog
 from lorairo.gui.widgets.import_requests import KohyaImportRequest, PairImportRequest
@@ -162,3 +162,13 @@ def test_closing_during_scan_leaves_no_running_scan(qtbot, tmp_path):
     dialog.reject()
     assert dialog.pair_page.is_scanning() is False
     assert dialog.kohya_page.is_scanning() is False
+
+
+def test_pair_page_uses_all_images_tag_wording_not_trigger_word(qtbot):
+    """経路 A: ペア取り込みの共通タグは「全画像に付けるタグ」で、トリガーワードとは呼ばない (ADR 0115)。"""
+    dialog = _dialog(qtbot)
+    texts = [label.text() for label in dialog.pair_page.findChildren(QLabel)]
+    assert "全画像に付けるタグ" in texts
+    assert all("トリガー" not in text for text in texts)
+    assert "キャラ名" in dialog.pair_page.all_tags_edit.placeholderText()
+    dialog.reject()

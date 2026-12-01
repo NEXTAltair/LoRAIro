@@ -17,6 +17,7 @@ from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
+from PySide6.QtWidgets import QLabel
 
 from lorairo.gui.widgets.export_overlay_bar import ExportOverlayBar
 from lorairo.services.export_overlay import ExportTagOverlay
@@ -454,3 +455,13 @@ class TestSingleRowWithoutPermanentPreview:
         """1 行化で隠した適用先ラベルの文言はスコープセグメントの tooltip で示すこと。"""
         bar.set_scope_counts(10, 3)
         assert bar._scope_control.toolTip() == "オーバーレイ適用先: 全 10 枚"
+
+
+class TestOverlayWording:
+    """経路 D: GUI では trigger ではなく「出力時に先頭へ付ける語」と表記する (ADR 0115)。"""
+
+    def test_trigger_row_label_describes_prepend_behavior(self, bar: ExportOverlayBar) -> None:
+        texts = [label.text() for label in bar.findChildren(QLabel)]
+        assert "出力時に先頭へ付ける語" in texts
+        assert "trigger" not in texts
+        assert "先頭へ付ける語" in bar._trigger_edit.placeholderText()

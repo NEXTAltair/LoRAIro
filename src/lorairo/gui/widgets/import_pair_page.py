@@ -33,7 +33,7 @@ _HEADERS = ("サブフォルダ", "画像数", "追加するタグ")
 
 SCANNING_TEXT = "フォルダをスキャン中..."
 _ALL_TAGS_HINT = (
-    "トリガーワードなど。カンマ区切り。フォルダ直下の画像にも、サブフォルダの画像にも付きます。"
+    "例: キャラ名、1girl。カンマ区切り。フォルダ直下の画像にも、サブフォルダの画像にも付きます。"
 )
 
 
@@ -91,7 +91,7 @@ class PairImportPage(QWidget):
 
         layout.addWidget(QLabel("全画像に付けるタグ"))
         self.all_tags_edit = QLineEdit()
-        self.all_tags_edit.setPlaceholderText("例: mychar, 1girl")
+        self.all_tags_edit.setPlaceholderText("例: キャラ名, 1girl")
         layout.addWidget(self.all_tags_edit)
         hint = QLabel(_ALL_TAGS_HINT)
         hint.setWordWrap(True)

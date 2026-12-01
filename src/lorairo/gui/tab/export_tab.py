@@ -7,7 +7,7 @@ ExportOverlayBar** で構成する (ADR 0080 2層タグ編集モデル)。
     左   StagingTagPanel(#947)        : ステージング集合のタグ×件数集計・行内アクション
     中   ThumbnailSelectorWidget(再利用): ステージング画像のサムネグリッド
     右   ImagePreviewWidget + SelectedImageDetailsWidget(再利用、縦 splitter)
-    下   ExportOverlayBar(#948)         : trigger 補完・overlay・スコープ・エクスポートの 1 行バー
+    下   ExportOverlayBar(#948)         : 先頭へ付ける語の補完・overlay・スコープ・エクスポートの 1 行バー
                                          (出力プレビューは必要時に開く, #1685)
 
 #1685: 左ペインに翻訳言語切替と DB 一括タグ追加 (適用先: 選択中 / 絞り込み結果 / 全ステージング)、
