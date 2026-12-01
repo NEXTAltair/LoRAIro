@@ -8,6 +8,7 @@ from PySide6.QtCore import QObject, QRunnable, QSize, Qt, Signal
 from PySide6.QtGui import QImage, QImageReader
 
 from ...utils.log import logger
+from .image_header import read_image_size
 
 type ThumbnailKey = tuple[Path, int, int]
 
@@ -57,7 +58,7 @@ class ExplicitThumbnailWorker(QRunnable):
         target_size = QSize(width, height)
         reader = QImageReader(str(path))
         reader.setAutoTransform(True)
-        orig_size = reader.size()
+        orig_size = read_image_size(path)  # reader.size() は GIL を握ったまま読む (#1714)
         target_scaled_size = (
             orig_size.scaled(target_size, Qt.AspectRatioMode.KeepAspectRatio)
             if orig_size.isValid() and not target_size.isEmpty()

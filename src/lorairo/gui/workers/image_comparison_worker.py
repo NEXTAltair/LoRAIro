@@ -25,6 +25,7 @@ from ...services.image_comparison import (
 )
 from ...utils.log import logger
 from .base import LoRAIroWorkerBase
+from .image_header import read_image_size
 
 
 @dataclass(frozen=True)
@@ -59,7 +60,7 @@ def decode_preview_image(image_path: Path, max_edge: int) -> QImage | None:
         return None
     reader = QImageReader(str(image_path))
     reader.setAutoTransform(True)
-    size = reader.size()
+    size = read_image_size(image_path)  # reader.size() は GIL を握ったまま読む (#1714)
     if size.isValid() and (size.width() > max_edge or size.height() > max_edge):
         reader.setScaledSize(size.scaled(max_edge, max_edge, Qt.AspectRatioMode.KeepAspectRatio))
     image = reader.read()

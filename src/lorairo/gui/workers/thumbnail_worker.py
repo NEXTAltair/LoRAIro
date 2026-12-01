@@ -9,6 +9,7 @@ from PySide6.QtGui import QImage, QImageReader
 
 from ...utils.log import logger
 from .base import LoRAIroWorkerBase
+from .image_header import read_image_size
 from .progress_helper import ProgressHelper
 
 if TYPE_CHECKING:
@@ -251,8 +252,7 @@ class ThumbnailWorker(LoRAIroWorkerBase[ThumbnailLoadResult]):
         """指定パスの画像解像度が要求サムネイルサイズより小さいか判定する (#1542 Codex P2)。"""
         if self.thumbnail_size.isEmpty():
             return False
-        reader = QImageReader(str(path))
-        orig_size = reader.size()
+        orig_size = read_image_size(path)  # QImageReader.size() は GIL を握ったまま読む (#1714)
         return orig_size.isValid() and max(orig_size.width(), orig_size.height()) < max(
             self.thumbnail_size.width(), self.thumbnail_size.height()
         )
@@ -285,7 +285,7 @@ class ThumbnailWorker(LoRAIroWorkerBase[ThumbnailLoadResult]):
 
         reader = QImageReader(str(thumbnail_path))
         reader.setAutoTransform(True)
-        orig_size = reader.size()
+        orig_size = read_image_size(thumbnail_path)  # reader.size() は GIL を握ったまま読む (#1714)
         target_scaled_size = (
             orig_size.scaled(self.thumbnail_size, Qt.AspectRatioMode.KeepAspectRatio)
             if orig_size.isValid() and not self.thumbnail_size.isEmpty()
