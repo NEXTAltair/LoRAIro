@@ -1176,7 +1176,8 @@ def _version_with(
 def test_sync_kohya_tags_uses_latest_version_and_removes_stale_rows(
     repo: DatasetRepository, session_factory: Callable[[], Session]
 ) -> None:
-    """順番の指定が無ければ最後に取り込んだ版が最新。古い版にしか無い要素・画像の行は消える。"""
+    """順番の指定が無ければ最後に取り込んだ版が最新。新しい版にも .txt がある画像は古い要素の行が消え、
+    古い版にしか無い画像は最後に .txt があった版のタグを保つ (Issue #1736)。"""
     image_a = _insert_image(session_factory, "img-a")
     image_b = _insert_image(session_factory, "img-b")
     dataset_id = repo.ensure_dataset("kariginu")
@@ -1187,9 +1188,10 @@ def test_sync_kohya_tags_uses_latest_version_and_removes_stale_rows(
     _version_with(repo, dataset_id, "v02", {image_a: "Kariginu, 1girl"})
     second = repo.sync_kohya_tags_for_dataset(dataset_id)
 
-    assert (second.images, second.tags_added, second.tags_removed) == (2, 1, 3)
+    assert (second.images, second.tags_added, second.tags_removed) == (2, 1, 1)
     assert _tags_by_image(session_factory) == {
-        image_a: [("1girl", KOHYA_DATASET_LITELLM_ID), ("Kariginu", KOHYA_DATASET_LITELLM_ID)]
+        image_a: [("1girl", KOHYA_DATASET_LITELLM_ID), ("Kariginu", KOHYA_DATASET_LITELLM_ID)],
+        image_b: [("Kariginu", KOHYA_DATASET_LITELLM_ID), ("old", KOHYA_DATASET_LITELLM_ID)],
     }
 
 
@@ -1290,3 +1292,153 @@ def test_sync_kohya_tags_unknown_or_empty_dataset(repo: DatasetRepository) -> No
     dataset_id = repo.ensure_dataset("empty")
     result = repo.sync_kohya_tags_for_dataset(dataset_id)
     assert (result.images, result.tags_added, result.tags_removed) == (0, 0, 0)
+
+
+# --- 画像ごとに .txt を持つ最も新しい版を写す (Issue #1736) ---
+
+
+def _version_with_specs(
+    repo: DatasetRepository,
+    dataset_id: int,
+    name: str,
+    images: list[FolderImageSpec],
+    parent: int | None = None,
+) -> int:
+    """1 フォルダの版を、画像ごとの学習テキストを指定して作る (.txt の無い画像を含められる)。"""
+    version_id = repo.create_version(dataset_id, name, parent)
+    repo.add_folder(version_id, _folder("10_kariginu", 0), images)
+    return version_id
+
+
+def _kohya_tags(session_factory: Callable[[], Session], image_id: int) -> list[str]:
+    return [tag for tag, _ in _tags_by_image(session_factory).get(image_id, [])]
+
+
+def test_sync_kohya_tags_keeps_image_missing_from_newer_version(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """v1 (.txt あり) → v2 (その画像を含まない) の順でも、その画像は v1 の要素を保つ。"""
+    image_a = _insert_image(session_factory, "img-a")
+    image_b = _insert_image(session_factory, "img-b")
+    dataset_id = repo.ensure_dataset("kariginu")
+    _version_with(repo, dataset_id, "v01", {image_a: "Kariginu, from_v1", image_b: "Kariginu, b_v1"})
+    _version_with(repo, dataset_id, "v02", {image_b: "Kariginu, b_v2"})
+
+    repo.sync_kohya_tags_for_dataset(dataset_id)
+
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "from_v1"]
+    # v2 にも .txt がある画像は v2 の要素だけになる
+    assert _kohya_tags(session_factory, image_b) == ["Kariginu", "b_v2"]
+
+
+def test_sync_kohya_tags_keeps_older_text_when_newer_version_has_no_txt(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """v2 に画像はあるが .txt が無い (.caption だけを含む) 場合も、v1 の要素を保つ。"""
+    image_a = _insert_image(session_factory, "img-a")
+    image_c = _insert_image(session_factory, "img-c")
+    dataset_id = repo.ensure_dataset("kariginu")
+    _version_with(repo, dataset_id, "v01", {image_a: "Kariginu, from_v1", image_c: "Kariginu, c_v1"})
+    repo.sync_kohya_tags_for_dataset(dataset_id)
+    _version_with_specs(
+        repo,
+        dataset_id,
+        "v02",
+        [
+            FolderImageSpec(image_id=image_a, file_stem="a", texts=[]),
+            FolderImageSpec(
+                image_id=image_c,
+                file_stem="c",
+                texts=[LearningTextSpec(extension=".caption", raw_text="a girl", elements=["a girl"])],
+            ),
+        ],
+    )
+
+    result = repo.sync_kohya_tags_for_dataset(dataset_id)
+
+    assert (result.tags_added, result.tags_removed) == (0, 0)
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "from_v1"]
+    assert _kohya_tags(session_factory, image_c) == ["Kariginu", "c_v1"]
+
+
+def test_sync_kohya_tags_empty_txt_in_newer_version_clears_elements(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """新しい版の .txt が空でも .txt を持つ版として数え、古い版の要素へは戻らない。"""
+    image_a = _insert_image(session_factory, "img-a")
+    dataset_id = repo.ensure_dataset("kariginu")
+    _version_with(repo, dataset_id, "v01", {image_a: "Kariginu, from_v1"})
+    _version_with_specs(
+        repo,
+        dataset_id,
+        "v02",
+        [
+            FolderImageSpec(
+                image_id=image_a,
+                file_stem="a",
+                texts=[LearningTextSpec(extension=".txt", raw_text="", elements=[])],
+            )
+        ],
+    )
+
+    repo.sync_kohya_tags_for_dataset(dataset_id)
+
+    assert _kohya_tags(session_factory, image_a) == []
+
+
+def test_sync_kohya_tags_falls_back_one_step_along_parent_chain(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """最新版に .txt が無ければ、親の連鎖で 1 つ前の版 (さらに古い版ではなく) の要素を写す。"""
+    image_a = _insert_image(session_factory, "img-a")
+    dataset_id = repo.ensure_dataset("kariginu")
+    v_old = _version_with(repo, dataset_id, "v_old", {image_a: "Kariginu, from_old"})
+    v_mid = _version_with(repo, dataset_id, "v_mid", {image_a: "Kariginu, from_mid"}, parent=v_old)
+    _version_with_specs(
+        repo,
+        dataset_id,
+        "v_new",
+        [FolderImageSpec(image_id=image_a, file_stem="a", texts=[])],
+        parent=v_mid,
+    )
+
+    repo.sync_kohya_tags_for_dataset(dataset_id)
+
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "from_mid"]
+
+
+def test_sync_kohya_tags_branch_orders_by_removing_latest_repeatedly(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """同じ親を持つ版が複数あるとき、最新版の規則を繰り返して新旧を決める。
+
+    親 P の子 A (ID 小) と B (ID 大): 新しい順は B -> A -> P。画像が B に無く A と P にあれば A の要素。
+    """
+    image_a = _insert_image(session_factory, "img-a")
+    image_b = _insert_image(session_factory, "img-b")
+    dataset_id = repo.ensure_dataset("kariginu")
+    parent = _version_with(repo, dataset_id, "P", {image_a: "Kariginu, from_p", image_b: "b_p"})
+    _version_with(repo, dataset_id, "A", {image_a: "Kariginu, from_a", image_b: "b_a"}, parent=parent)
+    _version_with(repo, dataset_id, "B", {image_b: "b_b"}, parent=parent)
+
+    repo.sync_kohya_tags_for_dataset(dataset_id)
+
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "from_a"]
+    assert _kohya_tags(session_factory, image_b) == ["b_b"]
+
+
+def test_sync_kohya_tags_per_image_fallback_unions_across_datasets(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """データセットごとに .txt を持つ最も新しい版を選び、その結果の和集合をとる。"""
+    image_a = _insert_image(session_factory, "img-a")
+    image_b = _insert_image(session_factory, "img-b")
+    first = repo.ensure_dataset("kariginu")
+    other = repo.ensure_dataset("other")
+    _version_with(repo, first, "v01", {image_a: "Kariginu, first_v1"})
+    _version_with(repo, first, "v02", {image_b: "b_only"})
+    _version_with(repo, other, "o1", {image_a: "other_trigger"})
+
+    repo.sync_kohya_tags_for_dataset(first)
+
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "first_v1", "other_trigger"]
