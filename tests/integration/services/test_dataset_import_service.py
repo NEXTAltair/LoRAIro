@@ -810,10 +810,15 @@ def test_import_versions_sets_parent_from_order(
     assert versions["raikou_v10ps"].parent_version_id is None
     assert versions["raikou_v01"].parent_version_id == results[0].version_id
     assert [r.folder_count for r in results] == [2, 2]
-    # 最新版は順番の末尾 (raikou_v01)。通常タグは最新版の画像・要素だけ (#1647)
-    v01 = repository.get_version_snapshot(versions["raikou_v01"].version_id)
-    v01_images = {image.image_id for folder in v01.folders for image in folder.images}
-    assert _tags_by_image(engine) == {image_id: _kohya("raikou", "raikou_v01") for image_id in v01_images}
+    # 最新版は順番の末尾 (raikou_v01)。最新版の画像は最新版の要素、最新版に無い画像は
+    # 最後に .txt があった版 (raikou_v10ps) の要素を保つ (#1647, #1736)
+    expected: dict[int, list[tuple[str, str]]] = {}
+    for name in ("raikou_v10ps", "raikou_v01"):
+        snapshot = repository.get_version_snapshot(versions[name].version_id)
+        for folder in snapshot.folders:
+            for image in folder.images:
+                expected[image.image_id] = _kohya("raikou", name)
+    assert _tags_by_image(engine) == expected
 
 
 def test_import_versions_uses_given_parent_for_first_version(
