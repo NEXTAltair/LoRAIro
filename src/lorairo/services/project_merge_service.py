@@ -522,7 +522,7 @@ class _DatasetPlan:
 
 
 def _latest_version_id(nodes: Sequence[_VersionNode]) -> int | None:
-    """`DatasetRepository._latest_version_ids` と同じ規則で、データセットの最新版の ID を返す。
+    """`DatasetRepository._versions_newest_first` の先頭と同じ規則で、データセットの最新版の ID を返す。
 
     確定済みの版のうち、他の確定済みの版の parent に指されていない版で、ID が最大のもの。
     """

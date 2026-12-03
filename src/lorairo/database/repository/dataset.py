@@ -7,7 +7,7 @@
 - 同名の版・フォルダの作成や、フォルダ追加中の制約違反は `DatasetConflictError` とし、
   フォルダ追加は 1 トランザクションで中途半端な行を残さない。
 - 学習テキストは擬似モデル `KOHYA_DATASET` の行としてライブラリの `Tag` へ写す (ADR 0104)。
-  取り込みの最後に `sync_kohya_tags_for_dataset` でデータセットごとの最新版の内容へ同期し、
+  取り込みの最後に `sync_kohya_tags_for_dataset` で、画像ごとに `.txt` を持つ最も新しい版の内容へ同期し、
   明示的な操作 (`copy_learning_texts_to_tags`) は追加だけを行う。
 - `Tag.tag` の表記は学習テキストのまま保ち、`tag_id` は tag_db の既存タグを照会して紐付ける
   (Issue #1705)。未登録タグは登録せず `tag_id` を空のまま残し、利用者が選んだタグだけを
@@ -321,6 +321,28 @@ def _dump_elements(elements: list[str]) -> str:
 def _load_elements(elements_json: str) -> list[str]:
     loaded = json.loads(elements_json)
     return [str(element) for element in loaded]
+
+
+def _append_unique(collected: list[str], elements: Collection[str]) -> None:
+    """空でなく未収集の要素だけを、順序を保って `collected` へ足す。"""
+    for element in elements:
+        if element and element not in collected:
+            collected.append(element)
+
+
+def _text_elements(folder_image: DatasetFolderImage, extension: str) -> list[str] | None:
+    """フォルダ内の画像の `extension` の学習テキストの要素を返す。その学習テキストが無ければ None。"""
+    texts = [
+        text
+        for text in sorted(folder_image.learning_texts, key=lambda t: t.id)
+        if text.extension == extension
+    ]
+    if not texts:
+        return None
+    elements: list[str] = []
+    for text in texts:
+        _append_unique(elements, _load_elements(text.elements_json))
+    return elements
 
 
 def _join_elements(elements: list[str]) -> str:
@@ -1443,14 +1465,15 @@ class DatasetRepository(BaseRepository):
             return result
 
     def sync_kohya_tags_for_dataset(self, dataset_id: int, extension: str = ".txt") -> TagSyncResult:
-        """データセットの画像の `KOHYA_DATASET` 行を、各データセットの最新版の内容へ同期する (ADR 0104)。
+        """データセットの画像の `KOHYA_DATASET` 行を、学習テキストの内容へ同期する (ADR 0104 §1)。
 
-        対象はそのデータセットのいずれかの版に属する画像。画像ごとに、全データセットの最新版で
-        その画像が属するフォルダの学習テキストの要素の和集合を正とし、`KOHYA_DATASET` 行のうち
+        対象はそのデータセットのいずれかの版に属する画像。画像ごとに、データセットごとの
+        「その画像の学習テキストを持つ確定済みの版のうち最も新しい版」でその画像が属するフォルダの
+        要素の和集合をとり、全データセットの和集合を正とする (Issue #1736)。`KOHYA_DATASET` 行のうち
         正に無いものを削除し、足りないものを追加する。他のモデル (手入力・AI・その他の擬似モデル)
         の行には触れない。正に残る行は soft-reject 済みでもそのまま保つ。1 トランザクションで行う。
 
-        最新版は `_latest_version_ids` の規則で決め、名前・番号・日付からは判定しない。
+        版の新旧は `_versions_newest_first` の規則で決め、名前・番号・日付からは判定しない。
 
         Args:
             dataset_id: `datasets.id`。
@@ -1466,6 +1489,46 @@ class DatasetRepository(BaseRepository):
             result = self.sync_kohya_tags_in_session(session, dataset_id, extension)
             session.commit()
             return result
+
+    def resync_kohya_tags(
+        self, dataset_ids: Collection[int] | None = None, extension: str = ".txt", dry_run: bool = False
+    ) -> list[tuple[int, TagSyncResult]]:
+        """取り込み直さずに、既存のデータセットの `KOHYA_DATASET` 行を同期し直す (Issue #1736)。
+
+        同期の規則を変えた後に、取り込み済みのプロジェクトへ反映するための入口。データセットごとに
+        `sync_kohya_tags_in_session` を同じトランザクションで順に行う。同じ画像を使う複数のデータセットを
+        続けて同期しても、後の同期は前の同期の結果から差分をとるので、追加・削除の行数は重複しない。
+
+        Args:
+            dataset_ids: 同期する `datasets.id`。`None` ならプロジェクトの全データセット。
+            extension: 写す学習テキストの拡張子 (例: `.txt`)。
+            dry_run: True なら件数だけを数えて書き込まない。
+
+        Returns:
+            (データセット ID, 同期の結果) の一覧 (ID 順)。
+
+        Raises:
+            LookupError: 指定したデータセットが存在しない場合。
+        """
+        with self.session_factory() as session:
+            if dataset_ids is None:
+                targets = list(session.execute(select(Dataset.id).order_by(Dataset.id)).scalars().all())
+            else:
+                targets = sorted(set(dataset_ids))
+            results = [
+                (dataset_id, self.sync_kohya_tags_in_session(session, dataset_id, extension))
+                for dataset_id in targets
+            ]
+            if dry_run:
+                session.rollback()
+            else:
+                session.commit()
+        logger.info(
+            f"KOHYA_DATASET の Tag を同期し直す: datasets={len(results)}, "
+            f"added={sum(r.tags_added for _, r in results)}, "
+            f"removed={sum(r.tags_removed for _, r in results)}, dry_run={dry_run}"
+        )
+        return results
 
     def sync_kohya_tags_in_session(
         self, session: Session, dataset_id: int, extension: str = ".txt"
@@ -1502,8 +1565,8 @@ class DatasetRepository(BaseRepository):
         if not image_ids:
             return TagSyncResult(images=0, tags_added=0, tags_removed=0)
 
-        latest_ids = self._latest_version_ids(session)
-        desired = self._collect_latest_elements(session, latest_ids, image_ids, normalized_ext)
+        versions_newest_first = self._versions_newest_first(session)
+        desired = self._collect_desired_elements(session, versions_newest_first, image_ids, normalized_ext)
 
         model_id = ModelRepository.get_or_create_kohya_dataset_model(session)
         existing: dict[tuple[int, str], list[int]] = {}
@@ -1555,7 +1618,7 @@ class DatasetRepository(BaseRepository):
             unregistered_tags=lookup.unregistered if lookup is not None else (),
         )
         logger.debug(
-            f"KOHYA_DATASET の Tag を最新版へ同期: dataset_id={dataset_id}, images={result.images}, "
+            f"KOHYA_DATASET の Tag を学習テキストへ同期: dataset_id={dataset_id}, images={result.images}, "
             f"added={result.tags_added}, removed={result.tags_removed}"
         )
         return result
@@ -1656,42 +1719,65 @@ class DatasetRepository(BaseRepository):
             return result
 
     @staticmethod
-    def _latest_version_ids(session: Session) -> list[int]:
-        """データセットごとの最新版の ID を返す。
+    def _versions_newest_first(session: Session) -> dict[int, list[int]]:
+        """データセットごとに、確定済みの版の ID を新しい順に並べて返す。
 
-        最新版は、確定済み (`is_working=False`) の版のうち、同じデータセットの他の確定済みの版の
+        最も新しい版は、確定済み (`is_working=False`) の版のうち、同じデータセットの他の確定済みの版の
         `parent_version_id` に指されていない版 (親の版の連鎖の末端) で、ID が最大のもの。
         取り込みの順番の指定 (`parent_version_id` の連鎖) が無ければ、最後に取り込んだ版になる。
+        2 番目以降は、それより新しい版を除いた残りに同じ規則を繰り返して決める。したがって版は必ず
+        その子孫より古く、同じ親を持つ版 (連鎖の分岐) があるときは、その時点で末端にある版のうち
+        ID の大きい版から順に新しいとみなす。
+        `parent_version_id` が循環していて末端が無いときは、残りの ID が最大の版を新しいとみなす。
+        作業中の版は並べない。
         """
         rows = session.execute(
             select(DatasetVersion.id, DatasetVersion.dataset_id, DatasetVersion.parent_version_id).where(
                 DatasetVersion.is_working.is_(False)
             )
         ).all()
-        dataset_of = {row.id: row.dataset_id for row in rows}
-        referenced = {
-            row.parent_version_id
-            for row in rows
-            if row.parent_version_id is not None and dataset_of.get(row.parent_version_id) == row.dataset_id
-        }
-        latest: dict[int, int] = {}
+        parents_by_dataset: dict[int, dict[int, int | None]] = {}
         for row in rows:
-            if row.id in referenced:
-                continue
-            latest[row.dataset_id] = max(latest.get(row.dataset_id, row.id), row.id)
-        return sorted(latest.values())
+            parents_by_dataset.setdefault(row.dataset_id, {})[row.id] = row.parent_version_id
+        ordered: dict[int, list[int]] = {}
+        for dataset_id, parents in parents_by_dataset.items():
+            remaining = dict(parents)
+            order: list[int] = []
+            while remaining:
+                referenced = {parent for parent in remaining.values() if parent in remaining}
+                leaves = [version_id for version_id in remaining if version_id not in referenced]
+                newest = max(leaves) if leaves else max(remaining)
+                order.append(newest)
+                del remaining[newest]
+            ordered[dataset_id] = order
+        return ordered
 
-    def _collect_latest_elements(
-        self, session: Session, version_ids: list[int], image_ids: list[int], extension: str
+    def _collect_desired_elements(
+        self,
+        session: Session,
+        versions_newest_first: dict[int, list[int]],
+        image_ids: list[int],
+        extension: str,
     ) -> dict[int, list[str]]:
-        """最新版群で画像が属するフォルダの学習テキストの要素を、画像ごとの和集合にまとめる。"""
-        if not version_ids:
+        """画像ごとに、その画像の学習テキストを持つ最も新しい版の要素を集める (ADR 0104 §1)。
+
+        データセットごとに、画像が属するフォルダに `extension` の学習テキストがある確定済みの版のうち
+        最も新しい版を選び、その版で画像が属するフォルダの要素の和集合をとる。データセットごとの
+        結果をさらに和集合にする。要素が空の学習テキストも「学習テキストを持つ版」に数える。
+        """
+        rank: dict[int, tuple[int, int]] = {}
+        for dataset_id, version_ids in versions_newest_first.items():
+            for position, version_id in enumerate(version_ids):
+                rank[version_id] = (dataset_id, position)
+        if not rank:
             return {}
-        elements_by_image: dict[int, list[str]] = {}
+        # (画像, データセット) -> (版の新しさの順位, 版 ID, フォルダの並び順で集めた要素)
+        chosen: dict[tuple[int, int], tuple[int, int, list[str]]] = {}
+        version_ids = sorted(rank)
         for offset in range(0, len(image_ids), self.BATCH_CHUNK_SIZE):
             chunk = image_ids[offset : offset + self.BATCH_CHUNK_SIZE]
             stmt = (
-                select(DatasetFolderImage)
+                select(DatasetFolderImage, DatasetFolder.version_id)
                 .join(DatasetFolder, DatasetFolder.id == DatasetFolderImage.folder_id)
                 .where(DatasetFolder.version_id.in_(version_ids), DatasetFolderImage.image_id.in_(chunk))
                 .options(selectinload(DatasetFolderImage.learning_texts))
@@ -1702,14 +1788,21 @@ class DatasetRepository(BaseRepository):
                     DatasetFolderImage.id,
                 )
             )
-            for folder_image in session.execute(stmt).scalars():
-                collected = elements_by_image.setdefault(folder_image.image_id, [])
-                for text in sorted(folder_image.learning_texts, key=lambda t: t.id):
-                    if text.extension != extension:
-                        continue
-                    for element in _load_elements(text.elements_json):
-                        if element and element not in collected:
-                            collected.append(element)
+            for folder_image, version_id in session.execute(stmt).all():
+                elements = _text_elements(folder_image, extension)
+                if elements is None:
+                    continue
+                dataset_id, position = rank[version_id]
+                key = (folder_image.image_id, dataset_id)
+                current = chosen.get(key)
+                if current is None or current[0] > position:
+                    chosen[key] = (position, version_id, elements)
+                elif current[0] == position:
+                    # 同じ版の複数フォルダに属する画像はフォルダ間の和集合
+                    _append_unique(current[2], elements)
+        elements_by_image: dict[int, list[str]] = {}
+        for (image_id, _), (_, _, elements) in sorted(chosen.items(), key=lambda item: item[1][1]):
+            _append_unique(elements_by_image.setdefault(image_id, []), elements)
         return elements_by_image
 
     def revoke_learning_texts_from_tags(

@@ -48,6 +48,19 @@ lorairo-cli images register ./images -p my-project
 
 既存のプロジェクト名で `project create` を実行すると `ALREADY_EXISTS` になり、ヒントに `dataset import` の呼び出し例が表示されます。
 
+### 学習テキストの通常タグへの同期をやり直す
+
+`dataset import` は取り込みの最後に、各画像の `.txt` の要素を擬似モデル `KOHYA_DATASET` の通常タグとして同期します。画像ごとに、その画像の `.txt` を持つ確定済みの版のうち最も新しい版の内容を写します(規則は ADR 0104 §1)。同期の規則が変わったときなど、取り込み直さずに既存のプロジェクトへ反映するには `dataset resync-tags` を使います。手入力や AI のタグは変わりません。
+
+```bash
+# 変わる件数だけを確認する(書き込まない)
+lorairo-cli dataset resync-tags -p my-project --dry-run
+# 全データセットを同期し直す(--dataset で対象を絞れる。繰り返し指定可)
+lorairo-cli dataset resync-tags -p my-project
+```
+
+GUI の稼働中は CLI から書き込めないことがあるため、GUI を閉じてから実行してください。
+
 ### `--project` / `-p` に指定する値
 
 `--project` には、プロジェクトの `.lorairo-project` メタデータにある `name` を指定します。フォルダ名やパスではありません。

@@ -368,11 +368,14 @@ def test_cli_diff_reimport_with_parent_reports_changes(
     assert summary["images_replaced"] == 1
     # 比較は書き込みをしない (画像直下のタグも変わらない)
     assert _tag_count(project_dir) == tags_before_diff
-    # v2 の取り込みで通常タグは最新版 (v2) の内容になる。v1 にしか無い 5_b の要素と
-    # 差し替え前の a1 (別画像) の要素は KOHYA_DATASET 行に残らない (#1647)
+    # v2 の画像は v2 の要素になる。v1 にしか無い 5_b の画像と差し替え前の a1 (別画像) は、
+    # 最後に .txt があった v1 の要素を保つ (#1647, #1736)
     assert tags_before_v2 != _kohya_tags(project_dir)
     assert _kohya_tags(project_dir) == sorted(
-        ["Trig_A", "(tag:1.2)", "long_sleeves", "Smile", "extra", "Trig_A", "new tag"]
+        [
+            *["Trig_A", "(tag:1.2)", "long_sleeves", "Smile", "extra", "Trig_A", "new tag"],
+            *["Trig_A", "(tag:1.2)", "long_sleeves\r\nsecond line", "Smile", "trig_b", "blue eyes"],
+        ]
     )
 
 
@@ -455,6 +458,39 @@ def test_cli_copy_tags_copies_selected_folder_as_kohya_dataset(
     # 5_b の 2 件は飛ばし、10_a の要素を足す (表記はそのまま)
     assert (again["tags_added"], again["tags_skipped"]) == (4, 2)
     assert "(tag:1.2)" in _kohya_tags(project_dir)
+
+
+def test_cli_resync_tags_restores_kohya_tags_without_reimport(
+    cli_runner: CliRunner, project_dir: Path, kohya_root: Path
+) -> None:
+    """resync-tags は取り込み直さずに同期し直す。--dry-run は書き込まない (Issue #1736)。"""
+    _import(cli_runner, kohya_root, "--exclude-dir", "3_skipme")
+    synced = _kohya_tags(project_dir)
+    revoke = cli_runner.invoke(app, ["--json", "dataset", "revoke-tags", "-p", PROJECT])
+    assert revoke.exit_code == 0, revoke.stdout + revoke.stderr
+    assert _tag_count(project_dir) == 0
+
+    dry = cli_runner.invoke(app, ["--json", "dataset", "resync-tags", "-p", PROJECT, "--dry-run"])
+    assert dry.exit_code == 0, dry.stdout + dry.stderr
+    dry_rows = [json.loads(line) for line in dry.stdout.strip().splitlines()]
+    assert [row["dataset"] for row in dry_rows if row["kind"] == "item"] == ["ds"]
+    assert dry_rows[-1]["dry_run"] is True
+    assert dry_rows[-1]["tags_added"] == len(synced)
+    assert _tag_count(project_dir) == 0
+
+    applied = cli_runner.invoke(app, ["--json", "dataset", "resync-tags", "-p", PROJECT, "--dataset", "ds"])
+    assert applied.exit_code == 0, applied.stdout + applied.stderr
+    summary = json.loads(applied.stdout.strip().splitlines()[-1])
+    assert (summary["datasets"], summary["tags_added"], summary["tags_removed"]) == (1, len(synced), 0)
+    assert _kohya_tags(project_dir) == synced
+
+
+def test_cli_resync_tags_unknown_dataset_exits_nonzero(
+    cli_runner: CliRunner, project_dir: Path, kohya_root: Path
+) -> None:
+    _import(cli_runner, kohya_root, "--exclude-dir", "3_skipme")
+    result = cli_runner.invoke(app, ["dataset", "resync-tags", "-p", PROJECT, "--dataset", "nope"])
+    assert result.exit_code != 0
 
 
 def test_cli_copy_tags_unknown_folder_exits_nonzero(
@@ -695,11 +731,11 @@ def test_cli_parent_folder_order_sets_parents_and_skips_unlisted(
     assert items[0]["parent_version_id"] is None
     assert items[1]["parent_version_id"] == items[0]["version_id"]
     assert _version_count(project_dir) == 2
-    # 最新版は順番の末尾 (raikou_v01)。通常タグは最新版の画像・要素だけ (#1647)
-    assert _kohya_tags(project_dir) == sorted(["raikou", "raikou_v01", "raikou", "raikou_v01"])
+    # 最新版は順番の末尾 (raikou_v01)。最新版に無い画像は最後に .txt があった版の要素を保つ (#1647, #1736)
+    assert _kohya_tags(project_dir) == sorted(["raikou", "raikou_v01", "raikou_v06ps"] * 2 + ["raikou"] * 2)
     ids = _image_ids_by_stem(project_dir)
     assert _shown_tags(cli_runner, project_dir, ids["raikou_v01"]) == _kohya("raikou", "raikou_v01")
-    assert _shown_tags(cli_runner, project_dir, ids["raikou_v06ps"]) == []
+    assert _shown_tags(cli_runner, project_dir, ids["raikou_v06ps"]) == _kohya("raikou", "raikou_v06ps")
 
     # 取り込んだ版を書き出すと .txt の原文が戻る
     out_dir = project_dir.parent / "out_v01"
@@ -832,8 +868,8 @@ def test_cli_new_version_replaces_kohya_tags_and_keeps_manual_and_ai(
             ("Smile", "openai/gpt-4o"),
         ]
     )
-    # b1 は最新版 (v2) に無いので、v1 の要素は KOHYA_DATASET 行に残らない
-    assert _shown_tags(cli_runner, project_dir, ids["b1"]) == []
+    # b1 は最新版 (v2) に無いので、最後に .txt があった v1 の要素を保つ (Issue #1736)
+    assert _shown_tags(cli_runner, project_dir, ids["b1"]) == _kohya("trig_b", "blue eyes")
 
 
 def test_cli_kohya_tags_union_latest_versions_of_datasets_sharing_an_image(

@@ -890,6 +890,67 @@ def _print_tag_list(label: str, tags: tuple[str, ...]) -> None:
         console.print(f"  {tag}", markup=False)
 
 
+@app.command("resync-tags")
+def resync_tags(
+    project: str = typer.Option(..., "--project", "-p", help=PROJECT_OPTION_HELP),
+    dataset: list[str] | None = typer.Option(
+        None, "--dataset", help="Dataset name to resync. Repeatable. Default: all datasets."
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Count tag changes without writing."),
+) -> None:
+    """Resync KOHYA_DATASET tags of imported datasets without re-importing (ADR 0104, Issue #1736).
+
+    For each image, the .txt elements of the newest finalized version that has a .txt for the image
+    are the expected tags (versions ordered by the parent_version_id chain and ID, not by name or
+    date). KOHYA_DATASET rows not expected are removed and missing ones are added. Manual and AI
+    tags are not changed. Use this after the sync rule changed to update an existing project.
+    """
+    with command_boundary():
+        repository = _build_repository(project)
+        dataset_ids_by_name = {
+            summary.dataset_name: summary.dataset_id for summary in repository.list_versions()
+        }
+        names_by_id = {dataset_id: name for name, dataset_id in dataset_ids_by_name.items()}
+        target_ids: list[int] | None = None
+        if dataset:
+            unknown = sorted(set(dataset) - set(dataset_ids_by_name))
+            if unknown:
+                raise typer.BadParameter(f"Dataset not found: {', '.join(unknown)}")
+            target_ids = [dataset_ids_by_name[name] for name in dataset]
+        results = repository.resync_kohya_tags(target_ids, dry_run=dry_run)
+        tags_added = sum(result.tags_added for _, result in results)
+        tags_removed = sum(result.tags_removed for _, result in results)
+        verb = "Would resync" if dry_run else "Resynced"
+        if is_json_mode():
+            for dataset_id, result in results:
+                emit_item(
+                    {
+                        "dataset_id": dataset_id,
+                        "dataset": names_by_id.get(dataset_id),
+                        "images": result.images,
+                        "tags_added": result.tags_added,
+                        "tags_removed": result.tags_removed,
+                    }
+                )
+            emit_result(
+                f"{verb} KOHYA_DATASET tags of {len(results)} dataset(s): +{tags_added} / -{tags_removed}",
+                dry_run=dry_run,
+                datasets=len(results),
+                tags_added=tags_added,
+                tags_removed=tags_removed,
+            )
+            return
+        console.print(f"{verb} KOHYA_DATASET tags in project {project}")
+        for dataset_id, result in results:
+            console.print(
+                f"  {names_by_id.get(dataset_id, dataset_id)}: images={result.images}  "
+                f"tags_added={result.tags_added}  tags_removed={result.tags_removed}",
+                markup=False,
+            )
+        console.print(f"tags_added: {tags_added}")
+        console.print(f"tags_removed: {tags_removed}")
+
+
 @app.command("resolve-tag-ids")
 def resolve_tag_ids(
     project: str = typer.Option(..., "--project", "-p", help=PROJECT_OPTION_HELP),

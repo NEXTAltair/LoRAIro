@@ -3992,6 +3992,7 @@ INTROSPECTION_EXCLUSIONS = {
     "dataset copy-tags": "Kohya dataset command; ToolSpec catalog entry pending (Issue #1410).",
     "dataset revoke-tags": "Kohya dataset command; ToolSpec catalog entry pending (Issue #1410).",
     "dataset resolve-tag-ids": "Kohya dataset command; ToolSpec catalog entry pending (Issue #1410).",
+    "dataset resync-tags": "Kohya dataset command; ToolSpec catalog entry pending (Issue #1410).",
     "dataset usage": "Kohya dataset command; ToolSpec catalog entry pending (Issue #1410).",
     "dataset build-version": "Cross-project dataset command; ToolSpec catalog entry pending (Issue #1661).",
     "dataset origins": "Cross-project dataset command; ToolSpec catalog entry pending (Issue #1661).",
