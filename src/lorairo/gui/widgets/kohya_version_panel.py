@@ -693,7 +693,9 @@ class KohyaVersionPanel(QWidget):
             f"対象フォルダ: {scope_label} ({result.folders} フォルダ)\n"
             f"対象画像数: {result.images}\n"
             f"追加予定タグ数: {result.tags_added}\n"
-            f"既存スキップ数: {result.tags_skipped}\n\n"
+            f"既存スキップ数: {result.tags_skipped}\n"
+            f"手動タグがあるため追加しない数: {result.tags_skipped_manual}\n"
+            f"却下済みのため追加しない数: {result.tags_skipped_rejected}\n\n"
             f"実行しますか?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -725,6 +727,8 @@ class KohyaVersionPanel(QWidget):
             f"画像数: {result.images}",
             f"追加タグ数: {result.tags_added}",
             f"スキップ数: {result.tags_skipped}",
+            f"手動タグがあるため追加しなかった数: {result.tags_skipped_manual}",
+            f"却下済みのため追加しなかった数: {result.tags_skipped_rejected}",
             f"タグ DB の既存タグに紐付いたタグ数: {result.tags_with_tag_id}",
         ]
         if result.unregistered_tags:

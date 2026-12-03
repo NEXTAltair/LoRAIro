@@ -418,14 +418,15 @@ def test_training_config_failure_leaves_no_committed_version(
     assert len(result.training_config_ids) == 1
 
 
-def test_tag_sync_failure_leaves_no_version_and_retry_syncs_latest_texts(
+def test_tag_sync_failure_leaves_no_version_and_retry_keeps_existing_tags(
     service: DatasetImportService,
     repository: DatasetRepository,
     engine: Engine,
     kohya_root: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """タグ同期で失敗したら 2 版目を残さず、同じ版名で取り込み直すと KOHYA_DATASET が最新版になる (#1658)。"""
+    """タグの追加で失敗したら 2 版目を残さない (#1658)。取り込み直しても、KOHYA_DATASET 行のある画像の
+    行は変えない (追加だけ、ADR 0104 §1、Issue #1736)。"""
     first = service.import_directory(kohya_root, _plan(kohya_root))
     shared_id = next(
         image.image_id
@@ -439,11 +440,11 @@ def test_tag_sync_failure_leaves_no_version_and_retry_syncs_latest_texts(
     plan_v2 = replace(_plan(kohya_root, config_files=[kohya_root / "config.json"]), version_name="v2")
     plan_v2 = replace(plan_v2, parent_version_id=first.version_id)
 
-    def failing_sync(dataset_id: int, extension: str = ".txt") -> TagSyncResult:
+    def failing_sync(version_id: int, extension: str = ".txt") -> TagSyncResult:
         raise RuntimeError("タグ同期で失敗")
 
-    original_sync = repository.sync_kohya_tags_for_dataset
-    monkeypatch.setattr(repository, "sync_kohya_tags_for_dataset", failing_sync)
+    original_sync = repository.add_kohya_tags_for_version
+    monkeypatch.setattr(repository, "add_kohya_tags_for_version", failing_sync)
 
     with pytest.raises(RuntimeError, match="タグ同期"):
         service.import_directory(kohya_root, plan_v2)
@@ -453,12 +454,12 @@ def test_tag_sync_failure_leaves_no_version_and_retry_syncs_latest_texts(
     for table in ("dataset_versions", "dataset_folders", "dataset_folder_images", "training_configs"):
         assert _count(engine, table) == before[table]
 
-    # 同じ版名で取り込み直すと、KOHYA_DATASET は最新版 (v2) の内容になる
-    monkeypatch.setattr(repository, "sync_kohya_tags_for_dataset", original_sync)
+    # 同じ版名で取り込み直せる。shared は v1 の行を持つので v2 の要素は足さない
+    monkeypatch.setattr(repository, "add_kohya_tags_for_version", original_sync)
     second = service.import_directory(kohya_root, plan_v2)
     assert [v.version_name for v in repository.list_versions()] == ["v1", "v2"]
     assert second.version_id != first.version_id
-    assert _tags_by_image(engine)[shared_id] == _kohya("trig_a", "green hair", "trig_b", "blue eyes")
+    assert _tags_by_image(engine)[shared_id] == _kohya("trig_a", "red hair", "trig_b", "blue eyes")
 
 
 def test_duplicate_folder_in_plan_raises_conflict_and_leaves_no_rows(

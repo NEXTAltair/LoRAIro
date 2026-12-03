@@ -260,8 +260,8 @@ class DatasetImportResult:
         training_config_ids: 追加した学習設定の ID。
         images_without_text: 取り込んだ画像のうち、学習テキストが無い画像数 (取り込みはする)。
             登録に失敗した画像は数えない。
-        tags_added: 最新版の内容への同期で追加した `KOHYA_DATASET` の `Tag` 行数。
-        tags_removed: 最新版の内容への同期で削除した `KOHYA_DATASET` の `Tag` 行数。
+        tags_added: `KOHYA_DATASET` 行の無い画像へ足した `KOHYA_DATASET` の `Tag` 行数 (ADR 0104 §1)。
+        tags_removed: 削除した `KOHYA_DATASET` の `Tag` 行数。取り込みは追加だけなので常に 0。
     """
 
     dataset_id: int
@@ -736,10 +736,10 @@ class DatasetImportService:
             # 確定と同期の後は中止できないため、確定の直前が最後の中止点
             if check_cancel is not None:
                 check_cancel()
-            # 取り込んだ .txt を通常タグにも載せる。データセットごとの最新版の内容へ差分同期する (ADR 0104)。
-            # 同期は確定済みの版だけを見るので、中身を書き終えたここで版を確定してから行う
+            # 取り込んだ .txt を通常タグにも載せる。KOHYA_DATASET 行の無い画像にだけ足し、既存の行は
+            # 消さない (ADR 0104 §1)。版を確定してから足す
             self._repository.finalize_imported_version(version_id)
-            tag_sync = self._repository.sync_kohya_tags_for_dataset(dataset_id)
+            tag_sync = self._repository.add_kohya_tags_for_version(version_id)
             completed = True
         finally:
             if not completed:

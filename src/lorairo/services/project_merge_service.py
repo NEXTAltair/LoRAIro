@@ -384,8 +384,8 @@ class MergeResult:
         transfer_run_ids: 統合元のプロジェクト名 → 記録した `project_transfer_runs.id`。
         version_ids: 統合元の版 → 統合先の版 ID。
         image_ids: (統合元のプロジェクト名, 統合元の画像 ID) → 統合先の画像 ID。
-        tags_added: 版の取り込み後のタグ同期 (ADR 0104) で足した行数。
-        tags_removed: 同じく消した行数。
+        tags_added: 版の取り込み後に、`KOHYA_DATASET` 行の無い画像へ足した行数 (ADR 0104 §4)。
+        tags_removed: 消した行数。追加だけなので常に 0。
     """
 
     plan: MergePlan
@@ -735,8 +735,8 @@ class ProjectMergeService:
     ) -> tuple[dict[SourceVersionRef, int], dict[tuple[str, int], int], int, int]:
         """データセット・版・フォルダ・学習テキスト・学習設定・版の由来を統合先のセッションに足す。
 
-        commit もファイル操作もしない。最後に、足したデータセットの `KOHYA_DATASET` のタグを
-        最新版へ同期する (ADR 0104)。
+        commit もファイル操作もしない。最後に、足したデータセットの画像のうち `KOHYA_DATASET` 行の
+        無い画像へ、学習テキストを持つ最も新しい版の要素を足す (ADR 0104 §4)。
 
         Returns:
             (統合元の版 → 統合先の版 ID, 統合元の画像 → 統合先の画像 ID, 足したタグ数, 消したタグ数)。
@@ -801,11 +801,9 @@ class ProjectMergeService:
                 )
             )
         session.flush()
-        tags_added = tags_removed = 0
-        for dataset_id in dataset_ids:
-            synced = self._datasets.sync_kohya_tags_in_session(session, dataset_id)
-            tags_added += synced.tags_added
-            tags_removed += synced.tags_removed
+        # KOHYA_DATASET 行の無い画像にだけ足し、統合元から写した行は消さない (ADR 0104 §1・§4)
+        synced = self._datasets.fill_missing_kohya_tags_in_session(session, dataset_ids)
+        tags_added, tags_removed = synced.tags_added, synced.tags_removed
         by_source = {planned_version.source: version.id for version, planned_version in new_versions}
         return by_source, image_ids, tags_added, tags_removed
 

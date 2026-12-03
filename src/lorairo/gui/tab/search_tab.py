@@ -1024,7 +1024,7 @@ class SearchTabWidget(QWidget, Ui_SearchTab):
     def _on_version_built(self, version_id: int, image_ids: list[int]) -> None:
         """版を作ったら、版の画像のアノテーションを無効化して検索をやり直す。
 
-        版の作成は ``KOHYA_DATASET`` の通常タグを最新版へ同期する (ADR 0104) ため、読み込み済みの
+        版の作成は ``KOHYA_DATASET`` 行の無い画像へ通常タグを足す (ADR 0104 §1) ため、読み込み済みの
         アノテーションと検索結果が古くなる。
 
         Args:

@@ -337,10 +337,10 @@ def test_build_version_failure_removes_version(
     assert target_id is not None
     builder = _build_service(t)
 
-    def fail(self: DatasetRepository, dataset_id: int, extension: str = ".txt") -> None:
+    def fail(self: DatasetRepository, version_id: int, extension: str = ".txt") -> None:
         raise RuntimeError("同期に失敗")
 
-    monkeypatch.setattr(DatasetRepository, "sync_kohya_tags_for_dataset", fail)
+    monkeypatch.setattr(DatasetRepository, "add_kohya_tags_for_version", fail)
     with pytest.raises(RuntimeError):
         builder.build(
             BuildVersionRequest(dataset_name="d", version_name="v1", dir_name="1_x", image_ids=[target_id])

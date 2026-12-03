@@ -7,8 +7,10 @@
 - 同名の版・フォルダの作成や、フォルダ追加中の制約違反は `DatasetConflictError` とし、
   フォルダ追加は 1 トランザクションで中途半端な行を残さない。
 - 学習テキストは擬似モデル `KOHYA_DATASET` の行としてライブラリの `Tag` へ写す (ADR 0104)。
-  取り込みの最後に `sync_kohya_tags_for_dataset` で、画像ごとに `.txt` を持つ最も新しい版の内容へ同期し、
-  明示的な操作 (`copy_learning_texts_to_tags`) は追加だけを行う。
+  取り込みの最後に `add_kohya_tags_for_version` で `KOHYA_DATASET` 行の無い画像にだけ足す (追加だけ)。
+  選んだ版に揃える操作 (`copy_learning_texts_to_tags(align=True)`) と、行の無い画像の修復
+  (`fill_missing_kohya_tags`) は明示的に実行する。いずれも同じ語の `MANUAL_EDIT` 行がある要素と
+  却下済みの語は作らない (Issue #1736)。
 - `Tag.tag` の表記は学習テキストのまま保ち、`tag_id` は tag_db の既存タグを照会して紐付ける
   (Issue #1705)。未登録タグは登録せず `tag_id` を空のまま残し、利用者が選んだタグだけを
   `backfill_kohya_tag_ids` で user DB へ登録する。
@@ -19,16 +21,18 @@ from __future__ import annotations
 import datetime
 import json
 from collections.abc import Callable, Collection
-from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field, fields
+from typing import TYPE_CHECKING, Literal
 
-from sqlalchemy import delete, func, select, update
+from genai_tag_db_tools.utils.cleanup_str import TagCleaner
+from sqlalchemy import ColumnElement, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from ...utils.log import logger
 from ..schema import (
     KOHYA_DATASET_LITELLM_ID,
+    MANUAL_EDIT_LITELLM_ID,
     Dataset,
     DatasetFolder,
     DatasetFolderImage,
@@ -261,11 +265,19 @@ class TagCopyResult:
     unregistered_tags: tuple[str, ...] = ()
     # `register_unknown_tags=True` で user DB へ登録した (dry-run では登録する予定の) タグ
     registered_tags: tuple[str, ...] = ()
+    # `align=True` で削除した (dry-run では削除する予定の) 行数 (Issue #1736)
+    tags_removed: int = 0
+    # 同じ語の却下されていない MANUAL_EDIT 行がある / 却下済みの語のため作らなかった要素数 (ADR 0104 §3)
+    tags_skipped_manual: int = 0
+    tags_skipped_rejected: int = 0
 
 
 @dataclass(frozen=True)
 class TagSyncResult:
-    """擬似モデル `KOHYA_DATASET` の `Tag` 行を最新版の内容へ同期した結果。"""
+    """擬似モデル `KOHYA_DATASET` の `Tag` 行を、取り込み・修復で足した結果 (ADR 0104 §1・§4)。
+
+    取り込み・修復は追加だけを行うため、`tags_removed` は常に 0。
+    """
 
     images: int
     tags_added: int
@@ -273,6 +285,9 @@ class TagSyncResult:
     # 追加した行のうち tag_db の既存タグへ紐付いた行数と、tag_db に無かったタグ (Issue #1705)
     tags_with_tag_id: int = 0
     unregistered_tags: tuple[str, ...] = ()
+    # 同じ語の却下されていない MANUAL_EDIT 行がある / 却下済みの語のため作らなかった要素数 (ADR 0104 §3)
+    tags_skipped_manual: int = 0
+    tags_skipped_rejected: int = 0
 
 
 @dataclass(frozen=True)
@@ -343,6 +358,72 @@ def _text_elements(folder_image: DatasetFolderImage, extension: str) -> list[str
     for text in texts:
         _append_unique(elements, _load_elements(text.elements_json))
     return elements
+
+
+def _term_key(tag: str) -> str:
+    """手動タグ・却下済みの語と同じ語かを比べる照合キー (ADR 0104 §3)。
+
+    タグ照会と同じ `TagCleaner.clean_format().strip()` に、大文字小文字の違いを無視するための
+    `lower()` を足す (`tags` コマンドの照合と同じ)。表記の書き換えには使わない。
+    """
+    # TagCleaner は型注釈を持たないため、str として受け取ってから整える
+    cleaned: str = TagCleaner.clean_format(tag)
+    return cleaned.strip().lower()
+
+
+@dataclass
+class _BlockedTerms:
+    """画像ごとの、`KOHYA_DATASET` 行を作らない語の照合キー (ADR 0104 §3)。"""
+
+    manual: dict[int, set[str]] = field(default_factory=dict)
+    rejected: dict[int, set[str]] = field(default_factory=dict)
+    _keys: dict[str, str] = field(default_factory=dict)
+
+    def key(self, tag: str) -> str:
+        cached = self._keys.get(tag)
+        if cached is None:
+            cached = self._keys[tag] = _term_key(tag)
+        return cached
+
+    def reason(self, image_id: int, element: str) -> Literal["manual", "rejected"] | None:
+        """要素を作らない理由。却下を手動タグより優先する。作ってよければ None。"""
+        rejected = self.rejected.get(image_id)
+        manual = self.manual.get(image_id)
+        if not rejected and not manual:
+            return None
+        term = self.key(element)
+        if rejected and term in rejected:
+            return "rejected"
+        if manual and term in manual:
+            return "manual"
+        return None
+
+
+@dataclass
+class _KohyaAdditionPlan:
+    """足す要素と、既存の行・§3 の規則で足さない要素の件数。"""
+
+    pending: list[tuple[int, str]] = field(default_factory=list)
+    unchanged: int = 0
+    skipped_manual: int = 0
+    skipped_rejected: int = 0
+
+
+def _new_kohya_tags(model_id: int, pending: list[tuple[int, str]], lookup: TagIdLookup | None) -> list[Tag]:
+    """足す要素から `KOHYA_DATASET` の `Tag` 行を作る。表記は要素のまま、`tag_id` は照会結果から。"""
+    tag_ids = lookup.tag_ids if lookup is not None else {}
+    return [
+        Tag(
+            image_id=image_id,
+            model_id=model_id,
+            tag=element,
+            tag_id=tag_ids.get(element),
+            confidence_score=None,
+            existing=True,
+            is_edited_manually=False,
+        )
+        for image_id, element in pending
+    ]
 
 
 def _join_elements(elements: list[str]) -> str:
@@ -1355,6 +1436,7 @@ class DatasetRepository(BaseRepository):
         extension: str = ".txt",
         dry_run: bool = False,
         register_unknown_tags: bool = False,
+        align: bool = False,
     ) -> TagCopyResult:
         """版の学習テキストの要素を、画像直下の `Tag` へ擬似モデル `KOHYA_DATASET` の行として写す。
 
@@ -1365,8 +1447,13 @@ class DatasetRepository(BaseRepository):
         - 表記は要素のまま (`clean_format` で書き換えない)。`tag_id` は tag_db の既存タグを照会して
           紐付け、未登録のタグは登録せず空にする (Issue #1705)。`register_unknown_tags=True` なら
           写す要素の未登録タグだけを user DB へ登録して紐付ける。`existing=True`, `is_edited_manually=False`。
-        - 追加だけを行う。`KOHYA_DATASET` の同じ行 (soft-reject 済みを含む) が既にあれば飛ばし、
-          他のモデルの行には触れない。1 トランザクションで行い、途中で失敗したら何も残さない。
+        - 同じ画像に同じ語の却下されていない `MANUAL_EDIT` 行がある要素と、その画像でどれかのモデルの
+          行が却下している語の要素は作らない (ADR 0104 §3、Issue #1736)。
+        - 既定は追加だけを行う。`KOHYA_DATASET` の同じ行が既にあれば飛ばし、他のモデルの行には触れない。
+        - `align=True` なら、対象の学習テキストを持つ画像の `KOHYA_DATASET` 行を選んだ版の要素に揃える
+          (Issue #1736)。要素に無い行を削除する。却下済みの行は却下の記録として残し、学習テキストの
+          無い画像は揃える対象にしない。
+        - 1 トランザクションで行い、途中で失敗したら何も残さない。
 
         Args:
             version_id: `dataset_versions.id`。
@@ -1375,9 +1462,10 @@ class DatasetRepository(BaseRepository):
             dry_run: True なら件数だけ数えて書き込まない (擬似モデル行も作らない)。
             register_unknown_tags: True なら写す要素のうち tag_db に無いタグを user DB へ登録する。
                 dry-run では登録せず、登録予定として `registered_tags` に返す。
+            align: True なら追加に加えて、選んだ版の要素に無い `KOHYA_DATASET` 行を削除する。
 
         Returns:
-            写した件数。
+            追加・削除・飛ばした件数。
 
         Raises:
             LookupError: 版、または指定したフォルダが存在しない場合。
@@ -1385,66 +1473,41 @@ class DatasetRepository(BaseRepository):
         with self.session_factory() as session:
             if session.get(DatasetVersion, version_id) is None:
                 raise LookupError(f"版が見つかりません: version_id={version_id}")
-            stmt = (
-                select(DatasetFolder)
-                .where(DatasetFolder.version_id == version_id)
-                .options(selectinload(DatasetFolder.images).selectinload(DatasetFolderImage.learning_texts))
-                .order_by(DatasetFolder.position, DatasetFolder.id)
-            )
-            folders = list(session.execute(stmt).scalars())
+            folders = self._load_version_folders(session, version_id)
             if dir_names is not None:
                 unknown = sorted(set(dir_names) - {folder.dir_name for folder in folders})
                 if unknown:
                     raise LookupError(f"フォルダが見つかりません: {', '.join(unknown)}")
                 folders = [folder for folder in folders if folder.dir_name in set(dir_names)]
 
-            elements_by_image = _collect_elements_by_image(folders, extension)
+            elements_by_image = _collect_elements_by_image(folders, _normalize_extension(extension))
 
             model_id = ModelRepository.get_or_create_kohya_dataset_model(session)
-            # SQLite のバインド変数上限を超えないよう、画像 ID を分割して既存行を引く
-            existing: set[tuple[int, str]] = set()
-            image_ids = list(elements_by_image)
-            for offset in range(0, len(image_ids), self.BATCH_CHUNK_SIZE):
-                chunk = image_ids[offset : offset + self.BATCH_CHUNK_SIZE]
-                rows = session.execute(
-                    select(Tag.image_id, Tag.tag).where(Tag.model_id == model_id, Tag.image_id.in_(chunk))
-                ).all()
-                existing.update((row.image_id, row.tag) for row in rows if row.image_id is not None)
+            existing = self._load_kohya_rows(session, model_id, list(elements_by_image))
+            plan = self._plan_kohya_additions(session, elements_by_image, existing)
+            remove_ids: list[int] = []
+            if align:
+                remove_ids = [
+                    row_id
+                    for (image_id, tag), (row_id, rejected) in existing.items()
+                    if not rejected and tag not in elements_by_image[image_id]
+                ]
 
-            pending = [
-                (image_id, element)
-                for image_id, elements in elements_by_image.items()
-                for element in elements
-                if (image_id, element) not in existing
-            ]
-            elements = {element for _, element in pending}
+            elements = {element for _, element in plan.pending}
             lookup = self._lookup_tag_ids(
                 elements, register=elements if register_unknown_tags and not dry_run else None
             )
-            tag_ids = lookup.tag_ids if lookup is not None else {}
             registered = lookup.registered if lookup is not None else ()
             unregistered = lookup.unregistered if lookup is not None else ()
             if register_unknown_tags and dry_run:
                 # dry-run では登録しないため、未登録タグ全部を登録予定として返す
                 registered, unregistered = unregistered, ()
-            new_tags = [
-                Tag(
-                    image_id=image_id,
-                    model_id=model_id,
-                    tag=element,
-                    tag_id=tag_ids.get(element),
-                    confidence_score=None,
-                    existing=True,
-                    is_edited_manually=False,
-                )
-                for image_id, element in pending
-            ]
-            total = sum(len(elements) for elements in elements_by_image.values())
+            new_tags = _new_kohya_tags(model_id, plan.pending, lookup)
             result = TagCopyResult(
                 folders=len(folders),
                 images=len(elements_by_image),
                 tags_added=len(new_tags),
-                tags_skipped=total - len(new_tags),
+                tags_skipped=plan.unchanged,
                 dry_run=dry_run,
                 # dry-run の登録予定のタグも、実行すれば紐付くので数える
                 tags_with_tag_id=sum(
@@ -1452,176 +1515,272 @@ class DatasetRepository(BaseRepository):
                 ),
                 unregistered_tags=unregistered,
                 registered_tags=registered,
+                tags_removed=len(remove_ids),
+                tags_skipped_manual=plan.skipped_manual,
+                tags_skipped_rejected=plan.skipped_rejected,
             )
             if dry_run:
                 session.rollback()
                 return result
+            for offset in range(0, len(remove_ids), self.BATCH_CHUNK_SIZE):
+                chunk = remove_ids[offset : offset + self.BATCH_CHUNK_SIZE]
+                session.execute(delete(Tag).where(Tag.id.in_(chunk)))
             session.add_all(new_tags)
             session.commit()
             logger.debug(
-                f"学習テキストを Tag へ写す: version_id={version_id}, folders={result.folders}, "
-                f"images={result.images}, added={result.tags_added}, skipped={result.tags_skipped}"
+                f"学習テキストを Tag へ写す: version_id={version_id}, align={align}, "
+                f"folders={result.folders}, images={result.images}, added={result.tags_added}, "
+                f"removed={result.tags_removed}, skipped={result.tags_skipped}, "
+                f"skipped_manual={result.tags_skipped_manual}, skipped_rejected={result.tags_skipped_rejected}"
             )
             return result
 
-    def sync_kohya_tags_for_dataset(self, dataset_id: int, extension: str = ".txt") -> TagSyncResult:
-        """データセットの画像の `KOHYA_DATASET` 行を、学習テキストの内容へ同期する (ADR 0104 §1)。
+    def add_kohya_tags_for_version(self, version_id: int, extension: str = ".txt") -> TagSyncResult:
+        """取り込んだ版の学習テキストを、`KOHYA_DATASET` 行が 1 件も無い画像にだけ足す (ADR 0104 §1)。
 
-        対象はそのデータセットのいずれかの版に属する画像。画像ごとに、データセットごとの
-        「その画像の学習テキストを持つ確定済みの版のうち最も新しい版」でその画像が属するフォルダの
-        要素の和集合をとり、全データセットの和集合を正とする (Issue #1736)。`KOHYA_DATASET` 行のうち
-        正に無いものを削除し、足りないものを追加する。他のモデル (手入力・AI・その他の擬似モデル)
-        の行には触れない。正に残る行は soft-reject 済みでもそのまま保つ。1 トランザクションで行う。
-
-        版の新旧は `_versions_newest_first` の規則で決め、名前・番号・日付からは判定しない。
+        Kohya 取り込みと版の作成の最後に呼ぶ。追加だけを行い、行の削除も版の新旧の判定もしない。
+        `KOHYA_DATASET` 行を 1 件でも持つ画像 (却下済みの行だけでも) には触れない。同じ語の却下されて
+        いない `MANUAL_EDIT` 行がある要素と、その画像で却下された語の要素は作らない (§3)。
 
         Args:
-            dataset_id: `datasets.id`。
+            version_id: `dataset_versions.id`。
             extension: 写す学習テキストの拡張子 (例: `.txt`)。
 
         Returns:
-            同期した画像数と、追加・削除した行数。
+            対象にした画像数 (学習テキストを持ち `KOHYA_DATASET` 行の無い画像) と、追加・飛ばした件数。
 
         Raises:
-            LookupError: データセットが存在しない場合。
+            LookupError: 版が存在しない場合。
         """
         with self.session_factory() as session:
-            result = self.sync_kohya_tags_in_session(session, dataset_id, extension)
+            if session.get(DatasetVersion, version_id) is None:
+                raise LookupError(f"版が見つかりません: version_id={version_id}")
+            folders = self._load_version_folders(session, version_id)
+            elements_by_image = _collect_elements_by_image(folders, _normalize_extension(extension))
+            model_id = ModelRepository.get_or_create_kohya_dataset_model(session)
+            has_rows = self._images_with_kohya_rows(session, model_id, list(elements_by_image))
+            targets = {
+                image_id: elements
+                for image_id, elements in elements_by_image.items()
+                if image_id not in has_rows
+            }
+            result = self._add_planned_kohya_tags(session, model_id, targets)
             session.commit()
-            return result
+        logger.debug(
+            f"取り込んだ版の学習テキストを Tag へ足す: version_id={version_id}, images={result.images}, "
+            f"added={result.tags_added}, skipped_manual={result.tags_skipped_manual}, "
+            f"skipped_rejected={result.tags_skipped_rejected}"
+        )
+        return result
 
-    def resync_kohya_tags(
+    def fill_missing_kohya_tags(
         self, dataset_ids: Collection[int] | None = None, extension: str = ".txt", dry_run: bool = False
-    ) -> list[tuple[int, TagSyncResult]]:
-        """取り込み直さずに、既存のデータセットの `KOHYA_DATASET` 行を同期し直す (Issue #1736)。
+    ) -> TagSyncResult:
+        """`KOHYA_DATASET` 行が 1 件も無い画像へ、学習テキストの要素を足す (ADR 0104 §4、Issue #1736)。
 
-        同期の規則を変えた後に、取り込み済みのプロジェクトへ反映するための入口。データセットごとに
-        `sync_kohya_tags_in_session` を同じトランザクションで順に行う。同じ画像を使う複数のデータセットを
-        続けて同期しても、後の同期は前の同期の結果から差分をとるので、追加・削除の行数は重複しない。
+        取り込み直さずに既存のプロジェクトを修復する入口。既存の行は消さない。写す要素と §3 の規則は
+        `fill_missing_kohya_tags_in_session` を参照。
 
         Args:
-            dataset_ids: 同期する `datasets.id`。`None` ならプロジェクトの全データセット。
+            dataset_ids: 対象の `datasets.id`。`None` ならプロジェクトの全データセット。
             extension: 写す学習テキストの拡張子 (例: `.txt`)。
             dry_run: True なら件数だけを数えて書き込まない。
 
         Returns:
-            (データセット ID, 同期の結果) の一覧 (ID 順)。
+            足した画像数と、追加・飛ばした件数。
 
         Raises:
             LookupError: 指定したデータセットが存在しない場合。
         """
         with self.session_factory() as session:
-            if dataset_ids is None:
-                targets = list(session.execute(select(Dataset.id).order_by(Dataset.id)).scalars().all())
-            else:
-                targets = sorted(set(dataset_ids))
-            results = [
-                (dataset_id, self.sync_kohya_tags_in_session(session, dataset_id, extension))
-                for dataset_id in targets
-            ]
+            result = self.fill_missing_kohya_tags_in_session(session, dataset_ids, extension)
             if dry_run:
                 session.rollback()
             else:
                 session.commit()
         logger.info(
-            f"KOHYA_DATASET の Tag を同期し直す: datasets={len(results)}, "
-            f"added={sum(r.tags_added for _, r in results)}, "
-            f"removed={sum(r.tags_removed for _, r in results)}, dry_run={dry_run}"
+            f"KOHYA_DATASET の Tag が無い画像へ学習テキストを足す: images={result.images}, "
+            f"added={result.tags_added}, skipped_manual={result.tags_skipped_manual}, "
+            f"skipped_rejected={result.tags_skipped_rejected}, dry_run={dry_run}"
         )
-        return results
+        return result
 
-    def sync_kohya_tags_in_session(
-        self, session: Session, dataset_id: int, extension: str = ".txt"
+    def fill_missing_kohya_tags_in_session(
+        self, session: Session, dataset_ids: Collection[int] | None = None, extension: str = ".txt"
     ) -> TagSyncResult:
-        """`sync_kohya_tags_for_dataset` と同じ同期を、呼び出し元のセッションで行う。commit はしない。
+        """`fill_missing_kohya_tags` と同じ追加を、呼び出し元のセッションで行う。commit はしない。
 
-        プロジェクトの統合 (#1660) が、版の取り込みと同じトランザクションでタグを同期するために使う。
+        対象は、対象のデータセットのいずれかの版に属し、`KOHYA_DATASET` 行を 1 件も持たない画像。
+        画像ごとに、対象のデータセットごとに「その画像が属するフォルダに学習テキストがある確定済みの版の
+        うち最も新しい版」の要素をとり、データセット間の和集合を足す。版の新旧は `_versions_newest_first`
+        の規則で決める。§3 の規則 (同じ語の `MANUAL_EDIT` 行・却下済みの語は作らない) に従う。
+        プロジェクトの統合 (#1660) も、版の取り込みと同じトランザクションでこれを使う。
 
         Args:
             session: 書き込み先のセッション。
-            dataset_id: `datasets.id`。
+            dataset_ids: 対象の `datasets.id`。`None` ならプロジェクトの全データセット。
             extension: 写す学習テキストの拡張子 (例: `.txt`)。
 
         Returns:
-            同期した画像数と、追加・削除した行数。
+            足した画像数と、追加・飛ばした件数。
 
         Raises:
-            LookupError: データセットが存在しない場合。
+            LookupError: 指定したデータセットが存在しない場合。
         """
-        normalized_ext = _normalize_extension(extension)
-        if session.get(Dataset, dataset_id) is None:
-            raise LookupError(f"データセットが見つかりません: dataset_id={dataset_id}")
-        image_ids = sorted(
-            session.execute(
-                select(DatasetFolderImage.image_id)
-                .join(DatasetFolder, DatasetFolder.id == DatasetFolderImage.folder_id)
-                .join(DatasetVersion, DatasetVersion.id == DatasetFolder.version_id)
-                .where(DatasetVersion.dataset_id == dataset_id)
-                .distinct()
+        known = set(session.execute(select(Dataset.id)).scalars().all())
+        if dataset_ids is None:
+            targets = known
+        else:
+            targets = set(dataset_ids)
+            missing = sorted(targets - known)
+            if missing:
+                raise LookupError(
+                    f"データセットが見つかりません: dataset_id={', '.join(map(str, missing))}"
+                )
+        image_ids = (
+            sorted(
+                session.execute(
+                    select(DatasetFolderImage.image_id)
+                    .join(DatasetFolder, DatasetFolder.id == DatasetFolderImage.folder_id)
+                    .join(DatasetVersion, DatasetVersion.id == DatasetFolder.version_id)
+                    .where(DatasetVersion.dataset_id.in_(targets))
+                    .distinct()
+                )
+                .scalars()
+                .all()
             )
-            .scalars()
-            .all()
+            if targets
+            else []
         )
         if not image_ids:
             return TagSyncResult(images=0, tags_added=0, tags_removed=0)
-
-        versions_newest_first = self._versions_newest_first(session)
-        desired = self._collect_desired_elements(session, versions_newest_first, image_ids, normalized_ext)
-
         model_id = ModelRepository.get_or_create_kohya_dataset_model(session)
-        existing: dict[tuple[int, str], list[int]] = {}
-        for offset in range(0, len(image_ids), self.BATCH_CHUNK_SIZE):
-            chunk = image_ids[offset : offset + self.BATCH_CHUNK_SIZE]
-            rows = session.execute(
-                select(Tag.id, Tag.image_id, Tag.tag).where(
-                    Tag.model_id == model_id, Tag.image_id.in_(chunk)
-                )
-            ).all()
-            for row in rows:
-                if row.image_id is not None:
-                    existing.setdefault((row.image_id, row.tag), []).append(row.id)
-
-        wanted = {(image_id, element) for image_id, elements in desired.items() for element in elements}
-        remove_ids = [
-            tag_id for key, tag_ids in existing.items() if key not in wanted for tag_id in tag_ids
-        ]
-        pending = [
-            (image_id, element)
-            for image_id, elements in desired.items()
-            for element in elements
-            if (image_id, element) not in existing
-        ]
-        lookup = self._lookup_tag_ids({element for _, element in pending})
-        tag_ids = lookup.tag_ids if lookup is not None else {}
-        new_tags = [
-            Tag(
-                image_id=image_id,
-                model_id=model_id,
-                tag=element,
-                tag_id=tag_ids.get(element),
-                confidence_score=None,
-                existing=True,
-                is_edited_manually=False,
-            )
-            for image_id, element in pending
-        ]
-        for offset in range(0, len(remove_ids), self.BATCH_CHUNK_SIZE):
-            chunk = remove_ids[offset : offset + self.BATCH_CHUNK_SIZE]
-            session.execute(delete(Tag).where(Tag.id.in_(chunk)))
-        session.add_all(new_tags)
-        session.flush()
-        result = TagSyncResult(
-            images=len(image_ids),
-            tags_added=len(new_tags),
-            tags_removed=len(remove_ids),
-            tags_with_tag_id=sum(1 for tag in new_tags if tag.tag_id is not None),
-            unregistered_tags=lookup.unregistered if lookup is not None else (),
+        has_rows = self._images_with_kohya_rows(session, model_id, image_ids)
+        without_rows = [image_id for image_id in image_ids if image_id not in has_rows]
+        versions = {
+            dataset_id: version_ids
+            for dataset_id, version_ids in self._versions_newest_first(session).items()
+            if dataset_id in targets
+        }
+        desired = self._collect_desired_elements(
+            session, versions, without_rows, _normalize_extension(extension)
         )
+        result = self._add_planned_kohya_tags(session, model_id, desired)
         logger.debug(
-            f"KOHYA_DATASET の Tag を学習テキストへ同期: dataset_id={dataset_id}, images={result.images}, "
-            f"added={result.tags_added}, removed={result.tags_removed}"
+            f"KOHYA_DATASET の Tag が無い画像へ足す: datasets={sorted(targets)}, images={result.images}, "
+            f"added={result.tags_added}"
         )
         return result
+
+    @staticmethod
+    def _load_version_folders(session: Session, version_id: int) -> list[DatasetFolder]:
+        """版のフォルダを、画像と学習テキストを読み込んだ状態で並び順に返す。"""
+        stmt = (
+            select(DatasetFolder)
+            .where(DatasetFolder.version_id == version_id)
+            .options(selectinload(DatasetFolder.images).selectinload(DatasetFolderImage.learning_texts))
+            .order_by(DatasetFolder.position, DatasetFolder.id)
+        )
+        return list(session.execute(stmt).scalars())
+
+    def _images_with_kohya_rows(self, session: Session, model_id: int, image_ids: list[int]) -> set[int]:
+        """`KOHYA_DATASET` 行を 1 件以上 (却下済みを含む) 持つ画像 ID を返す。"""
+        found: set[int] = set()
+        for offset in range(0, len(image_ids), self.BATCH_CHUNK_SIZE):
+            chunk = image_ids[offset : offset + self.BATCH_CHUNK_SIZE]
+            found.update(
+                image_id
+                for image_id in session.execute(
+                    select(Tag.image_id).where(Tag.model_id == model_id, Tag.image_id.in_(chunk)).distinct()
+                ).scalars()
+                if image_id is not None
+            )
+        return found
+
+    def _load_kohya_rows(
+        self, session: Session, model_id: int, image_ids: list[int]
+    ) -> dict[tuple[int, str], tuple[int, bool]]:
+        """画像の `KOHYA_DATASET` 行を (画像, 表記) -> (行 ID, 却下済みか) で返す。"""
+        rows: dict[tuple[int, str], tuple[int, bool]] = {}
+        for offset in range(0, len(image_ids), self.BATCH_CHUNK_SIZE):
+            chunk = image_ids[offset : offset + self.BATCH_CHUNK_SIZE]
+            for row in session.execute(
+                select(Tag.id, Tag.image_id, Tag.tag, Tag.rejected_at).where(
+                    Tag.model_id == model_id, Tag.image_id.in_(chunk)
+                )
+            ).all():
+                if row.image_id is not None:
+                    rows[(row.image_id, row.tag)] = (row.id, row.rejected_at is not None)
+        return rows
+
+    def _load_blocked_terms(self, session: Session, image_ids: list[int]) -> _BlockedTerms:
+        """画像ごとに、`KOHYA_DATASET` 行を作らない語 (§3) を照合キーで一括に読む。
+
+        却下されていない `MANUAL_EDIT` 行の語と、どれかのモデルの行が却下 (`rejected_at`) している語。
+        """
+        manual_model_id = session.execute(
+            select(Model.id).where(Model.litellm_model_id == MANUAL_EDIT_LITELLM_ID)
+        ).scalar_one_or_none()
+        condition: ColumnElement[bool] = Tag.rejected_at.is_not(None)
+        if manual_model_id is not None:
+            condition = or_(condition, Tag.model_id == manual_model_id)
+        blocked = _BlockedTerms()
+        for offset in range(0, len(image_ids), self.BATCH_CHUNK_SIZE):
+            chunk = image_ids[offset : offset + self.BATCH_CHUNK_SIZE]
+            for row in session.execute(
+                select(Tag.image_id, Tag.tag, Tag.rejected_at).where(Tag.image_id.in_(chunk), condition)
+            ).all():
+                if row.image_id is None:
+                    continue
+                target = blocked.rejected if row.rejected_at is not None else blocked.manual
+                target.setdefault(row.image_id, set()).add(blocked.key(row.tag))
+        return blocked
+
+    def _plan_kohya_additions(
+        self,
+        session: Session,
+        elements_by_image: dict[int, list[str]],
+        existing: dict[tuple[int, str], tuple[int, bool]],
+    ) -> _KohyaAdditionPlan:
+        """足す要素を、既存の行と §3 の規則 (手動タグ・却下済みの語) で分ける。"""
+        blocked = self._load_blocked_terms(session, list(elements_by_image))
+        plan = _KohyaAdditionPlan()
+        for image_id, elements in elements_by_image.items():
+            for element in elements:
+                current = existing.get((image_id, element))
+                if current is not None:
+                    if current[1]:
+                        plan.skipped_rejected += 1
+                    else:
+                        plan.unchanged += 1
+                    continue
+                reason = blocked.reason(image_id, element)
+                if reason == "rejected":
+                    plan.skipped_rejected += 1
+                elif reason == "manual":
+                    plan.skipped_manual += 1
+                else:
+                    plan.pending.append((image_id, element))
+        return plan
+
+    def _add_planned_kohya_tags(
+        self, session: Session, model_id: int, elements_by_image: dict[int, list[str]]
+    ) -> TagSyncResult:
+        """`KOHYA_DATASET` 行の無い画像へ、§3 の規則で要素を足して flush する。"""
+        plan = self._plan_kohya_additions(session, elements_by_image, {})
+        lookup = self._lookup_tag_ids({element for _, element in plan.pending})
+        new_tags = _new_kohya_tags(model_id, plan.pending, lookup)
+        session.add_all(new_tags)
+        session.flush()
+        return TagSyncResult(
+            images=len(elements_by_image),
+            tags_added=len(new_tags),
+            tags_removed=0,
+            tags_with_tag_id=sum(1 for tag in new_tags if tag.tag_id is not None),
+            unregistered_tags=lookup.unregistered if lookup is not None else (),
+            tags_skipped_manual=plan.skipped_manual,
+            tags_skipped_rejected=plan.skipped_rejected,
+        )
 
     def backfill_kohya_tag_ids(
         self,

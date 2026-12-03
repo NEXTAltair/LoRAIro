@@ -5,7 +5,7 @@ ADR 0112 (Issue #1661)。Qt 非依存。
 - 学習テキスト (`.txt`) は画像の通常タグのうち採用中 (`rejected_at IS NULL`) のものを、登録順・重複なしで
   「, 」区切りに連結して作る (`learning_text.join_elements`。書き出しと同じ書式)。
 - 版の作り方は Kohya 取り込み (#1658) と揃える: 作業中 (`is_working=True`) で作り、フォルダを
-  書き終えてから確定し、`KOHYA_DATASET` のタグを最新版へ同期する。途中で失敗したら版を削除する。
+  書き終えてから確定し、`KOHYA_DATASET` 行の無い画像へ版の要素を足す (ADR 0104 §1)。途中で失敗したら版を削除する。
 - 画像ごとの由来 (コピー元のプロジェクトと画像 ID) は `image_origins` から読んで示す。
 """
 
@@ -244,7 +244,7 @@ class DatasetVersionBuildService:
             )
             self._repository.add_folder(version_id, spec, folder_images)
             self._repository.finalize_imported_version(version_id)
-            tag_sync = self._repository.sync_kohya_tags_for_dataset(dataset_id)
+            tag_sync = self._repository.add_kohya_tags_for_version(version_id)
             completed = True
         finally:
             if not completed:

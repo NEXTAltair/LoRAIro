@@ -140,12 +140,12 @@ def test_copy_dry_run_reports_unregistered_without_writing(
     assert _tag_ids(session_factory) == {}
 
 
-def test_sync_fills_tag_id_for_known_tags(
+def test_import_add_fills_tag_id_for_known_tags(
     repo: DatasetRepository, session_factory: Callable[[], Session], backend: _FakeBackend
 ) -> None:
-    dataset_id, _ = _version(repo, session_factory, "Kariginu, 1girl")
+    _, version_id = _version(repo, session_factory, "Kariginu, 1girl")
 
-    result = repo.sync_kohya_tags_for_dataset(dataset_id)
+    result = repo.add_kohya_tags_for_version(version_id)
 
     assert _tag_ids(session_factory) == {"Kariginu": None, "1girl": 1}
     assert (result.tags_with_tag_id, result.unregistered_tags) == (1, ("Kariginu",))

@@ -2,7 +2,7 @@
 type: ADR
 title: プロジェクトを横断した画像の検索・コピーと由来の記録
 status: Accepted
-timestamp: 2026-11-28
+timestamp: 2026-12-03
 tags: [project, database, migration, dataset, provenance, cli]
 ---
 
@@ -63,7 +63,7 @@ Alembic migration `c1d2e3f4a5b6` で次の表を追加する。
 
 ### 6. 複数プロジェクト由来の画像から版を作る
 
-`DatasetVersionBuildService` は、プロジェクト内の画像(コピーした画像を含む)から 1 フォルダの版を作る。学習テキスト(`.txt`)は、採用中(`rejected_at IS NULL`)のタグを登録順・重複なしで `", "` で連結する(書き出しと同じ書式)。版は Kohya 取り込みと同じく作業中として作り、書き終えてから確定し、`KOHYA_DATASET` のタグを最新版へ同期する(ADR 0104)。失敗したら版を削除する。版の画像ごとの由来は `image_origins` から読んで示す。
+`DatasetVersionBuildService` は、プロジェクト内の画像(コピーした画像を含む)から 1 フォルダの版を作る。学習テキスト(`.txt`)は、採用中(`rejected_at IS NULL`)のタグを登録順・重複なしで `", "` で連結する(書き出しと同じ書式)。版は Kohya 取り込みと同じく作業中として作り、書き終えてから確定し、`KOHYA_DATASET` のタグを持たない画像へ版の要素を足す(ADR 0104 §1)。失敗したら版を削除する。版の画像ごとの由来は `image_origins` から読んで示す。
 
 ### 7. CLI
 
