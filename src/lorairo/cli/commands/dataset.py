@@ -449,8 +449,10 @@ def import_dataset(
 
     The import plan is proposed from the scan result. Use --dry-run to review folders, image counts,
     images without learning text and trigger word candidates first; trigger words are stored only
-    when given with --trigger. Images are registered without writing image tags; learning texts are
-    stored per folder. Fails without creating a version when no folder is imported.
+    when given with --trigger. Learning texts are stored per folder. The .txt elements are added as
+    KOHYA_DATASET image tags only to images that have no KOHYA_DATASET tag yet; existing tags are
+    never removed (ADR 0104). Use `dataset copy-tags VERSION_ID --align` to match a chosen version.
+    Fails without creating a version when no folder is imported.
 
     When DIRECTORY is a parent folder (no <repeats>_<name> folders directly under it), the
     folders holding them are searched up to 4 levels deep (default exclusions such as sample*,
@@ -822,6 +824,12 @@ def copy_tags(
         "--register-unknown-tags",
         help="Register copied tags that are not in the tag DB into the user tag DB and link their tag_id.",
     ),
+    align: bool = typer.Option(
+        False,
+        "--align",
+        help="Align KOHYA_DATASET tags of images that have the learning text in the version to it: "
+        "also remove KOHYA_DATASET tags that are not in the version.",
+    ),
 ) -> None:
     """Copy learning text elements of a version to the library image tags (ADR 0104).
 
@@ -833,11 +841,22 @@ def copy_tags(
     tags; existing KOHYA_DATASET rows (including rejected ones) and other models' tags are not
     changed. Later edits of learning texts are not followed.
 
+    An element is not copied when the image has a non-rejected MANUAL_EDIT tag of the same term
+    (compared after tag cleanup, ignoring case, spaces and underscores; counted as
+    tags_skipped_manual) or when any tag of the term is rejected on the image (tags_skipped_rejected).
+
+    Pass ``--align`` to make the KOHYA_DATASET tags of the images that have the learning text in the
+    selected folders match the version: KOHYA_DATASET tags not in the version are removed
+    (tags_removed). Rejected KOHYA_DATASET tags, manual and AI tags, and images without the
+    learning text in the version are kept. Check the counts with ``--dry-run`` first.
+
     Pass ``--revoke`` to delete KOHYA_DATASET tag rows (scoped to VERSION_ID/--folder or the
     whole project when VERSION_ID is omitted).
     """
     with command_boundary():
         if revoke:
+            if align:
+                raise typer.BadParameter("--align cannot be combined with --revoke.")
             _run_revoke_tags(version_id=version_id, project=project, folder=folder, dry_run=dry_run)
             return
         if version_id is None:
@@ -851,6 +870,7 @@ def copy_tags(
                 extension=normalized_extension,
                 dry_run=dry_run,
                 register_unknown_tags=register_unknown_tags,
+                align=align,
             )
         except LookupError as e:
             raise typer.BadParameter(f"Version or folder not found: {e}") from e
@@ -858,16 +878,24 @@ def copy_tags(
         registered = result.registered_tags
         unregistered = result.unregistered_tags
 
-        verb = "Would copy" if dry_run else "Copied"
+        if align:
+            verb = "Would align" if dry_run else "Aligned"
+        else:
+            verb = "Would copy" if dry_run else "Copied"
         if is_json_mode():
             emit_result(
-                f"{verb} {result.tags_added} tag(s) to {result.images} image(s)",
+                f"{verb} KOHYA_DATASET tags of {result.images} image(s): "
+                f"+{result.tags_added} / -{result.tags_removed}",
                 version_id=version_id,
                 dry_run=dry_run,
+                align=align,
                 folders=result.folders,
                 images=result.images,
                 tags_added=result.tags_added,
+                tags_removed=result.tags_removed,
                 tags_skipped=result.tags_skipped,
+                tags_skipped_manual=result.tags_skipped_manual,
+                tags_skipped_rejected=result.tags_skipped_rejected,
                 tags_with_tag_id=result.tags_with_tag_id,
                 registered_tags=list(registered),
                 unregistered_tags=list(unregistered),
@@ -877,7 +905,10 @@ def copy_tags(
         console.print(f"folders: {result.folders}")
         console.print(f"images: {result.images}")
         console.print(f"tags_added: {result.tags_added}")
+        console.print(f"tags_removed: {result.tags_removed}")
         console.print(f"tags_skipped: {result.tags_skipped}")
+        console.print(f"tags_skipped_manual: {result.tags_skipped_manual}")
+        console.print(f"tags_skipped_rejected: {result.tags_skipped_rejected}")
         console.print(f"tags_with_tag_id: {result.tags_with_tag_id}")
         _print_tag_list("registered_tags", registered)
         _print_tag_list("unregistered_tags", unregistered)
@@ -894,61 +925,55 @@ def _print_tag_list(label: str, tags: tuple[str, ...]) -> None:
 def resync_tags(
     project: str = typer.Option(..., "--project", "-p", help=PROJECT_OPTION_HELP),
     dataset: list[str] | None = typer.Option(
-        None, "--dataset", help="Dataset name to resync. Repeatable. Default: all datasets."
+        None, "--dataset", help="Dataset name to repair. Repeatable. Default: all datasets."
     ),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Count tag changes without writing."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Count tags to add without writing."),
 ) -> None:
-    """Resync KOHYA_DATASET tags of imported datasets without re-importing (ADR 0104, Issue #1736).
+    """Add learning text tags to images that have no KOHYA_DATASET tag (ADR 0104 §4, Issue #1736).
 
-    For each image, the .txt elements of the newest finalized version that has a .txt for the image
-    are the expected tags (versions ordered by the parent_version_id chain and ID, not by name or
-    date). KOHYA_DATASET rows not expected are removed and missing ones are added. Manual and AI
-    tags are not changed. Use this after the sync rule changed to update an existing project.
+    Repairs an existing project without re-importing. Only images that have no KOHYA_DATASET tag
+    row (including rejected ones) are changed: they get the .txt elements of the newest finalized
+    version that has a .txt for the image (versions ordered by the parent_version_id chain and ID,
+    not by name or date; with several datasets, the union per dataset). No tag is removed. An
+    element is not added when the image has a non-rejected MANUAL_EDIT tag of the same term
+    (tags_skipped_manual) or when any tag of the term is rejected on the image
+    (tags_skipped_rejected). Use ``dataset copy-tags VERSION_ID --align`` to match a chosen version.
     """
     with command_boundary():
         repository = _build_repository(project)
         dataset_ids_by_name = {
             summary.dataset_name: summary.dataset_id for summary in repository.list_versions()
         }
-        names_by_id = {dataset_id: name for name, dataset_id in dataset_ids_by_name.items()}
         target_ids: list[int] | None = None
         if dataset:
             unknown = sorted(set(dataset) - set(dataset_ids_by_name))
             if unknown:
                 raise typer.BadParameter(f"Dataset not found: {', '.join(unknown)}")
             target_ids = [dataset_ids_by_name[name] for name in dataset]
-        results = repository.resync_kohya_tags(target_ids, dry_run=dry_run)
-        tags_added = sum(result.tags_added for _, result in results)
-        tags_removed = sum(result.tags_removed for _, result in results)
-        verb = "Would resync" if dry_run else "Resynced"
+        result = repository.fill_missing_kohya_tags(target_ids, dry_run=dry_run)
+        verb = "Would add" if dry_run else "Added"
+        datasets = sorted(dataset) if dataset else sorted(dataset_ids_by_name)
         if is_json_mode():
-            for dataset_id, result in results:
-                emit_item(
-                    {
-                        "dataset_id": dataset_id,
-                        "dataset": names_by_id.get(dataset_id),
-                        "images": result.images,
-                        "tags_added": result.tags_added,
-                        "tags_removed": result.tags_removed,
-                    }
-                )
             emit_result(
-                f"{verb} KOHYA_DATASET tags of {len(results)} dataset(s): +{tags_added} / -{tags_removed}",
+                f"{verb} {result.tags_added} KOHYA_DATASET tag(s) to {result.images} image(s) without them",
                 dry_run=dry_run,
-                datasets=len(results),
-                tags_added=tags_added,
-                tags_removed=tags_removed,
+                datasets=datasets,
+                images=result.images,
+                tags_added=result.tags_added,
+                tags_skipped_manual=result.tags_skipped_manual,
+                tags_skipped_rejected=result.tags_skipped_rejected,
+                tags_with_tag_id=result.tags_with_tag_id,
+                unregistered_tags=list(result.unregistered_tags),
             )
             return
-        console.print(f"{verb} KOHYA_DATASET tags in project {project}")
-        for dataset_id, result in results:
-            console.print(
-                f"  {names_by_id.get(dataset_id, dataset_id)}: images={result.images}  "
-                f"tags_added={result.tags_added}  tags_removed={result.tags_removed}",
-                markup=False,
-            )
-        console.print(f"tags_added: {tags_added}")
-        console.print(f"tags_removed: {tags_removed}")
+        console.print(f"{verb} KOHYA_DATASET tags to images without them in project {project}")
+        console.print(f"datasets: {', '.join(datasets)}", markup=False)
+        console.print(f"images: {result.images}")
+        console.print(f"tags_added: {result.tags_added}")
+        console.print(f"tags_skipped_manual: {result.tags_skipped_manual}")
+        console.print(f"tags_skipped_rejected: {result.tags_skipped_rejected}")
+        console.print(f"tags_with_tag_id: {result.tags_with_tag_id}")
+        _print_tag_list("unregistered_tags", result.unregistered_tags)
 
 
 @app.command("resolve-tag-ids")

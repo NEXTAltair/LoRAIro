@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import closing
 from pathlib import Path
 
@@ -492,11 +492,14 @@ def test_apply_failure_shows_error_and_leaves_target_unchanged(
     files_before = file_fingerprints(target.root / "image_dataset")
 
     def fail_sync(
-        self: DatasetRepository, session: Session, dataset_id: int, extension: str = ".txt"
+        self: DatasetRepository,
+        session: Session,
+        dataset_ids: Collection[int] | None = None,
+        extension: str = ".txt",
     ) -> None:
         raise RuntimeError("同期に失敗")
 
-    monkeypatch.setattr(DatasetRepository, "sync_kohya_tags_in_session", fail_sync)
+    monkeypatch.setattr(DatasetRepository, "fill_missing_kohya_tags_in_session", fail_sync)
     dialog.confirm_button.click()
     qtbot.waitUntil(lambda: bool(messages["critical"]) and not dialog.is_busy, timeout=_TIMEOUT_MS)
 
@@ -528,12 +531,15 @@ def test_new_target_project_is_created_and_removed_on_failure(
     assert not any(path.name.startswith("merged_") for path in projects_dir.iterdir())
 
     def fail_sync(
-        self: DatasetRepository, session: Session, dataset_id: int, extension: str = ".txt"
+        self: DatasetRepository,
+        session: Session,
+        dataset_ids: Collection[int] | None = None,
+        extension: str = ".txt",
     ) -> None:
         raise RuntimeError("同期に失敗")
 
     with monkeypatch.context() as patch:
-        patch.setattr(DatasetRepository, "sync_kohya_tags_in_session", fail_sync)
+        patch.setattr(DatasetRepository, "fill_missing_kohya_tags_in_session", fail_sync)
         dialog.confirm_button.click()
         qtbot.waitUntil(lambda: bool(messages["critical"]) and not dialog.is_busy, timeout=_TIMEOUT_MS)
     # 作った統合先は失敗したら消す

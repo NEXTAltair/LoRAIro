@@ -224,7 +224,7 @@ def add_version(
     """プロジェクトにデータセットの版を 1 つ作る (Issue #1660)。
 
     `images` は (画像 ID, file_stem, {拡張子: 学習テキスト}) の並び。確定した版は、取り込みと同じく
-    `KOHYA_DATASET` のタグを最新版へ同期する。
+    `KOHYA_DATASET` 行の無い画像へ版の要素を足す (ADR 0104 §1)。
     """
     from lorairo.database.repository.dataset import (
         DatasetRepository,
@@ -256,6 +256,6 @@ def add_version(
         ],
     )
     if not is_working:
-        repository.sync_kohya_tags_for_dataset(dataset_id)
+        repository.add_kohya_tags_for_version(version_id)
     factory.kw["bind"].dispose()
     return version_id

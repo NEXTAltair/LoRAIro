@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Engine, event, func, select
+from sqlalchemy import Engine, delete, event, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from lorairo.database.db_core import create_db_engine
@@ -510,7 +510,8 @@ def test_copy_learning_texts_to_tags_with_caption_extension(
 def test_copy_learning_texts_to_tags_is_add_only_and_keeps_other_models(
     repo: DatasetRepository, session_factory: Callable[[], Session]
 ) -> None:
-    """写し直しは追加だけ。soft-reject 済みの行も、他モデル (MANUAL_EDIT) の同じ表記の行も触らない。"""
+    """写し直しは追加だけ。soft-reject 済みの行も、他モデル (MANUAL_EDIT) の行も触らない。
+    同じ語の MANUAL_EDIT 行がある要素は KOHYA_DATASET 行として作らない (ADR 0104 §3、Issue #1736)。"""
     version_id, image_a, _ = _two_folder_version(repo, session_factory)
     repo.copy_learning_texts_to_tags(version_id, dir_names=["10_kariginu"])
     with session_factory() as session:
@@ -528,12 +529,17 @@ def test_copy_learning_texts_to_tags_is_add_only_and_keeps_other_models(
 
     result = repo.copy_learning_texts_to_tags(version_id)
 
-    # a: Kariginu(既存 reject), long_sleeves(既存) は skip、style を追加。b: 2 つとも既存
-    assert (result.tags_added, result.tags_skipped) == (1, 4)
+    # a: Kariginu(既存 reject) は却下済み、long_sleeves(既存) は skip、style は手動タグがあるため作らない。
+    # b: 2 つとも既存
+    assert (
+        result.tags_added,
+        result.tags_skipped,
+        result.tags_skipped_manual,
+        result.tags_skipped_rejected,
+    ) == (0, 3, 1, 1)
     assert _tags_by_image(session_factory)[image_a] == [
         ("Kariginu", KOHYA_DATASET_LITELLM_ID),
         ("long_sleeves", KOHYA_DATASET_LITELLM_ID),
-        ("style", KOHYA_DATASET_LITELLM_ID),
         ("style", MANUAL_EDIT_LITELLM_ID),
     ]
     with session_factory() as session:
@@ -1154,7 +1160,7 @@ def test_list_image_usage_unused_image_returns_empty_list(
     assert repo.list_image_usage(999999) == []
 
 
-# --- KOHYA_DATASET の最新版への同期 (Issue #1647) ---
+# --- KOHYA_DATASET 行の追加・揃える操作・修復 (Issue #1647, #1736) ---
 
 
 def _version_with(
@@ -1173,130 +1179,6 @@ def _version_with(
     return version_id
 
 
-def test_sync_kohya_tags_uses_latest_version_and_removes_stale_rows(
-    repo: DatasetRepository, session_factory: Callable[[], Session]
-) -> None:
-    """順番の指定が無ければ最後に取り込んだ版が最新。新しい版にも .txt がある画像は古い要素の行が消え、
-    古い版にしか無い画像は最後に .txt があった版のタグを保つ (Issue #1736)。"""
-    image_a = _insert_image(session_factory, "img-a")
-    image_b = _insert_image(session_factory, "img-b")
-    dataset_id = repo.ensure_dataset("kariginu")
-    _version_with(repo, dataset_id, "v01", {image_a: "Kariginu, rating:safe", image_b: "Kariginu, old"})
-    first = repo.sync_kohya_tags_for_dataset(dataset_id)
-    assert (first.images, first.tags_added, first.tags_removed) == (2, 4, 0)
-
-    _version_with(repo, dataset_id, "v02", {image_a: "Kariginu, 1girl"})
-    second = repo.sync_kohya_tags_for_dataset(dataset_id)
-
-    assert (second.images, second.tags_added, second.tags_removed) == (2, 1, 1)
-    assert _tags_by_image(session_factory) == {
-        image_a: [("1girl", KOHYA_DATASET_LITELLM_ID), ("Kariginu", KOHYA_DATASET_LITELLM_ID)],
-        image_b: [("Kariginu", KOHYA_DATASET_LITELLM_ID), ("old", KOHYA_DATASET_LITELLM_ID)],
-    }
-
-
-def test_sync_kohya_tags_latest_is_end_of_parent_chain(
-    repo: DatasetRepository, session_factory: Callable[[], Session]
-) -> None:
-    """--order で新しい名前の版を先に取り込んでも、親の連鎖の末端 (後の版) を最新にする。"""
-    image_a = _insert_image(session_factory, "img-a")
-    dataset_id = repo.ensure_dataset("kariginu")
-    v10 = _version_with(repo, dataset_id, "v10", {image_a: "Kariginu, from_v10"})
-    _version_with(repo, dataset_id, "v01", {image_a: "Kariginu, from_v01"}, parent=v10)
-    # 親の連鎖とは無関係に ID が最大でも、連鎖の途中 (他の版の親) は最新にしない
-    v_mid = _version_with(repo, dataset_id, "v_mid", {image_a: "Kariginu, from_mid"})
-    _version_with(repo, dataset_id, "v_end", {image_a: "Kariginu, from_end"}, parent=v_mid)
-
-    repo.sync_kohya_tags_for_dataset(dataset_id)
-
-    assert [tag for tag, _ in _tags_by_image(session_factory)[image_a]] == ["Kariginu", "from_end"]
-
-
-def test_sync_kohya_tags_ignores_working_version(
-    repo: DatasetRepository, session_factory: Callable[[], Session]
-) -> None:
-    """作業中の版 (is_working=True) は最新版にも、最新版を隠す子にも数えない。"""
-    image_a = _insert_image(session_factory, "img-a")
-    dataset_id = repo.ensure_dataset("kariginu")
-    _version_with(repo, dataset_id, "v01", {image_a: "Kariginu, committed"})
-    working = repo.create_working_version(dataset_id)
-    repo.update_learning_text_elements(
-        repo.get_version_snapshot(working.id).folders[0].images[0].texts[0].id, ["Kariginu", "draft"]
-    )
-
-    repo.sync_kohya_tags_for_dataset(dataset_id)
-
-    assert [tag for tag, _ in _tags_by_image(session_factory)[image_a]] == ["Kariginu", "committed"]
-
-
-def test_sync_kohya_tags_unions_latest_versions_across_datasets(
-    repo: DatasetRepository, session_factory: Callable[[], Session]
-) -> None:
-    """同じ画像を使う別データセットがあれば、データセットごとの最新版の要素の和集合にする。"""
-    image_a = _insert_image(session_factory, "img-a")
-    first = repo.ensure_dataset("kariginu")
-    other = repo.ensure_dataset("other")
-    _version_with(repo, first, "v01", {image_a: "Kariginu, old_only"})
-    _version_with(repo, first, "v02", {image_a: "Kariginu, new"})
-    _version_with(repo, other, "o1", {image_a: "other_trigger, new"})
-
-    repo.sync_kohya_tags_for_dataset(other)
-
-    assert [tag for tag, _ in _tags_by_image(session_factory)[image_a]] == [
-        "Kariginu",
-        "new",
-        "other_trigger",
-    ]
-
-
-def test_sync_kohya_tags_keeps_other_models_and_soft_rejected_desired_rows(
-    repo: DatasetRepository, session_factory: Callable[[], Session]
-) -> None:
-    """手入力・AI の行には触れない。正に残る soft-reject 済みの行は消さずに保つ。"""
-    image_a = _insert_image(session_factory, "img-a")
-    dataset_id = repo.ensure_dataset("kariginu")
-    _version_with(repo, dataset_id, "v01", {image_a: "Kariginu, stale"})
-    repo.sync_kohya_tags_for_dataset(dataset_id)
-    with session_factory() as session:
-        manual = Model(name="MANUAL_EDIT", provider="user", litellm_model_id=MANUAL_EDIT_LITELLM_ID)
-        session.add(manual)
-        session.flush()
-        session.add(
-            Tag(image_id=image_a, model_id=manual.id, tag="stale", existing=False, is_edited_manually=True)
-        )
-        rejected = session.execute(
-            select(Tag).where(Tag.image_id == image_a, Tag.tag == "Kariginu")
-        ).scalar_one()
-        rejected.rejected_at = rejected.created_at
-        rejected_id = rejected.id
-        session.commit()
-
-    _version_with(repo, dataset_id, "v02", {image_a: "Kariginu, fresh"})
-    result = repo.sync_kohya_tags_for_dataset(dataset_id)
-
-    assert (result.tags_added, result.tags_removed) == (1, 1)
-    assert _tags_by_image(session_factory)[image_a] == [
-        ("Kariginu", KOHYA_DATASET_LITELLM_ID),
-        ("fresh", KOHYA_DATASET_LITELLM_ID),
-        ("stale", MANUAL_EDIT_LITELLM_ID),
-    ]
-    with session_factory() as session:
-        kept = session.get(Tag, rejected_id)
-        assert kept is not None
-        assert kept.rejected_at is not None
-
-
-def test_sync_kohya_tags_unknown_or_empty_dataset(repo: DatasetRepository) -> None:
-    with pytest.raises(LookupError):
-        repo.sync_kohya_tags_for_dataset(999)
-    dataset_id = repo.ensure_dataset("empty")
-    result = repo.sync_kohya_tags_for_dataset(dataset_id)
-    assert (result.images, result.tags_added, result.tags_removed) == (0, 0, 0)
-
-
-# --- 画像ごとに .txt を持つ最も新しい版を写す (Issue #1736) ---
-
-
 def _version_with_specs(
     repo: DatasetRepository,
     dataset_id: int,
@@ -1311,35 +1193,323 @@ def _version_with_specs(
 
 
 def _kohya_tags(session_factory: Callable[[], Session], image_id: int) -> list[str]:
-    return [tag for tag, _ in _tags_by_image(session_factory).get(image_id, [])]
+    return [
+        tag
+        for tag, litellm_id in _tags_by_image(session_factory).get(image_id, [])
+        if litellm_id == KOHYA_DATASET_LITELLM_ID
+    ]
 
 
-def test_sync_kohya_tags_keeps_image_missing_from_newer_version(
+def _add_tag(
+    session_factory: Callable[[], Session],
+    image_id: int,
+    tag: str,
+    litellm_id: str = MANUAL_EDIT_LITELLM_ID,
+    *,
+    rejected: bool = False,
+) -> int:
+    """手入力・AI などのタグ行を 1 件足す (モデル行が無ければ作る)。"""
+    with session_factory() as session:
+        model = session.execute(
+            select(Model).where(Model.litellm_model_id == litellm_id)
+        ).scalar_one_or_none()
+        if model is None:
+            model = Model(name=litellm_id, provider="user", litellm_model_id=litellm_id)
+            session.add(model)
+            session.flush()
+        row = Tag(
+            image_id=image_id,
+            model_id=model.id,
+            tag=tag,
+            existing=False,
+            is_edited_manually=litellm_id == MANUAL_EDIT_LITELLM_ID,
+        )
+        session.add(row)
+        session.flush()
+        if rejected:
+            row.rejected_at = row.created_at
+        session.commit()
+        row_id: int = row.id
+    return row_id
+
+
+def _reject_kohya(session_factory: Callable[[], Session], image_id: int, tag: str) -> None:
+    with session_factory() as session:
+        row = session.execute(
+            select(Tag)
+            .join(Model, Tag.model_id == Model.id)
+            .where(
+                Tag.image_id == image_id, Tag.tag == tag, Model.litellm_model_id == KOHYA_DATASET_LITELLM_ID
+            )
+        ).scalar_one()
+        row.rejected_at = row.created_at
+        session.commit()
+
+
+# §1 取り込みは追加だけ。KOHYA_DATASET 行が 1 件も無い画像だけに、取り込んだ版の要素を足す
+
+
+def test_add_kohya_tags_for_version_only_fills_images_without_rows(
     repo: DatasetRepository, session_factory: Callable[[], Session]
 ) -> None:
-    """v1 (.txt あり) → v2 (その画像を含まない) の順でも、その画像は v1 の要素を保つ。"""
+    """新しい版を取り込んでも既存の KOHYA_DATASET 行は消さず、行のある画像には足さない。"""
+    image_a = _insert_image(session_factory, "img-a")
+    image_b = _insert_image(session_factory, "img-b")
+    image_c = _insert_image(session_factory, "img-c")
+    dataset_id = repo.ensure_dataset("kariginu")
+    v1 = _version_with(
+        repo, dataset_id, "v01", {image_a: "Kariginu, rating:safe", image_b: "Kariginu, old"}
+    )
+    first = repo.add_kohya_tags_for_version(v1)
+    assert (first.images, first.tags_added, first.tags_removed) == (2, 4, 0)
+
+    v2 = _version_with(repo, dataset_id, "v02", {image_a: "Kariginu, 1girl", image_c: "Kariginu, new"})
+    second = repo.add_kohya_tags_for_version(v2)
+
+    assert (second.images, second.tags_added, second.tags_removed) == (1, 2, 0)
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "rating:safe"]
+    assert _kohya_tags(session_factory, image_b) == ["Kariginu", "old"]
+    assert _kohya_tags(session_factory, image_c) == ["Kariginu", "new"]
+
+
+def test_add_kohya_tags_for_version_keeps_rows_through_versions_without_image_or_txt(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """完了条件: v1 (.txt あり) → v2 (画像を含まない) → v2' (画像を含むが .txt 無し) でも v1 の要素が残る。"""
+    image_a = _insert_image(session_factory, "img-a")
+    image_b = _insert_image(session_factory, "img-b")
+    dataset_id = repo.ensure_dataset("kariginu")
+    v1 = _version_with(repo, dataset_id, "v1", {image_a: "Kariginu, from_v1", image_b: "Kariginu, b_v1"})
+    repo.add_kohya_tags_for_version(v1)
+    v2 = _version_with(repo, dataset_id, "v2", {image_b: "Kariginu, b_v2"}, parent=v1)
+    repo.add_kohya_tags_for_version(v2)
+    v2b = _version_with_specs(
+        repo, dataset_id, "v2b", [FolderImageSpec(image_id=image_a, file_stem="a", texts=[])], parent=v2
+    )
+    repo.add_kohya_tags_for_version(v2b)
+
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "from_v1"]
+    assert _kohya_tags(session_factory, image_b) == ["Kariginu", "b_v1"]
+
+
+def test_add_kohya_tags_for_version_skips_same_term_as_manual_tag(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """同じ語の却下されていない MANUAL_EDIT 行があれば作らない。大文字小文字・空白・_ の違いも同じ語。"""
+    image_a = _insert_image(session_factory, "img-a")
+    _add_tag(session_factory, image_a, "FSOTOGI")
+    _add_tag(session_factory, image_a, "long hair")
+    _add_tag(session_factory, image_a, "otogi2", rejected=False)
+    _add_tag(session_factory, image_a, "smile", rejected=True)
+    dataset_id = repo.ensure_dataset("otogi")
+    version_id = _version_with(
+        repo, dataset_id, "v1", {image_a: "fsotogi, Long_Hair, otogi2 , blue eyes, Smile"}
+    )
+
+    result = repo.add_kohya_tags_for_version(version_id)
+
+    assert _kohya_tags(session_factory, image_a) == ["blue eyes"]
+    assert (result.tags_added, result.tags_skipped_manual, result.tags_skipped_rejected) == (1, 3, 1)
+    # MANUAL_EDIT の行はそのまま
+    assert [
+        tag for tag, model in _tags_by_image(session_factory)[image_a] if model == MANUAL_EDIT_LITELLM_ID
+    ] == [
+        "FSOTOGI",
+        "long hair",
+        "otogi2",
+        "smile",
+    ]
+
+
+def test_add_kohya_tags_for_version_does_not_revive_rejected_terms_of_any_model(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """どのモデルの行でも却下した語は、KOHYA_DATASET 行として作らない。"""
+    image_a = _insert_image(session_factory, "img-a")
+    _add_tag(session_factory, image_a, "Blue_Eyes", "openai/gpt-4o", rejected=True)
+    dataset_id = repo.ensure_dataset("kariginu")
+    version_id = _version_with(repo, dataset_id, "v1", {image_a: "Kariginu, blue eyes"})
+
+    result = repo.add_kohya_tags_for_version(version_id)
+
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu"]
+    assert result.tags_skipped_rejected == 1
+
+
+def test_add_kohya_tags_for_version_unknown_version_raises(repo: DatasetRepository) -> None:
+    with pytest.raises(LookupError):
+        repo.add_kohya_tags_for_version(999)
+
+
+# §2 選んだ版に揃える (copy_learning_texts_to_tags の align=True)
+
+
+def test_align_kohya_tags_to_version_dry_run_counts_four_kinds_then_applies(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """dry-run は 追加 / 削除 / 手動タグがあるため追加しない / 却下済みのため追加しない の件数を返し、
+    適用後は選んだ版の要素どおりになる。MANUAL_EDIT 行と却下済みの KOHYA_DATASET 行は残る。"""
+    image_a = _insert_image(session_factory, "img-a")
+    image_b = _insert_image(session_factory, "img-b")
+    dataset_id = repo.ensure_dataset("kariginu")
+    v1 = _version_with(repo, dataset_id, "v1", {image_a: "Kariginu, old_a, gone", image_b: "Kariginu, b"})
+    repo.add_kohya_tags_for_version(v1)
+    _reject_kohya(session_factory, image_a, "gone")
+    _add_tag(session_factory, image_a, "Manual_Term")
+    _add_tag(session_factory, image_a, "hidden", "openai/gpt-4o", rejected=True)
+    v2 = _version_with(
+        repo,
+        dataset_id,
+        "v2",
+        {image_a: "Kariginu, new_a, manual term, Hidden", image_b: "Kariginu, b"},
+        parent=v1,
+    )
+    before = _tags_by_image(session_factory)
+
+    dry = repo.copy_learning_texts_to_tags(v2, align=True, dry_run=True)
+
+    assert (dry.tags_added, dry.tags_removed, dry.tags_skipped_manual, dry.tags_skipped_rejected) == (
+        1,
+        1,
+        1,
+        1,
+    )
+    assert dry.dry_run is True
+    assert _tags_by_image(session_factory) == before
+
+    applied = repo.copy_learning_texts_to_tags(v2, align=True)
+
+    assert (applied.tags_added, applied.tags_removed) == (1, 1)
+    # 却下済みの gone は消さずに残る (却下の記録を保つ)。表示上は v2 の要素どおり
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "gone", "new_a"]
+    assert _kohya_tags(session_factory, image_b) == ["Kariginu", "b"]
+    assert ("Manual_Term", MANUAL_EDIT_LITELLM_ID) in _tags_by_image(session_factory)[image_a]
+
+
+def test_align_kohya_tags_leaves_images_without_txt_in_version(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """選んだ版に .txt が無い画像は揃える対象にせず、既存の行を消さない。"""
+    image_a = _insert_image(session_factory, "img-a")
+    dataset_id = repo.ensure_dataset("kariginu")
+    v1 = _version_with(repo, dataset_id, "v1", {image_a: "Kariginu, from_v1"})
+    repo.add_kohya_tags_for_version(v1)
+    v2 = _version_with_specs(
+        repo, dataset_id, "v2", [FolderImageSpec(image_id=image_a, file_stem="a", texts=[])], parent=v1
+    )
+
+    result = repo.copy_learning_texts_to_tags(v2, align=True)
+
+    assert (result.images, result.tags_added, result.tags_removed) == (0, 0, 0)
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "from_v1"]
+
+
+# §4 修復: KOHYA_DATASET 行が 1 件も無い画像へ、.txt を持つ最も新しい版の要素を足す
+
+
+def test_fill_missing_kohya_tags_adds_newest_txt_only_to_images_without_rows(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """行のある画像は変えず、行の無い画像には .txt を持つ最も新しい版の要素を足す。dry-run は書かない。"""
+    image_a = _insert_image(session_factory, "img-a")
+    image_b = _insert_image(session_factory, "img-b")
+    dataset_id = repo.ensure_dataset("kariginu")
+    v1 = _version_with(repo, dataset_id, "v1", {image_a: "Kariginu, a_v1", image_b: "Kariginu, b_v1"})
+    repo.add_kohya_tags_for_version(v1)
+    _version_with(repo, dataset_id, "v2", {image_a: "Kariginu, a_v2", image_b: "Kariginu, b_v2"}, parent=v1)
+    with session_factory() as session:
+        session.execute(delete(Tag).where(Tag.image_id == image_b))
+        session.commit()
+    _add_tag(session_factory, image_b, "fsotogi")
+
+    dry = repo.fill_missing_kohya_tags(dry_run=True)
+    assert (dry.images, dry.tags_added, dry.tags_removed) == (1, 2, 0)
+    assert _kohya_tags(session_factory, image_b) == []
+
+    result = repo.fill_missing_kohya_tags()
+
+    assert (result.images, result.tags_added) == (1, 2)
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "a_v1"]
+    assert _kohya_tags(session_factory, image_b) == ["Kariginu", "b_v2"]
+    assert ("fsotogi", MANUAL_EDIT_LITELLM_ID) in _tags_by_image(session_factory)[image_b]
+
+
+def test_fill_missing_kohya_tags_applies_manual_and_rejected_filter(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """修復でも、同じ語の MANUAL_EDIT 行がある語と却下済みの語は作らない。"""
+    image_a = _insert_image(session_factory, "img-a")
+    _add_tag(session_factory, image_a, "fsotogi")
+    _add_tag(session_factory, image_a, "OTOGI2")
+    _add_tag(session_factory, image_a, "bad_tag", "openai/gpt-4o", rejected=True)
+    dataset_id = repo.ensure_dataset("otogi")
+    _version_with(repo, dataset_id, "v1", {image_a: "fsotogi, otogi2, bad tag, smile"})
+
+    result = repo.fill_missing_kohya_tags([dataset_id])
+
+    assert _kohya_tags(session_factory, image_a) == ["smile"]
+    assert (result.tags_added, result.tags_skipped_manual, result.tags_skipped_rejected) == (1, 2, 1)
+
+
+def test_fill_missing_kohya_tags_newest_is_end_of_parent_chain(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """--order で新しい名前の版を先に取り込んでも、親の連鎖の末端 (後の版) を最も新しい版とする。"""
+    image_a = _insert_image(session_factory, "img-a")
+    dataset_id = repo.ensure_dataset("kariginu")
+    v10 = _version_with(repo, dataset_id, "v10", {image_a: "Kariginu, from_v10"})
+    _version_with(repo, dataset_id, "v01", {image_a: "Kariginu, from_v01"}, parent=v10)
+    # 親の連鎖とは無関係に ID が最大でも、連鎖の途中 (他の版の親) は最も新しい版にしない
+    v_mid = _version_with(repo, dataset_id, "v_mid", {image_a: "Kariginu, from_mid"})
+    _version_with(repo, dataset_id, "v_end", {image_a: "Kariginu, from_end"}, parent=v_mid)
+
+    repo.fill_missing_kohya_tags([dataset_id])
+
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "from_end"]
+
+
+def test_fill_missing_kohya_tags_ignores_working_version(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """作業中の版 (is_working=True) は写す版にも、版の新旧にも数えない。"""
+    image_a = _insert_image(session_factory, "img-a")
+    dataset_id = repo.ensure_dataset("kariginu")
+    _version_with(repo, dataset_id, "v01", {image_a: "Kariginu, committed"})
+    working = repo.create_working_version(dataset_id)
+    repo.update_learning_text_elements(
+        repo.get_version_snapshot(working.id).folders[0].images[0].texts[0].id, ["Kariginu", "draft"]
+    )
+
+    repo.fill_missing_kohya_tags([dataset_id])
+
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "committed"]
+
+
+def test_fill_missing_kohya_tags_keeps_image_missing_from_newer_version(
+    repo: DatasetRepository, session_factory: Callable[[], Session]
+) -> None:
+    """最も新しい版に入っていない画像は、.txt を持つ古い版の要素を写す。"""
     image_a = _insert_image(session_factory, "img-a")
     image_b = _insert_image(session_factory, "img-b")
     dataset_id = repo.ensure_dataset("kariginu")
     _version_with(repo, dataset_id, "v01", {image_a: "Kariginu, from_v1", image_b: "Kariginu, b_v1"})
     _version_with(repo, dataset_id, "v02", {image_b: "Kariginu, b_v2"})
 
-    repo.sync_kohya_tags_for_dataset(dataset_id)
+    repo.fill_missing_kohya_tags([dataset_id])
 
     assert _kohya_tags(session_factory, image_a) == ["Kariginu", "from_v1"]
     # v2 にも .txt がある画像は v2 の要素だけになる
     assert _kohya_tags(session_factory, image_b) == ["Kariginu", "b_v2"]
 
 
-def test_sync_kohya_tags_keeps_older_text_when_newer_version_has_no_txt(
+def test_fill_missing_kohya_tags_uses_older_text_when_newer_version_has_no_txt(
     repo: DatasetRepository, session_factory: Callable[[], Session]
 ) -> None:
-    """v2 に画像はあるが .txt が無い (.caption だけを含む) 場合も、v1 の要素を保つ。"""
+    """v2 に画像はあるが .txt が無い (.caption だけを含む) 場合は、v1 の要素を写す。"""
     image_a = _insert_image(session_factory, "img-a")
     image_c = _insert_image(session_factory, "img-c")
     dataset_id = repo.ensure_dataset("kariginu")
     _version_with(repo, dataset_id, "v01", {image_a: "Kariginu, from_v1", image_c: "Kariginu, c_v1"})
-    repo.sync_kohya_tags_for_dataset(dataset_id)
     _version_with_specs(
         repo,
         dataset_id,
@@ -1354,14 +1524,14 @@ def test_sync_kohya_tags_keeps_older_text_when_newer_version_has_no_txt(
         ],
     )
 
-    result = repo.sync_kohya_tags_for_dataset(dataset_id)
+    result = repo.fill_missing_kohya_tags([dataset_id])
 
-    assert (result.tags_added, result.tags_removed) == (0, 0)
+    assert (result.tags_added, result.tags_removed) == (4, 0)
     assert _kohya_tags(session_factory, image_a) == ["Kariginu", "from_v1"]
     assert _kohya_tags(session_factory, image_c) == ["Kariginu", "c_v1"]
 
 
-def test_sync_kohya_tags_empty_txt_in_newer_version_clears_elements(
+def test_fill_missing_kohya_tags_empty_txt_in_newer_version_adds_nothing(
     repo: DatasetRepository, session_factory: Callable[[], Session]
 ) -> None:
     """新しい版の .txt が空でも .txt を持つ版として数え、古い版の要素へは戻らない。"""
@@ -1381,15 +1551,15 @@ def test_sync_kohya_tags_empty_txt_in_newer_version_clears_elements(
         ],
     )
 
-    repo.sync_kohya_tags_for_dataset(dataset_id)
+    repo.fill_missing_kohya_tags([dataset_id])
 
     assert _kohya_tags(session_factory, image_a) == []
 
 
-def test_sync_kohya_tags_falls_back_one_step_along_parent_chain(
+def test_fill_missing_kohya_tags_falls_back_one_step_along_parent_chain(
     repo: DatasetRepository, session_factory: Callable[[], Session]
 ) -> None:
-    """最新版に .txt が無ければ、親の連鎖で 1 つ前の版 (さらに古い版ではなく) の要素を写す。"""
+    """最も新しい版に .txt が無ければ、親の連鎖で 1 つ前の版 (さらに古い版ではなく) の要素を写す。"""
     image_a = _insert_image(session_factory, "img-a")
     dataset_id = repo.ensure_dataset("kariginu")
     v_old = _version_with(repo, dataset_id, "v_old", {image_a: "Kariginu, from_old"})
@@ -1402,12 +1572,12 @@ def test_sync_kohya_tags_falls_back_one_step_along_parent_chain(
         parent=v_mid,
     )
 
-    repo.sync_kohya_tags_for_dataset(dataset_id)
+    repo.fill_missing_kohya_tags([dataset_id])
 
     assert _kohya_tags(session_factory, image_a) == ["Kariginu", "from_mid"]
 
 
-def test_sync_kohya_tags_branch_orders_by_removing_latest_repeatedly(
+def test_fill_missing_kohya_tags_branch_orders_by_removing_latest_repeatedly(
     repo: DatasetRepository, session_factory: Callable[[], Session]
 ) -> None:
     """同じ親を持つ版が複数あるとき、最新版の規則を繰り返して新旧を決める。
@@ -1421,16 +1591,16 @@ def test_sync_kohya_tags_branch_orders_by_removing_latest_repeatedly(
     _version_with(repo, dataset_id, "A", {image_a: "Kariginu, from_a", image_b: "b_a"}, parent=parent)
     _version_with(repo, dataset_id, "B", {image_b: "b_b"}, parent=parent)
 
-    repo.sync_kohya_tags_for_dataset(dataset_id)
+    repo.fill_missing_kohya_tags([dataset_id])
 
     assert _kohya_tags(session_factory, image_a) == ["Kariginu", "from_a"]
     assert _kohya_tags(session_factory, image_b) == ["b_b"]
 
 
-def test_sync_kohya_tags_per_image_fallback_unions_across_datasets(
+def test_fill_missing_kohya_tags_unions_target_datasets(
     repo: DatasetRepository, session_factory: Callable[[], Session]
 ) -> None:
-    """データセットごとに .txt を持つ最も新しい版を選び、その結果の和集合をとる。"""
+    """対象のデータセットごとに .txt を持つ最も新しい版を選び、その和集合を写す。対象外のデータセットは見ない。"""
     image_a = _insert_image(session_factory, "img-a")
     image_b = _insert_image(session_factory, "img-b")
     first = repo.ensure_dataset("kariginu")
@@ -1439,6 +1609,19 @@ def test_sync_kohya_tags_per_image_fallback_unions_across_datasets(
     _version_with(repo, first, "v02", {image_b: "b_only"})
     _version_with(repo, other, "o1", {image_a: "other_trigger"})
 
-    repo.sync_kohya_tags_for_dataset(first)
+    repo.fill_missing_kohya_tags([first])
+    assert _kohya_tags(session_factory, image_a) == ["Kariginu", "first_v1"]
 
+    with session_factory() as session:
+        session.execute(delete(Tag))
+        session.commit()
+    repo.fill_missing_kohya_tags()
     assert _kohya_tags(session_factory, image_a) == ["Kariginu", "first_v1", "other_trigger"]
+
+
+def test_fill_missing_kohya_tags_unknown_or_empty_dataset(repo: DatasetRepository) -> None:
+    with pytest.raises(LookupError):
+        repo.fill_missing_kohya_tags([999])
+    dataset_id = repo.ensure_dataset("empty")
+    result = repo.fill_missing_kohya_tags([dataset_id])
+    assert (result.images, result.tags_added, result.tags_removed) == (0, 0, 0)

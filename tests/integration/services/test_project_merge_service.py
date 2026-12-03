@@ -8,6 +8,7 @@ DB は本物の migration を通したもの、画像は本物の PNG。合成�
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Collection
 from contextlib import closing
 from pathlib import Path
 
@@ -309,7 +310,7 @@ def test_join_requires_version_names_then_chains_parents(projects: dict[str, Syn
         "v3": "v2",
         "v4": "v3",
     }
-    # 最新版は v4。KOHYA_DATASET のタグは最新版の学習テキストに揃う (ADR 0104)
+    # 統合は追加だけ。統合元から写した KOHYA_DATASET の行 (A の outdoor、B の night) は消さない (ADR 0104 §1)
     factory = target.session_factory()
     with factory() as session:
         kohya_id = session.execute(
@@ -321,7 +322,7 @@ def test_join_requires_version_names_then_chains_parents(projects: dict[str, Syn
                 select(Tag.tag).where(Tag.image_id == shared_id, Tag.model_id == kohya_id)
             ).scalars()
         )
-    assert kohya_tags == {"chara", "night"}
+    assert kohya_tags == {"chara", "night", "outdoor"}
 
 
 def test_join_into_existing_target_dataset_continues_its_history(
@@ -396,11 +397,14 @@ def test_failure_midway_leaves_no_rows_or_files_in_target(
     elif failure == "tag_sync":
 
         def fail_sync(
-            self: DatasetRepository, session: Session, dataset_id: int, extension: str = ".txt"
+            self: DatasetRepository,
+            session: Session,
+            dataset_ids: Collection[int] | None = None,
+            extension: str = ".txt",
         ) -> None:
             raise RuntimeError("同期に失敗")
 
-        monkeypatch.setattr(DatasetRepository, "sync_kohya_tags_in_session", fail_sync)
+        monkeypatch.setattr(DatasetRepository, "fill_missing_kohya_tags_in_session", fail_sync)
         expected = RuntimeError
     else:
 

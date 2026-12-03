@@ -329,6 +329,9 @@ def test_copy_tags_dry_run_cancel_writes_nothing(
     qtbot.waitUntil(lambda: bool(asked), timeout=_TIMEOUT_MS)
 
     assert "追加予定タグ数: 2" in asked[0]
+    # 手動タグ・却下済みの語で飛ばす件数も確認できる (ADR 0104 §7、Issue #1736)
+    assert "手動タグがあるため追加しない数: 0" in asked[0]
+    assert "却下済みのため追加しない数: 0" in asked[0]
     with session_factory() as session:
         assert session.query(Tag).count() == 0
 

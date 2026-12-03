@@ -48,14 +48,18 @@ lorairo-cli images register ./images -p my-project
 
 既存のプロジェクト名で `project create` を実行すると `ALREADY_EXISTS` になり、ヒントに `dataset import` の呼び出し例が表示されます。
 
-### 学習テキストの通常タグへの同期をやり直す
+### 学習テキストの通常タグを揃える・修復する
 
-`dataset import` は取り込みの最後に、各画像の `.txt` の要素を擬似モデル `KOHYA_DATASET` の通常タグとして同期します。画像ごとに、その画像の `.txt` を持つ確定済みの版のうち最も新しい版の内容を写します(規則は ADR 0104 §1)。同期の規則が変わったときなど、取り込み直さずに既存のプロジェクトへ反映するには `dataset resync-tags` を使います。手入力や AI のタグは変わりません。
+`dataset import` は取り込みの最後に、`.txt` の要素を擬似モデル `KOHYA_DATASET` の通常タグとして足します。足すのは `KOHYA_DATASET` のタグが 1 件も無い画像だけで、既存のタグは消しません。同じ画像に同じ語の手入力タグ (`MANUAL_EDIT`) がある要素と、その画像で却下した語は足しません(規則は ADR 0104)。
+
+通常タグを特定の版の内容に揃えるには `dataset copy-tags <版 ID> --align` を、`KOHYA_DATASET` のタグが無い画像へ取り込み直さずに足すには `dataset resync-tags` を使います。どちらも `--dry-run` で件数だけを確認できます。手入力や AI のタグは変わりません。
 
 ```bash
-# 変わる件数だけを確認する(書き込まない)
+# 版 12 に揃えたときの 追加 / 削除 / 手動タグがあるため追加しない / 却下済みのため追加しない の件数
+lorairo-cli dataset copy-tags 12 -p my-project --align --dry-run
+lorairo-cli dataset copy-tags 12 -p my-project --align
+# KOHYA_DATASET のタグが無い画像へ、.txt を持つ最も新しい版の要素を足す(--dataset で対象を絞れる)
 lorairo-cli dataset resync-tags -p my-project --dry-run
-# 全データセットを同期し直す(--dataset で対象を絞れる。繰り返し指定可)
 lorairo-cli dataset resync-tags -p my-project
 ```
 

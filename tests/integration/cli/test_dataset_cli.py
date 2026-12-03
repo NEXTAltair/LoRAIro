@@ -460,29 +460,122 @@ def test_cli_copy_tags_copies_selected_folder_as_kohya_dataset(
     assert "(tag:1.2)" in _kohya_tags(project_dir)
 
 
-def test_cli_resync_tags_restores_kohya_tags_without_reimport(
+def test_cli_resync_tags_adds_only_to_images_without_kohya_tags(
     cli_runner: CliRunner, project_dir: Path, kohya_root: Path
 ) -> None:
-    """resync-tags は取り込み直さずに同期し直す。--dry-run は書き込まない (Issue #1736)。"""
+    """resync-tags は KOHYA_DATASET 行の無い画像にだけ足す。手動タグと同じ語は作らない (Issue #1736)。"""
     _import(cli_runner, kohya_root, "--exclude-dir", "3_skipme")
-    synced = _kohya_tags(project_dir)
+    ids = _image_ids_by_stem(project_dir)
     revoke = cli_runner.invoke(app, ["--json", "dataset", "revoke-tags", "-p", PROJECT])
     assert revoke.exit_code == 0, revoke.stdout + revoke.stderr
     assert _tag_count(project_dir) == 0
+    _insert_tag(project_dir, ids["b1"], "Blue_Eyes", "__manual_edit__", "MANUAL_EDIT")
 
     dry = cli_runner.invoke(app, ["--json", "dataset", "resync-tags", "-p", PROJECT, "--dry-run"])
     assert dry.exit_code == 0, dry.stdout + dry.stderr
-    dry_rows = [json.loads(line) for line in dry.stdout.strip().splitlines()]
-    assert [row["dataset"] for row in dry_rows if row["kind"] == "item"] == ["ds"]
-    assert dry_rows[-1]["dry_run"] is True
-    assert dry_rows[-1]["tags_added"] == len(synced)
-    assert _tag_count(project_dir) == 0
+    dry_summary = json.loads(dry.stdout.strip().splitlines()[-1])
+    assert dry_summary["dry_run"] is True
+    assert (dry_summary["images"], dry_summary["tags_added"], dry_summary["tags_skipped_manual"]) == (
+        2,
+        5,
+        1,
+    )
+    assert _kohya_tags(project_dir) == []
 
     applied = cli_runner.invoke(app, ["--json", "dataset", "resync-tags", "-p", PROJECT, "--dataset", "ds"])
     assert applied.exit_code == 0, applied.stdout + applied.stderr
     summary = json.loads(applied.stdout.strip().splitlines()[-1])
-    assert (summary["datasets"], summary["tags_added"], summary["tags_removed"]) == (1, len(synced), 0)
-    assert _kohya_tags(project_dir) == synced
+    assert (summary["datasets"], summary["tags_added"]) == (["ds"], 5)
+    assert _shown_tags(cli_runner, project_dir, ids["b1"]) == sorted(
+        [*_kohya("trig_b"), ("Blue_Eyes", "__manual_edit__")]
+    )
+    # 行のある画像には足さないので、2 回目は何も変わらない
+    again = cli_runner.invoke(app, ["--json", "dataset", "resync-tags", "-p", PROJECT])
+    assert json.loads(again.stdout.strip().splitlines()[-1])["tags_added"] == 0
+
+
+def test_cli_copy_tags_align_dry_run_reports_four_counts_then_matches_version(
+    cli_runner: CliRunner, project_dir: Path, kohya_root: Path
+) -> None:
+    """copy-tags --align は選んだ版に揃える。--dry-run は 追加 / 削除 / 手動タグ / 却下済み の件数を返す。"""
+    v1 = _import(cli_runner, kohya_root, "--exclude-dir", "3_skipme", version="v1")
+    ids = _image_ids_by_stem(project_dir)
+    (kohya_root / "10_a" / "a1.txt").write_text(
+        "Trig_A, Smile, fixed tag, new elem, added one", encoding="utf-8"
+    )
+    v2 = _import(
+        cli_runner,
+        kohya_root,
+        "--exclude-dir",
+        "3_skipme",
+        "--exclude-dir",
+        "5_b",
+        "--parent-version",
+        str(v1),
+        version="v2",
+    )
+    # 取り込みは追加だけなので、a1 は v1 の要素のまま
+    assert _shown_tags(cli_runner, project_dir, ids["a1"]) == _kohya(
+        "Trig_A", "(tag:1.2)", "long_sleeves\r\nsecond line", "Smile"
+    )
+    _insert_tag(project_dir, ids["a1"], "Fixed_Tag", "__manual_edit__", "MANUAL_EDIT")
+    _insert_tag(project_dir, ids["a1"], "New_Elem", "openai/gpt-4o", "gpt-4o")
+    with sqlite3.connect(project_dir / "image_database.db") as conn:
+        conn.execute("UPDATE tags SET rejected_at = CURRENT_TIMESTAMP WHERE tag = 'New_Elem'")
+        conn.commit()
+    before = _kohya_tags(project_dir)
+
+    dry = _invoke_copy_tags(cli_runner, v2, "--align", "--dry-run")
+    assert (
+        dry["tags_added"],
+        dry["tags_removed"],
+        dry["tags_skipped_manual"],
+        dry["tags_skipped_rejected"],
+    ) == (1, 2, 1, 1)
+    assert _kohya_tags(project_dir) == before
+
+    applied = _invoke_copy_tags(cli_runner, v2, "--align")
+    assert (applied["tags_added"], applied["tags_removed"]) == (1, 2)
+    assert _shown_tags(cli_runner, project_dir, ids["a1"]) == sorted(
+        [*_kohya("Trig_A", "Smile", "added one"), ("Fixed_Tag", "__manual_edit__")]
+    )
+    # 選んだ版に無い b1 は変わらない
+    assert _shown_tags(cli_runner, project_dir, ids["b1"]) == _kohya("trig_b", "blue eyes")
+
+
+def test_cli_import_keeps_kohya_tags_through_versions_without_image_or_txt(
+    cli_runner: CliRunner, project_dir: Path, kohya_root: Path
+) -> None:
+    """完了条件: v1 (.txt あり) → v2 (画像を含まない) → v2' (画像を含むが .txt 無し) でも v1 の要素が残る。"""
+    v1 = _import(cli_runner, kohya_root, "--exclude-dir", "3_skipme", version="v1")
+    ids = _image_ids_by_stem(project_dir)
+    v2 = _import(
+        cli_runner,
+        kohya_root,
+        "--exclude-dir",
+        "3_skipme",
+        "--exclude-dir",
+        "10_a",
+        "--parent-version",
+        str(v1),
+        version="v2",
+    )
+    (kohya_root / "10_a" / "a1.txt").unlink()
+    _import(
+        cli_runner,
+        kohya_root,
+        "--exclude-dir",
+        "3_skipme",
+        "--exclude-dir",
+        "5_b",
+        "--parent-version",
+        str(v2),
+        version="v2b",
+    )
+
+    assert _shown_tags(cli_runner, project_dir, ids["a1"]) == _kohya(
+        "Trig_A", "(tag:1.2)", "long_sleeves\r\nsecond line", "Smile"
+    )
 
 
 def test_cli_resync_tags_unknown_dataset_exits_nonzero(
@@ -849,10 +942,11 @@ def test_cli_import_registers_txt_elements_as_kohya_tags_with_folder_union(
     assert _shown_tags(cli_runner, project_dir, ids["b1"]) == _kohya("trig_b", "blue eyes")
 
 
-def test_cli_new_version_replaces_kohya_tags_and_keeps_manual_and_ai(
+def test_cli_new_version_keeps_existing_kohya_tags_and_manual_and_ai(
     cli_runner: CliRunner, project_dir: Path, kohya_root: Path
 ) -> None:
-    """古い版 → 新しい版の順に取り込むと、通常タグは新しい版の内容だけになる。手入力・AI は不変。"""
+    """古い版 → 新しい版の順に取り込んでも、取り込みは追加だけなので既存の通常タグは変わらない。
+    手入力・AI も不変 (ADR 0104 §1、Issue #1736)。"""
     _import(cli_runner, kohya_root, "--exclude-dir", "3_skipme", version="v1")
     ids = _image_ids_by_stem(project_dir)
     _insert_tag(project_dir, ids["a1"], "manual_keep", "__manual_edit__", "MANUAL_EDIT")
@@ -863,19 +957,19 @@ def test_cli_new_version_replaces_kohya_tags_and_keeps_manual_and_ai(
 
     assert _shown_tags(cli_runner, project_dir, ids["a1"]) == sorted(
         [
-            *_kohya("Trig_A", "Smile", "fixed tag"),
+            *_kohya("Trig_A", "(tag:1.2)", "long_sleeves\r\nsecond line", "Smile"),
             ("manual_keep", "__manual_edit__"),
             ("Smile", "openai/gpt-4o"),
         ]
     )
-    # b1 は最新版 (v2) に無いので、最後に .txt があった v1 の要素を保つ (Issue #1736)
+    # b1 は v2 に無く、v1 の要素を保つ
     assert _shown_tags(cli_runner, project_dir, ids["b1"]) == _kohya("trig_b", "blue eyes")
 
 
-def test_cli_kohya_tags_union_latest_versions_of_datasets_sharing_an_image(
+def test_cli_import_of_other_dataset_does_not_add_to_image_with_kohya_tags(
     cli_runner: CliRunner, project_dir: Path, kohya_root: Path, tmp_path: Path
 ) -> None:
-    """同じ画像を使う別データセットがあれば、データセットごとの最新版の要素の和集合にする。"""
+    """同じ画像を使う別データセットを取り込んでも、KOHYA_DATASET 行のある画像には足さない (ADR 0104 §1)。"""
     _import(cli_runner, kohya_root, "--exclude-dir", "3_skipme", "--exclude-dir", "5_b", version="v1")
     other = tmp_path / "other"
     (other / "3_x").mkdir(parents=True)
@@ -889,7 +983,7 @@ def test_cli_kohya_tags_union_latest_versions_of_datasets_sharing_an_image(
 
     ids = _image_ids_by_stem(project_dir)
     assert _shown_tags(cli_runner, project_dir, ids["a1"]) == _kohya(
-        "Trig_A", "(tag:1.2)", "long_sleeves\r\nsecond line", "Smile", "other_trigger"
+        "Trig_A", "(tag:1.2)", "long_sleeves\r\nsecond line", "Smile"
     )
 
 
