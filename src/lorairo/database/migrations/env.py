@@ -3,9 +3,11 @@ from logging.config import fileConfig
 from typing import Literal
 
 from alembic import context
+from alembic.util.exc import CommandError
 from sqlalchemy import engine_from_config, pool
 from sqlalchemy.sql.schema import SchemaItem
 
+from lorairo.database.db_errors import EMPTY_REVISION_GRAPH_ATTRIBUTE
 from lorairo.database.schema import Base  # Use absolute import from src
 
 # this is the Alembic Config object, which provides
@@ -52,6 +54,22 @@ def include_object(
     # For other object types (indexes, constraints, etc.), assume they should be included
     # unless specific rules are added later.
     return True
+
+
+def require_revision_graph() -> None:
+    """revision を 1 つも読めていない状態では migration を実行しない (Issue #1742)。
+
+    alembic は versions の走査の OSError を黙って無視する。graph が空のまま実行すると、stamp は
+    head を記録せずに成功し、upgrade は存在する revision を見失う。ここで読み込んだ graph を
+    続く migration もそのまま使うので、確認の後に走査し直すことはない。
+
+    Raises:
+        CommandError: revision が 1 つも読み込めない場合。
+    """
+    if context.script.get_heads():
+        return
+    config.attributes[EMPTY_REVISION_GRAPH_ATTRIBUTE] = True
+    raise CommandError("migration の revision を 1 つも読み込めません")
 
 
 def run_migrations_offline() -> None:
@@ -121,6 +139,8 @@ def run_migrations_online() -> None:
 
 
 # --- process_revision_directives removed as render_as_batch is used ---
+
+require_revision_graph()
 
 if context.is_offline_mode():
     run_migrations_offline()

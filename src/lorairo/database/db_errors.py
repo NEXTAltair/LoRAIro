@@ -23,6 +23,10 @@ from contextvars import ContextVar
 # 保存する (ADR 0109) ため、中断で保存を失敗させてはいけない。
 _propagate_sqlite_interrupts: ContextVar[bool] = ContextVar("propagate_sqlite_interrupts", default=False)
 
+# migration の env.py が「revision を 1 つも読めない」と判定して中断したことを、alembic の
+# ``Config.attributes`` で呼び出し元 (db_core) へ伝えるキー (Issue #1742)。
+EMPTY_REVISION_GRAPH_ATTRIBUTE = "lorairo_empty_revision_graph"
+
 # SQLite ロック競合を示すメッセージ断片 (sqlite3 / SQLAlchemy 共通)。
 _LOCK_MESSAGE_FRAGMENTS = ("database is locked", "database is busy")
 
