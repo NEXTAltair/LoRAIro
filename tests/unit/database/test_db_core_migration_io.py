@@ -1,4 +1,4 @@
-"""マイグレーションスクリプトの読み取り失敗を I/O エラーとして報告するテスト (Issue #1716, #1732)。
+"""マイグレーションスクリプトの読み取り失敗を I/O エラーとして報告するテスト (Issue #1716, #1732, #1742)。
 
 alembic の `ScriptDirectory._load_revisions` は `Path.walk` (内部は `os.walk`) で versions
 ディレクトリを走査し、`os.scandir` の OSError を黙って無視する。読み取りが I/O エラーに
@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from alembic.util.exc import CommandError
+from sqlalchemy import create_engine, inspect, text
 
 from lorairo.cli._errors import ErrorCode, classify_exception
 from lorairo.database import db_core
@@ -56,6 +57,35 @@ def _bypass_script_directory_cache(monkeypatch: pytest.MonkeyPatch, tag: str) ->
         return config
 
     monkeypatch.setattr(db_core, "_make_alembic_config", make_uncached_config)
+
+
+def _fail_only_second_versions_scan(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """versions の 2 回目の `os.scandir` (事前確認の次の alembic の走査) だけを失敗させる。
+
+    戻り値の list には versions を走査するたびに通し番号が追加される。
+    """
+    original_scandir = os.scandir
+    versions_scans: list[int] = []
+
+    def scandir_failing_only_second(path: str | os.PathLike[str] = ".") -> Iterator[os.DirEntry[str]]:
+        if Path(path).resolve() == _VERSIONS_DIR:
+            versions_scans.append(len(versions_scans) + 1)
+            if len(versions_scans) == 2:
+                raise OSError(12, "Cannot allocate memory")
+        return original_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir_failing_only_second)
+    return versions_scans
+
+
+def _stamped_revisions(db_path: Path) -> list[str]:
+    """DB の alembic_version に記録された revision を返す。"""
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.connect() as connection:
+            return list(connection.execute(text("SELECT version_num FROM alembic_version")).scalars())
+    finally:
+        engine.dispose()
 
 
 def test_upgrade_reports_unreadable_versions_dir_as_io_error(
@@ -117,7 +147,7 @@ def test_upgrade_reports_io_error_when_scan_fails_only_during_alembic_walk(
 
     # 事前確認は通り、alembic の走査と再確認で失敗している
     assert versions_scans == 3
-    # alembic の誤った「revision が無い」は原因の連鎖に残る
+    # alembic の command の失敗は原因の連鎖に残る
     assert isinstance(exc_info.value.__cause__, OSError)
     assert isinstance(exc_info.value.__cause__.__context__, CommandError)
 
@@ -146,21 +176,62 @@ def test_read_only_open_reports_io_error_when_scan_fails_only_during_alembic_wal
     db_path = tmp_path / "image_database.db"
     _prepare_project_database(db_path).dispose()
     _bypass_script_directory_cache(monkeypatch, str(tmp_path))
-    original_scandir = os.scandir
-    versions_scans = 0
-
-    def scandir_failing_only_second(path: str | os.PathLike[str] = ".") -> Iterator[os.DirEntry[str]]:
-        nonlocal versions_scans
-        if Path(path).resolve() == _VERSIONS_DIR:
-            versions_scans += 1
-            if versions_scans == 2:
-                raise OSError(12, "Cannot allocate memory")
-        return original_scandir(path)
-
-    monkeypatch.setattr(os, "scandir", scandir_failing_only_second)
+    versions_scans = _fail_only_second_versions_scan(monkeypatch)
 
     with pytest.raises(MigrationScriptsUnreadableError):
         create_project_session_factory(db_path, read_only=True)
 
     # 事前確認、alembic の走査 (失敗)、再確認 (回復済み) の 3 回
-    assert versions_scans == 3
+    assert len(versions_scans) == 3
+
+
+def test_upgrade_reports_io_error_when_alembic_walk_fails_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """alembic の走査だけが一度失敗して直後に回復しても、revision 不在と誤報告しない (Issue #1742)。"""
+    db_path = tmp_path / "image_database.db"
+    _prepare_project_database(db_path).dispose()
+    revisions_before = _stamped_revisions(db_path)
+    _bypass_script_directory_cache(monkeypatch, str(tmp_path))
+    versions_scans = _fail_only_second_versions_scan(monkeypatch)
+
+    with pytest.raises(MigrationScriptsUnreadableError):
+        _upgrade_alembic_head(db_path)
+
+    assert len(versions_scans) == 3
+    assert _stamped_revisions(db_path) == revisions_before
+
+
+def test_stamp_does_not_succeed_without_head_when_alembic_walk_fails_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """stamp は head を記録できないまま成功扱いにならず、空の alembic_version も残さない (Issue #1742)。"""
+    db_path = tmp_path / "image_database.db"
+    _bypass_script_directory_cache(monkeypatch, str(tmp_path))
+    versions_scans = _fail_only_second_versions_scan(monkeypatch)
+
+    with pytest.raises(MigrationScriptsUnreadableError):
+        _stamp_alembic_head(db_path)
+
+    assert len(versions_scans) == 3
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        assert not inspect(engine).has_table("alembic_version")
+    finally:
+        engine.dispose()
+
+
+def test_upgrade_does_not_succeed_silently_on_empty_version_table_when_walk_fails_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """alembic_version が空の DB でも、何も適用しないまま upgrade 成功にはしない (Issue #1742)。"""
+    db_path = tmp_path / "image_database.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
+    engine.dispose()
+    _bypass_script_directory_cache(monkeypatch, str(tmp_path))
+    _fail_only_second_versions_scan(monkeypatch)
+
+    with pytest.raises(MigrationScriptsUnreadableError):
+        _upgrade_alembic_head(db_path)

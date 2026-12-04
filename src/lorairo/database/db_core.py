@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from ..utils.config import get_config, get_runtime_configuration
 from ..utils.log import logger
+from .db_errors import EMPTY_REVISION_GRAPH_ATTRIBUTE
 
 # --- Configuration --- #
 
@@ -671,6 +672,13 @@ def _ensure_migration_scripts_readable() -> None:
         )
 
 
+def _empty_revision_graph_error() -> MigrationScriptsUnreadableError:
+    """alembic が revision を 1 つも読み込めなかったことを示す例外を作る。"""
+    return MigrationScriptsUnreadableError(
+        f"マイグレーションスクリプトから revision を読み取れません: {_MIGRATIONS_DIR / 'versions'}"
+    )
+
+
 def _make_alembic_config(project_db_path: Path) -> Any:
     """Create an Alembic config pinned to the given project database."""
     from alembic.config import Config
@@ -697,32 +705,44 @@ def _has_alembic_version_table(engine: Engine) -> bool:
     return inspect(engine).has_table("alembic_version")
 
 
-def _stamp_alembic_head(project_db_path: Path) -> None:
-    """Mark a metadata-created DB as current with the migration graph."""
-    from alembic import command
+def _run_alembic_to_head(run_command: Callable[[Any, str], None], project_db_path: Path) -> None:
+    """versions を読めることを確かめてから、alembic の command を head まで実行する。
+
+    Args:
+        run_command: ``alembic.command.stamp`` または ``alembic.command.upgrade``。
+        project_db_path: 対象のプロジェクト DB。
+
+    Raises:
+        MigrationScriptsUnreadableError: versions を読めない場合。
+        CommandError: それ以外の理由で alembic の実行に失敗した場合。
+    """
     from alembic.util.exc import CommandError
 
     _ensure_migration_scripts_readable()
+    alembic_config = _make_alembic_config(project_db_path)
     try:
-        command.stamp(_make_alembic_config(project_db_path), "head")
-    except CommandError:
+        run_command(alembic_config, "head")
+    except CommandError as exc:
         # 走査が一時的に失敗して revision を見失った場合は I/O エラーとして報告し直す (Issue #1716)
         _ensure_migration_scripts_readable()
+        # 直後に回復していても、env.py が revision を 1 つも読めず中断した場合は同じ (Issue #1742)
+        if alembic_config.attributes.get(EMPTY_REVISION_GRAPH_ATTRIBUTE):
+            raise _empty_revision_graph_error() from exc
         raise
+
+
+def _stamp_alembic_head(project_db_path: Path) -> None:
+    """Mark a metadata-created DB as current with the migration graph."""
+    from alembic import command
+
+    _run_alembic_to_head(command.stamp, project_db_path)
 
 
 def _upgrade_alembic_head(project_db_path: Path) -> None:
     """Apply pending migrations to an Alembic-managed project database."""
     from alembic import command
-    from alembic.util.exc import CommandError
 
-    _ensure_migration_scripts_readable()
-    try:
-        command.upgrade(_make_alembic_config(project_db_path), "head")
-    except CommandError:
-        # 走査が一時的に失敗して revision を見失った場合は I/O エラーとして報告し直す (Issue #1716)
-        _ensure_migration_scripts_readable()
-        raise
+    _run_alembic_to_head(command.upgrade, project_db_path)
 
 
 def _prepare_project_database(project_db_path: Path) -> Engine:
@@ -780,9 +800,7 @@ def _read_migration_heads(project_db_path: Path) -> set[str]:
         # 失敗が続いていれば errno 付きで送出する。alembic の走査中だけ失敗して直後に回復した
         # 場合も、空の head を「更新が必要」とは判定しない
         _ensure_migration_scripts_readable()
-        raise MigrationScriptsUnreadableError(
-            f"マイグレーションスクリプトから head revision を読み取れません: {_MIGRATIONS_DIR / 'versions'}"
-        )
+        raise _empty_revision_graph_error()
     return heads
 
 
