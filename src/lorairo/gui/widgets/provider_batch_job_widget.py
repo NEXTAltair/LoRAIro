@@ -19,6 +19,8 @@ Issue #1103: フラットな 5 列テーブル + 生テキスト詳細 + 右ク�
 
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import dataclass, field
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
@@ -72,6 +74,47 @@ _ACTIVE_CANCEL_RUNNERS: set[tuple[QThread, ProviderBatchCancelWorker]] = set()
 # timeout してもスレッド参照は落とさず (module 保持) 完了時の finished で解放する (#1159 P2)。
 _COLLECT_SHUTDOWN_WAIT_MS = 5000
 
+# 一括操作 (「すべて状態確認」「完了分を一括取込」) で同時に走らせる回収 worker の上限 (#1735)。
+# 回収は refresh/fetch の network 待ちと import の DB 書き込みから成る。SQLite の書き込みは
+# 1 本ずつしか進まないため、worker を増やしても書き込みは直列化されロック待ちとスレッドが
+# 積み上がるだけ (#1735 では 94 本同時起動で GUI が約 15 分停滞)。2 本なら一方の network 待ちと
+# もう一方の DB 書き込みが重なり、書き込みの競合相手は常に高々 1 本に収まる。
+_BULK_MAX_CONCURRENT_COLLECTS = 2
+
+# 一括終了時の失敗一覧ダイアログに列挙する最大件数 (#1735)。超過分は件数のみ示し、
+# 全件は WARNING ログ (ジョブごと) に残る。
+_BULK_FAILURE_DIALOG_MAX_LINES = 20
+
+
+@dataclass
+class _BulkCollectRun:
+    """一括操作 1 回ぶんの待ち行列と集計 (#1735)。
+
+    Attributes:
+        label: ログ・表示用の操作名 (「状態確認」/「取込」)。
+        total: 対象ジョブ数。
+        pending: まだ worker を起動していないジョブ ID の待ち行列。
+        in_flight: 本一括操作が起動し、結果待ちのジョブ ID。
+        succeeded: 結果を取り込んだ (collected) ジョブ数。
+        unchanged: 状態確認のみ・保存済み・単発操作と重複などで取込が無かったジョブ数。
+        failures: 失敗したジョブの (job_id, 理由, 想定外例外か)。
+        aborted: shutdown で打ち切られた。終了時に UI へ反映しない。
+    """
+
+    label: str
+    total: int
+    pending: deque[int]
+    in_flight: set[int] = field(default_factory=set)
+    succeeded: int = 0
+    unchanged: int = 0
+    failures: list[tuple[int, str, bool]] = field(default_factory=list)
+    aborted: bool = False
+
+    @property
+    def done(self) -> int:
+        """結果が確定したジョブ数。"""
+        return self.succeeded + self.unchanged + len(self.failures)
+
 
 class ProviderBatchCancelWorker(QObject):
     """1 ジョブの cancel を GUI スレッド外で実行する worker (#1546)。"""
@@ -123,6 +166,8 @@ class ProviderBatchJobWidget(QWidget):
         # キャンセル要求を非同期実行中のジョブ (#1546)。
         self._canceling_job_ids: set[int] = set()
         self._cancel_runners: dict[int, tuple[QThread, ProviderBatchCancelWorker]] = {}
+        # 実行中の一括操作 (#1735)。None のとき一括操作は走っていない。
+        self._bulk_run: _BulkCollectRun | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -574,8 +619,7 @@ class ProviderBatchJobWidget(QWidget):
         if not active_job_ids:
             self.labelStatus.setText("進行中のジョブはありません")
             return
-        for job_id in active_job_ids:
-            self.refresh_job_status(job_id)
+        self._start_bulk_run("状態確認", active_job_ids)
 
     @Slot()
     def import_all_completed_jobs(self) -> None:
@@ -586,8 +630,116 @@ class ProviderBatchJobWidget(QWidget):
         if not completed_job_ids:
             self.labelStatus.setText("未取込の完了ジョブはありません")
             return
-        for job_id in completed_job_ids:
-            self.import_job_results(job_id)
+        self._start_bulk_run("取込", completed_job_ids)
+
+    # -- 一括操作の待ち行列 (#1735) -----------------------------------------------
+
+    def _start_bulk_run(self, label: str, job_ids: list[int]) -> None:
+        """一括操作を開始する。worker は ``_BULK_MAX_CONCURRENT_COLLECTS`` 本ずつ起動する。
+
+        #1735: 以前はジョブ数ぶんの QThread を即時起動し、完了のたびにカード全再構築・
+        結果タブ再読込・失敗モーダルを出していた。一括中はジョブごとの UI 更新を止め、
+        進捗だけを labelStatus に出し、終了時にまとめて 1 回反映する。
+        """
+        if self._bulk_run is not None:
+            self.labelStatus.setText("一括操作を実行中です。完了までお待ちください")
+            return
+        self._bulk_run = _BulkCollectRun(label=label, total=len(job_ids), pending=deque(job_ids))
+        self._set_bulk_buttons_enabled(False)
+        logger.info(
+            f"バッチAPI 一括{label}開始: 対象 {len(job_ids)} 件 "
+            f"(同時実行上限 {_BULK_MAX_CONCURRENT_COLLECTS})"
+        )
+        self._pump_bulk_queue()
+
+    def _set_bulk_buttons_enabled(self, enabled: bool) -> None:
+        self.pushButtonRefreshAllStatuses.setEnabled(enabled)
+        self.pushButtonImportAllCompleted.setEnabled(enabled)
+
+    def _pump_bulk_queue(self) -> None:
+        """空き枠ぶんだけ待ち行列から worker を起動し、全件確定なら一括を締める。"""
+        bulk = self._bulk_run
+        if bulk is None:
+            return
+        while bulk.pending and len(bulk.in_flight) < _BULK_MAX_CONCURRENT_COLLECTS:
+            job_id = bulk.pending.popleft()
+            if job_id in self._collecting_job_ids:
+                # 単発操作で既に回収中: 二重回収を避け、本一括では取込なしとして数える
+                bulk.unchanged += 1
+                continue
+            bulk.in_flight.add(job_id)
+            if bulk.label == "取込":
+                self.import_job_results(job_id)
+            else:
+                self.refresh_job_status(job_id)
+            if job_id not in self._collecting_job_ids:
+                # 保存済みの即答パス等で worker が起動しなかった
+                bulk.in_flight.discard(job_id)
+                bulk.unchanged += 1
+        if not bulk.pending and not bulk.in_flight:
+            self._finish_bulk_run()
+            return
+        self.labelStatus.setText(
+            f"一括{bulk.label}中… {bulk.done}/{bulk.total} 件完了 (失敗 {len(bulk.failures)} 件)"
+        )
+
+    def _bulk_owns(self, job_id: int) -> bool:
+        return self._bulk_run is not None and job_id in self._bulk_run.in_flight
+
+    def _record_bulk_result(self, job_id: int, *, collected: bool) -> None:
+        bulk = self._bulk_run
+        if bulk is None:
+            return
+        bulk.in_flight.discard(job_id)
+        if collected:
+            bulk.succeeded += 1
+        else:
+            bulk.unchanged += 1
+        self._pump_bulk_queue()
+
+    def _record_bulk_failure(self, job_id: int, reason: str, *, unexpected: bool) -> None:
+        bulk = self._bulk_run
+        if bulk is None:
+            return
+        bulk.in_flight.discard(job_id)
+        bulk.failures.append((job_id, reason, unexpected))
+        self._pump_bulk_queue()
+
+    def _finish_bulk_run(self) -> None:
+        """一括終了: カード再構築・結果タブ反映・失敗一覧を 1 回だけ行う。"""
+        bulk = self._bulk_run
+        if bulk is None:
+            return
+        self._bulk_run = None
+        logger.info(
+            f"バッチAPI 一括{bulk.label}{'中断' if bulk.aborted else '完了'}: 対象 {bulk.total} 件, "
+            f"成功 {bulk.succeeded}, 失敗 {len(bulk.failures)}, 変化なし {bulk.unchanged}"
+        )
+        if bulk.aborted:
+            return
+        self._set_bulk_buttons_enabled(True)
+        self.refresh_jobs(update_label=False)
+        self.labelStatus.setText(
+            f"一括{bulk.label}完了: {bulk.done}/{bulk.total} 件 "
+            f"(成功 {bulk.succeeded}, 失敗 {len(bulk.failures)}, 変化なし {bulk.unchanged})"
+        )
+        if bulk.succeeded:
+            self._open_results_tab()
+        if bulk.failures:
+            self._show_bulk_failures(bulk)
+
+    def _show_bulk_failures(self, bulk: _BulkCollectRun) -> None:
+        """失敗したジョブ ID と理由を 1 つのダイアログで一覧表示する (#1735)。"""
+        shown = bulk.failures[:_BULK_FAILURE_DIALOG_MAX_LINES]
+        lines = [f"job {job_id}: {reason}" for job_id, reason, _unexpected in shown]
+        rest = len(bulk.failures) - len(shown)
+        if rest > 0:
+            lines.append(f"…ほか {rest} 件 (詳細はログを参照)")
+        message = f"一括{bulk.label}で {len(bulk.failures)} 件が失敗しました:\n" + "\n".join(lines)
+        if any(unexpected for _job_id, _reason, unexpected in bulk.failures):
+            show_critical(self, "バッチAPI", message)
+        else:
+            show_warning(self, "バッチAPI", message)
 
     def _start_collect_worker(self, job_id: int) -> None:
         """結果回収 (refresh→fetch→import) を専用 QThread で実行する (#1158, ADR 0044)。
@@ -650,6 +802,11 @@ class ProviderBatchJobWidget(QWidget):
         ``_ACTIVE_COLLECT_RUNNERS`` が widget 破棄後も (thread, worker) を生かし、実際の
         ``thread.finished`` で :meth:`_on_collect_thread_finished` が解放する。
         """
+        # 一括操作の待ち行列は破棄し、新規 worker を起動させない (#1735)。実行中ぶんの結果が
+        # 後から届いても単発操作の経路 (ジョブごとのダイアログ) に落ちないよう集計は残す。
+        if self._bulk_run is not None:
+            self._bulk_run.pending.clear()
+            self._bulk_run.aborted = True
         for job_id, runner in list(self._collect_runners.items()):
             thread, _worker = runner
             thread.quit()
@@ -678,6 +835,10 @@ class ProviderBatchJobWidget(QWidget):
     @Slot(int, object)
     def _on_collect_succeeded(self, job_id: int, outcome: ProviderBatchCollectOutcome) -> None:
         """結果回収成功: 台帳を再描画しステータス文言を表示する (#1158, #1560)。"""
+        if self._bulk_owns(job_id):
+            # 一括中はジョブごとの再構築・タブ遷移をせず、終了時にまとめる (#1735)
+            self._record_bulk_result(job_id, collected=outcome.kind == "collected")
+            return
         if outcome.kind == "imported":
             message = f"バッチAPIジョブ {job_id} は保存済みです"
         elif outcome.kind == "collected":
@@ -688,22 +849,36 @@ class ProviderBatchJobWidget(QWidget):
         self.select_job(job_id)
         self.labelStatus.setText(message)
         if outcome.kind == "collected":
-            self.open_results_requested.emit()
-            window = self.window()
-            tab_widget = getattr(window, "tabWidgetMainMode", None)
-            tab_results = getattr(window, "tabResults", None)
-            if tab_widget is not None and tab_results is not None:
-                tab_widget.setCurrentWidget(tab_results)
-            elif hasattr(window, "_switch_top_nav"):
-                window._switch_top_nav("tabResults")
-            results_tab = getattr(window, "results_tab", None) or tab_results
-            refresh_fn = getattr(results_tab, "refresh", None)
-            if callable(refresh_fn):
-                refresh_fn()
+            self._open_results_tab()
+
+    def _open_results_tab(self) -> None:
+        """取込完了後に Results タブへ遷移し再読込する (#1560)。"""
+        self.open_results_requested.emit()
+        window = self.window()
+        tab_widget = getattr(window, "tabWidgetMainMode", None)
+        tab_results = getattr(window, "tabResults", None)
+        if tab_widget is not None and tab_results is not None:
+            tab_widget.setCurrentWidget(tab_results)
+        elif hasattr(window, "_switch_top_nav"):
+            window._switch_top_nav("tabResults")
+        results_tab = getattr(window, "results_tab", None) or tab_results
+        refresh_fn = getattr(results_tab, "refresh", None)
+        if callable(refresh_fn):
+            refresh_fn()
 
     @Slot(int, object)
     def _on_collect_failed(self, job_id: int, error: Exception) -> None:
         """結果回収失敗: 業務エラーは WARNING、想定外は _handle_action_error (#1158)。"""
+        if self._bulk_owns(job_id):
+            # 一括中はモーダルを出さず、終了時に失敗一覧として 1 回だけ示す (#1735)
+            if isinstance(error, ProviderBatchError):
+                logger.warning(f"バッチAPI status check failed (job {job_id}): {error}")
+            else:
+                logger.opt(exception=error).error(f"バッチAPI refresh failed (job {job_id}): {error}")
+            self._record_bulk_failure(
+                job_id, str(error), unexpected=not isinstance(error, ProviderBatchError)
+            )
+            return
         if isinstance(error, ProviderBatchError):
             # #1150: 想定内の業務エラーでも事後診断できるよう WARNING で記録する
             # (従来はダイアログ + labelStatus のみでログ痕跡ゼロだった)。
