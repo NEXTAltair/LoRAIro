@@ -431,6 +431,8 @@ completed   → imported, unrecoverable
 failed, canceled, expired, imported, unrecoverable  → terminal (遷移不可)
 ```
 
+`imported` と `unrecoverable` は provider 側では `completed` のままである。状態確認 (`refresh`) で provider が `completed` を返しても、status は LoRAIro 側の終端 status のまま保ち、`provider_status` などの provider 由来の項目だけを更新する。
+
 ### 項目単位の扱い
 
 - **succeeded**: `batch import` によってアノテーション保存経路へ保存される。

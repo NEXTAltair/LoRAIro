@@ -362,6 +362,9 @@ _COMMON_STATUSES = {
 }
 # #1739: 結果ファイル削除済み (保存期限切れ) で回収不能になったジョブの終端 status。
 UNRECOVERABLE_BATCH_STATUS = "unrecoverable"
+# provider 側は completed のままでも、LoRAIro 側では completed の先へ進んだ終端 status。
+# 状態確認で provider が completed を返しても completed へ戻さない (#1739 unrecoverable / #1743 imported)。
+_LORAIRO_TERMINAL_AFTER_COMPLETED: frozenset[str] = frozenset({"imported", UNRECOVERABLE_BATCH_STATUS})
 # ADR 0038 共通 status 語彙の公開ビュー (DB 整合点検 ADR 0099 が参照する)。
 COMMON_BATCH_STATUSES: frozenset[str] = frozenset(_COMMON_STATUSES)
 
@@ -866,10 +869,11 @@ class ProviderBatchJobService:
         next_status = self.normalize_status(
             job.provider, provider_status.status or provider_status.provider_status
         )
-        if job.status == UNRECOVERABLE_BATCH_STATUS and next_status == "completed":
-            # #1739: provider 側は completed のままだが結果は回収できない。completed へ戻すと
-            # 一括取込の対象へ復帰してしまうため、LoRAIro 側の終端 status を保つ。
-            next_status = UNRECOVERABLE_BATCH_STATUS
+        if job.status in _LORAIRO_TERMINAL_AFTER_COMPLETED and next_status == "completed":
+            # #1739 / #1743: provider 側は completed のままだが、LoRAIro 側では取込済み
+            # (imported) または回収不能 (unrecoverable) へ進んでいる。completed へ戻すと遷移
+            # エラーや一括取込の対象への復帰になるため、LoRAIro 側の終端 status を保つ。
+            next_status = job.status
         self.validate_transition(job.status, next_status)
 
         updates: dict[str, Any] = {
