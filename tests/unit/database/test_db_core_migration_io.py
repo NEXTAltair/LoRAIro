@@ -1,4 +1,4 @@
-"""マイグレーションスクリプトの読み取り失敗を I/O エラーとして報告するテスト (Issue #1716, #1732, #1742)。
+"""マイグレーションスクリプトの読み取り失敗を I/O エラーとして報告するテスト (Issue #1716, #1732, #1742, #1749)。
 
 alembic の `ScriptDirectory._load_revisions` は `Path.walk` (内部は `os.walk`) で versions
 ディレクトリを走査し、`os.scandir` の OSError を黙って無視する。読み取りが I/O エラーに
@@ -12,17 +12,19 @@ from typing import Any
 
 import pytest
 from alembic.util.exc import CommandError
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import Engine, create_engine, inspect, text
 
 from lorairo.cli._errors import ErrorCode, classify_exception
 from lorairo.database import db_core
 from lorairo.database.db_core import (
     MigrationScriptsUnreadableError,
     _prepare_project_database,
+    _read_migration_heads,
     _stamp_alembic_head,
     _upgrade_alembic_head,
     create_project_session_factory,
 )
+from lorairo.database.schema import Base
 
 _VERSIONS_DIR = Path(db_core.__file__).resolve().parent / "migrations" / "versions"
 
@@ -235,3 +237,49 @@ def test_upgrade_does_not_succeed_silently_on_empty_version_table_when_walk_fail
 
     with pytest.raises(MigrationScriptsUnreadableError):
         _upgrade_alembic_head(db_path)
+
+
+def test_database_is_stamped_on_reopen_after_stamp_failed_during_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """新規作成の stamp が失敗しても、読めるようになってから開き直せば head が記録される (Issue #1749)。"""
+    db_path = tmp_path / "image_database.db"
+    original_scandir = os.scandir
+
+    def failing_scandir(path: str | os.PathLike[str] = ".") -> Iterator[os.DirEntry[str]]:
+        if Path(path).resolve() == _VERSIONS_DIR:
+            raise OSError(12, "Cannot allocate memory")
+        return original_scandir(path)
+
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(os, "scandir", failing_scandir)
+        with pytest.raises(MigrationScriptsUnreadableError):
+            _prepare_project_database(db_path)
+
+    _prepare_project_database(db_path).dispose()
+
+    assert set(_stamped_revisions(db_path)) == _read_migration_heads(db_path)
+    # schema と model_types も揃っていて、read-only でも開ける
+    create_project_session_factory(db_path, read_only=True)
+
+
+def test_database_is_completed_on_reopen_after_schema_creation_was_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """テーブル作成の途中で失敗した新規 DB も、開き直せば migration の管理下で揃う (Issue #1749)。"""
+    db_path = tmp_path / "image_database.db"
+    original_create_all = Base.metadata.create_all
+
+    def create_all_interrupted(bind: Engine) -> None:
+        original_create_all(bind, tables=Base.metadata.sorted_tables[:3])
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(Base.metadata, "create_all", create_all_interrupted)
+        with pytest.raises(OSError, match="No space left"):
+            _prepare_project_database(db_path)
+
+    _prepare_project_database(db_path).dispose()
+
+    assert set(_stamped_revisions(db_path)) == _read_migration_heads(db_path)
+    create_project_session_factory(db_path, read_only=True)
