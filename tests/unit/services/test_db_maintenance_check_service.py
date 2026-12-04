@@ -369,3 +369,33 @@ def test_provider_scope_raises_on_auth_error_or_total_failure(database, tmp_path
     )
     with pytest.raises(ConnectionError):
         net_service.check(["provider"])
+
+
+def test_unrecoverable_job_is_known_settled_and_matches_remote_completed(database, tmp_path):
+    """#1739: 回収不能 (unrecoverable) は既知の終端 status で、provider 側 completed と整合する。"""
+    with database() as session:
+        session.add_all([_job(1, "unrecoverable", succeeded_count=2, failed_count=0)])
+        session.flush()
+        session.add_all([_item(1, 1, None)])  # 回収不能 job の画像参照喪失は結果反映に影響しない
+        session.commit()
+
+    def fake_fetcher(_job):
+        return ProviderBatchStatus(
+            provider_job_id="batch_1",
+            provider_status="completed",
+            succeeded_count=2,
+            failed_count=0,
+        )
+
+    service = DbMaintenanceCheckService(
+        ImageRepository(database),
+        ProviderBatchRepository(database),
+        path_resolver=lambda stored: tmp_path / stored,
+        now=lambda: NOW,
+        remote_status_fetcher=fake_fetcher,
+    )
+    findings = _by_check(service.check(["batch", "provider"]))
+
+    assert findings["batch_unknown_status"].ids == []
+    assert findings["batch_unlinked_items"].ids == []
+    assert findings["provider_status_mismatch"].ids == []

@@ -261,6 +261,7 @@ def test_list_failure_shows_error_banner_and_keeps_cards(widget, dependencies):
         ({"status": "failed"}, "failed"),
         ({"status": "canceled"}, "canceled"),
         ({"status": "expired"}, "expired"),
+        ({"status": "unrecoverable", "provider_status": "completed"}, "unrecoverable"),
     ],
 )
 def test_derive_view_state(job_kwargs, expected):
@@ -301,7 +302,7 @@ def test_collectable_card_has_collect_button_only(widget, dependencies):
 
 @pytest.mark.unit
 @pytest.mark.gui
-@pytest.mark.parametrize("status", ["imported", "failed", "canceled", "expired"])
+@pytest.mark.parametrize("status", ["imported", "failed", "canceled", "expired", "unrecoverable"])
 def test_terminal_cards_have_no_action_buttons(widget, dependencies, status):
     """terminal カード (取込済み/失敗/キャンセル/期限切れ) はアクションを持たない。"""
     workflow, repository = dependencies
@@ -407,6 +408,78 @@ def test_check_status_result_file_gone_is_handled_not_crash(widget, dependencies
     assert "削除済み" in widget.labelStatus.text()
     assert "回収できません" in widget.labelStatus.text()
     assert any("status check failed (job 42)" in m and "削除済み" in m for m in messages)
+
+
+@pytest.mark.unit
+@pytest.mark.gui
+def test_check_status_result_file_gone_redraws_card_as_unrecoverable(widget, dependencies, qtbot):
+    """#1739: 結果ファイル削除済みで失敗したら台帳を再描画し、カードを回収不能表示にする。"""
+    from lorairo.services.provider_batch_service import ProviderBatchError
+
+    workflow, repository = dependencies
+    repository.list_provider_batch_jobs.return_value = [
+        _job(status="completed", provider_status="completed")
+    ]
+    workflow.refresh.return_value = _job(status="completed", provider_status="completed")
+
+    def _fail_and_mark(job_id):
+        # service が回収不能へ移した後の DB 状態を再現する
+        repository.list_provider_batch_jobs.return_value = [
+            _job(status="unrecoverable", provider_status="completed")
+        ]
+        raise ProviderBatchError(
+            "結果ファイルは provider 側で削除済みです", details={"reason": "result_file_missing"}
+        )
+
+    workflow.fetch_results.side_effect = _fail_and_mark
+    widget.set_dependencies(workflow, repository)
+    assert _card(widget).view_state == "collectable"
+
+    _capture_warnings(lambda: _wait_collect(widget, qtbot))
+
+    card = _card(widget)
+    assert card.view_state == "unrecoverable"
+    assert "削除済み" in widget.labelStatus.text()
+
+
+@pytest.mark.unit
+@pytest.mark.gui
+def test_unrecoverable_card_shows_unrecoverable_label(widget, dependencies):
+    """#1739: 回収不能ジョブのカードは「回収不能」と分かる表示を持つ。"""
+    workflow, repository = dependencies
+    repository.list_provider_batch_jobs.return_value = [
+        _job(status="unrecoverable", provider_status="completed")
+    ]
+    widget.set_dependencies(workflow, repository)
+
+    card = _card(widget)
+    labels = [w.text() for w in card.findChildren(QLabel)]
+    assert any("回収不能" in text for text in labels)
+    note = card.findChild(QLabel, "labelCardNote")
+    assert note is not None
+    assert "削除済み" in note.text()
+
+
+@pytest.mark.unit
+@pytest.mark.gui
+def test_unrecoverable_jobs_are_excluded_from_badge_and_bulk_import(widget, dependencies, monkeypatch):
+    """#1739: 回収不能ジョブは未取込バッジと「完了分を一括取込」の対象から外れる。"""
+    workflow, repository = dependencies
+    repository.list_provider_batch_jobs.return_value = [
+        _job(id=30, status="completed", imported_at=None),
+        _job(id=31, status="unrecoverable", provider_status="completed", imported_at=None),
+    ]
+    widget.set_dependencies(workflow, repository)
+
+    badge = widget.findChild(QLabel, "labelUncollectedBatchBadge")
+    assert badge is not None
+    assert badge.text() == "未取込の完了ジョブ: 1件"
+
+    imported: list[int] = []
+    monkeypatch.setattr(widget, "import_job_results", imported.append)
+    widget.pushButtonImportAllCompleted.click()
+
+    assert imported == [30]
 
 
 @pytest.mark.unit

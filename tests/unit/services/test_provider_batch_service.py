@@ -10,6 +10,8 @@ import pytest
 
 from lorairo.database.repository.provider_batch import ProviderBatchRepository
 from lorairo.services.provider_batch_service import (
+    COMMON_BATCH_STATUSES,
+    UNRECOVERABLE_BATCH_STATUS,
     BatchJobHandle,
     BatchSubmitItem,
     BatchSubmitMetadata,
@@ -722,6 +724,66 @@ class TestBatchJobErrorConversion:
         assert details["affected_image_ids"] == [1, 2]
         assert exc.value.hint is not None
         assert "submit --image-ids" in exc.value.hint
+
+    def test_result_file_missing_moves_completed_job_to_unrecoverable(
+        self, test_provider_batch_repository: ProviderBatchRepository
+    ) -> None:
+        """#1739: 結果ファイル削除済みの completed ジョブは unrecoverable (終端) へ移る。"""
+        error = BatchJobError(
+            code="result_file_download_failed",
+            message="Error code: 404 - No such File object: file-abc",
+        )
+        adapter = _FetchRaisingAdapter(error)
+        service = ProviderBatchJobService(test_provider_batch_repository, {"openai": adapter})
+        job_id = service.submit_batch(make_submit_request())
+        test_provider_batch_repository.update_provider_batch_job(job_id, {"status": "completed"})
+
+        with pytest.raises(ProviderBatchError, match="削除済み"):
+            service.fetch_results(job_id, Path("/tmp/batch_results"))
+
+        job = test_provider_batch_repository.get_provider_batch_job(job_id)
+        assert job is not None
+        assert job.status == UNRECOVERABLE_BATCH_STATUS
+        assert UNRECOVERABLE_BATCH_STATUS in COMMON_BATCH_STATUSES
+
+    def test_transient_fetch_error_keeps_completed_status(
+        self, test_provider_batch_repository: ProviderBatchRepository
+    ) -> None:
+        """#1739: 一過性の取得失敗では completed のまま残し、再試行できるようにする。"""
+        error = BatchJobError(code="download_failed", message="transient network error")
+        adapter = _FetchRaisingAdapter(error)
+        service = ProviderBatchJobService(test_provider_batch_repository, {"openai": adapter})
+        job_id = service.submit_batch(make_submit_request())
+        test_provider_batch_repository.update_provider_batch_job(job_id, {"status": "completed"})
+
+        with pytest.raises(ProviderBatchError):
+            service.fetch_results(job_id, Path("/tmp/batch_results"))
+
+        job = test_provider_batch_repository.get_provider_batch_job(job_id)
+        assert job is not None
+        assert job.status == "completed"
+
+    def test_refresh_keeps_unrecoverable_when_provider_reports_completed(
+        self, test_provider_batch_repository: ProviderBatchRepository
+    ) -> None:
+        """#1739: provider 側が completed を返しても回収不能ジョブを completed に戻さない。"""
+        adapter = FakeProviderBatchAdapter()
+        service = ProviderBatchJobService(test_provider_batch_repository, {"openai": adapter})
+        job_id = service.submit_batch(make_submit_request())
+        test_provider_batch_repository.update_provider_batch_job(
+            job_id, {"status": UNRECOVERABLE_BATCH_STATUS}
+        )
+
+        job = service.refresh(job_id)
+
+        assert job.status == UNRECOVERABLE_BATCH_STATUS
+        assert job.provider_status == "completed"
+
+    def test_unrecoverable_is_terminal(self) -> None:
+        """#1739: unrecoverable からはどの status へも遷移しない。"""
+        ProviderBatchJobService.validate_transition("completed", UNRECOVERABLE_BATCH_STATUS)
+        with pytest.raises(ProviderBatchError):
+            ProviderBatchJobService.validate_transition(UNRECOVERABLE_BATCH_STATUS, "completed")
 
     def test_other_batch_job_error_converts_with_generic_message(
         self, test_provider_batch_repository: ProviderBatchRepository

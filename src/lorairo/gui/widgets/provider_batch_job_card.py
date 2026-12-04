@@ -8,7 +8,7 @@ Issue #1103: Jobs タブの Provider Batch セクションをフラットテー�
 - 通過済み = ink 塗り ● + 実線
 - 現在地 = accent ● + ring + 状態 pill
 - 未到達 = 破線 ○ + 破線
-- 色は accent 1色 + 失敗のみ err (expired は warn、canceled は faint)
+- 色は accent 1色 + 失敗のみ err (expired は warn、canceled は faint、回収不能は err)
 
 進捗は終了/未了の 2 値のみ (2026-07-03 ユーザ確定)。per-request の件数進捗
 (「完了 6/9」等) は provider が提供しないため描画しない。
@@ -36,7 +36,9 @@ from lorairo.gui import theme
 from lorairo.gui.widgets.ds_button import DsButton
 
 # 内部 status → カード表示状態
-CardViewState = Literal["active", "collectable", "imported", "failed", "canceled", "expired"]
+CardViewState = Literal[
+    "active", "collectable", "imported", "failed", "canceled", "expired", "unrecoverable"
+]
 
 _ACTIVE_STATUSES = {"submitted", "validating", "running", "canceling"}
 _CANCELABLE_STATUSES = {"submitted", "validating", "running", "canceling"}
@@ -74,6 +76,9 @@ def derive_view_state(job: Any) -> CardViewState:
         return "canceled"
     if status == "expired":
         return "expired"
+    if status == "unrecoverable":
+        # #1739: provider 側は completed だが結果ファイルが削除済みで回収できない
+        return "unrecoverable"
     return "active"
 
 
@@ -459,6 +464,22 @@ class ProviderBatchJobCard(QFrame):
                 "line_in": "solid",
             }
             return [submit_spec, provider_spec, fetch_spec, import_spec]
+        if self._view_state == "unrecoverable":
+            provider_spec = {
+                "node": "done",
+                "value": "✓ completed",
+                "chip": None,
+                "sub": _format_dt(getattr(job, "completed_at", None)),
+                "line_in": "solid",
+            }
+            fetch_spec = {
+                "node": "cur_bad",
+                "value": "✕ 回収不能",
+                "chip": "err",
+                "sub": "結果ファイル削除済",
+                "line_in": "solid",
+            }
+            return [submit_spec, provider_spec, fetch_spec, {**wait_import, **unreached}]
         if self._view_state == "failed":
             provider_spec = {
                 "node": "cur_bad",
@@ -553,6 +574,8 @@ class ProviderBatchJobCard(QFrame):
             return "provider が受理後に拒否 — 再送は Annotate から", True
         if self._view_state == "canceled":
             return "provider 側も取消済み — 回収する結果はありません", False
+        if self._view_state == "unrecoverable":
+            return "結果ファイルは provider 側で削除済み — 再送は Annotate から", True
         return "24時間超過でプロバイダーが打ち切り — 再送は Annotate から", False
 
     # -- 展開 (progressive disclosure) -----------------------------------------
@@ -692,4 +715,4 @@ class ProviderBatchJobCard(QFrame):
     # -- 内部ヘルパ --------------------------------------------------------------
 
     def _is_terminal(self) -> bool:
-        return self._view_state in {"imported", "failed", "canceled", "expired"}
+        return self._view_state in {"imported", "failed", "canceled", "expired", "unrecoverable"}

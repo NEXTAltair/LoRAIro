@@ -20,6 +20,7 @@ from lorairo.public_api.exceptions import (
 )
 from lorairo.services.provider_batch_service import (
     COMMON_BATCH_STATUSES,
+    UNRECOVERABLE_BATCH_STATUS,
     ProviderBatchError,
     ProviderBatchJobNotFoundError,
     ProviderBatchJobService,
@@ -43,9 +44,15 @@ MAX_PROVIDER_CHECK_JOBS = 500
 _ACTIVE_BATCH_STATUSES = frozenset({"submitted", "validating", "running", "canceling"})
 _IN_PROGRESS_DB_STATUSES = _ACTIVE_BATCH_STATUSES | frozenset({"in_progress", "finalizing", "cancelling"})
 _TERMINAL_PROVIDER_STATUSES = frozenset({"completed", "failed", "canceled", "expired"})
-_TERMINAL_DB_STATUSES = frozenset({"completed", "failed", "canceled", "expired", "imported"})
+_TERMINAL_DB_STATUSES = frozenset(
+    {"completed", "failed", "canceled", "expired", "imported", UNRECOVERABLE_BATCH_STATUS}
+)
+# provider 側では completed のまま残る LoRAIro 側の終端 status (#1739: 回収不能も含む)。
+_REMOTE_COMPLETED_DB_STATUSES = frozenset({"imported", UNRECOVERABLE_BATCH_STATUS})
 # item の画像参照が失われても結果反映に影響しない job status。
-_SETTLED_BATCH_STATUSES = frozenset({"imported", "failed", "canceled", "expired"})
+_SETTLED_BATCH_STATUSES = frozenset(
+    {"imported", "failed", "canceled", "expired", UNRECOVERABLE_BATCH_STATUS}
+)
 
 
 @dataclass(frozen=True)
@@ -280,7 +287,7 @@ def _has_provider_status_mismatch(
     if db_status in _IN_PROGRESS_DB_STATUSES:
         return normalized_remote in _TERMINAL_PROVIDER_STATUSES
     if db_status in _TERMINAL_DB_STATUSES:
-        expected_remote = "completed" if db_status == "imported" else db_status
+        expected_remote = "completed" if db_status in _REMOTE_COMPLETED_DB_STATUSES else db_status
         return normalized_remote != expected_remote
     return normalized_remote != db_status
 
