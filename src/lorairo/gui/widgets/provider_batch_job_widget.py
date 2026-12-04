@@ -98,6 +98,8 @@ class _BulkCollectRun:
         succeeded: 結果を取り込んだ (collected) ジョブ数。
         unchanged: 状態確認のみ・保存済み・単発操作と重複などで取込が無かったジョブ数。
         failures: 失敗したジョブの (job_id, 理由, 想定外例外か)。
+        incomplete: 取込は実行したがスキップ・エラーが残ったジョブの (job_id, 件数の要約)。
+            成功に数えるが、回収が必要なことを終了時の一覧で示す。
         aborted: shutdown で打ち切られた。終了時に UI へ反映しない。
     """
 
@@ -108,6 +110,7 @@ class _BulkCollectRun:
     succeeded: int = 0
     unchanged: int = 0
     failures: list[tuple[int, str, bool]] = field(default_factory=list)
+    incomplete: list[tuple[int, str]] = field(default_factory=list)
     aborted: bool = False
 
     @property
@@ -683,6 +686,14 @@ class ProviderBatchJobWidget(QWidget):
             f"一括{bulk.label}中… {bulk.done}/{bulk.total} 件完了 (失敗 {len(bulk.failures)} 件)"
         )
 
+    @staticmethod
+    def _capped_lines(lines: list[str]) -> str:
+        shown = lines[:_BULK_FAILURE_DIALOG_MAX_LINES]
+        rest = len(lines) - len(shown)
+        if rest > 0:
+            shown = [*shown, f"…ほか {rest} 件 (詳細はログを参照)"]
+        return "\n".join(shown)
+
     def _bulk_owns(self, job_id: int) -> bool:
         return self._bulk_run is not None and job_id in self._bulk_run.in_flight
 
@@ -696,6 +707,21 @@ class ProviderBatchJobWidget(QWidget):
         else:
             bulk.unchanged += 1
         self._pump_bulk_queue()
+
+    @staticmethod
+    def _import_incomplete(result: Any) -> bool:
+        return bool(int(getattr(result, "skipped_count", 0)) or int(getattr(result, "error_count", 0)))
+
+    def _record_bulk_incomplete(self, job_id: int, result: Any) -> None:
+        """スキップ・エラーが残った取込を終了時の一覧用に記録する (#1735 Codex P2)。"""
+        if self._bulk_run is None:
+            return
+        summary = (
+            f"保存 {int(getattr(result, 'imported_count', 0))}/{int(getattr(result, 'total_count', 0))} 件, "
+            f"スキップ {int(getattr(result, 'skipped_count', 0))} 件, "
+            f"エラー {int(getattr(result, 'error_count', 0))} 件"
+        )
+        self._bulk_run.incomplete.append((job_id, summary))
 
     def _record_bulk_failure(self, job_id: int, reason: str, *, unexpected: bool) -> None:
         bulk = self._bulk_run
@@ -713,7 +739,8 @@ class ProviderBatchJobWidget(QWidget):
         self._bulk_run = None
         logger.info(
             f"バッチAPI 一括{bulk.label}{'中断' if bulk.aborted else '完了'}: 対象 {bulk.total} 件, "
-            f"成功 {bulk.succeeded}, 失敗 {len(bulk.failures)}, 変化なし {bulk.unchanged}"
+            f"成功 {bulk.succeeded} (うちスキップ・エラーあり {len(bulk.incomplete)}), "
+            f"失敗 {len(bulk.failures)}, 変化なし {bulk.unchanged}"
         )
         if bulk.aborted:
             return
@@ -725,17 +752,23 @@ class ProviderBatchJobWidget(QWidget):
         )
         if bulk.succeeded:
             self._open_results_tab()
-        if bulk.failures:
+        if bulk.failures or bulk.incomplete:
             self._show_bulk_failures(bulk)
 
     def _show_bulk_failures(self, bulk: _BulkCollectRun) -> None:
-        """失敗したジョブ ID と理由を 1 つのダイアログで一覧表示する (#1735)。"""
-        shown = bulk.failures[:_BULK_FAILURE_DIALOG_MAX_LINES]
-        lines = [f"job {job_id}: {reason}" for job_id, reason, _unexpected in shown]
-        rest = len(bulk.failures) - len(shown)
-        if rest > 0:
-            lines.append(f"…ほか {rest} 件 (詳細はログを参照)")
-        message = f"一括{bulk.label}で {len(bulk.failures)} 件が失敗しました:\n" + "\n".join(lines)
+        """失敗・不完全な取込のジョブ ID と理由を 1 つのダイアログで一覧表示する (#1735)。"""
+        sections: list[str] = []
+        if bulk.failures:
+            lines = [f"job {job_id}: {reason}" for job_id, reason, _unexpected in bulk.failures]
+            sections.append(
+                f"一括{bulk.label}で {len(bulk.failures)} 件が失敗しました:\n" + self._capped_lines(lines)
+            )
+        if bulk.incomplete:
+            lines = [f"job {job_id}: {summary}" for job_id, summary in bulk.incomplete]
+            sections.append(
+                f"{len(bulk.incomplete)} 件はスキップ・エラーが残っています:\n" + self._capped_lines(lines)
+            )
+        message = "\n\n".join(sections)
         if any(unexpected for _job_id, _reason, unexpected in bulk.failures):
             show_critical(self, "バッチAPI", message)
         else:
@@ -837,6 +870,8 @@ class ProviderBatchJobWidget(QWidget):
         """結果回収成功: 台帳を再描画しステータス文言を表示する (#1158, #1560)。"""
         if self._bulk_owns(job_id):
             # 一括中はジョブごとの再構築・タブ遷移をせず、終了時にまとめる (#1735)
+            if outcome.kind == "collected" and self._import_incomplete(outcome.import_result):
+                self._record_bulk_incomplete(job_id, outcome.import_result)
             self._record_bulk_result(job_id, collected=outcome.kind == "collected")
             return
         if outcome.kind == "imported":

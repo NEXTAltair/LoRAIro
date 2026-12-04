@@ -1328,3 +1328,33 @@ def test_shutdown_during_bulk_stops_queue_without_dialogs(widget, dependencies, 
 
     assert probe.started == limit
     warning.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.gui
+def test_bulk_summary_lists_partial_imports(widget, dependencies, qtbot, monkeypatch):
+    """#1735 Codex P2: スキップ・エラーが残った取込は成功に数えつつ、終了時の一覧に件数を示す。"""
+    warning = MagicMock()
+    monkeypatch.setattr(widget_module, "show_warning", warning)
+    workflow, repository = dependencies
+    job_ids = [600, 601]
+    repository.list_provider_batch_jobs.return_value = _completed_jobs(job_ids)
+    repository.get_provider_batch_job.side_effect = lambda job_id: _job(id=job_id, status="completed")
+    workflow.refresh.side_effect = lambda job_id: _job(id=job_id, status="completed")
+
+    def import_results(job_id: int, _fetch):
+        if job_id == 600:
+            return SimpleNamespace(imported_count=0, skipped_count=0, error_count=3, total_count=3)
+        return SimpleNamespace(imported_count=2, skipped_count=0, error_count=0, total_count=2)
+
+    workflow.import_results.side_effect = import_results
+    widget.set_dependencies(workflow, repository)
+
+    records = _capture_logs(lambda: (widget.import_all_completed_jobs(), _wait_bulk_done(widget, qtbot)))
+
+    warning.assert_called_once()
+    message = warning.call_args.args[2]
+    assert "job 600: 保存 0/3 件, スキップ 0 件, エラー 3 件" in message
+    assert "job 601" not in message
+    end = [m for level, m in records if level == "INFO" and "一括取込完了" in m]
+    assert end and "スキップ・エラーあり 1" in end[0]
