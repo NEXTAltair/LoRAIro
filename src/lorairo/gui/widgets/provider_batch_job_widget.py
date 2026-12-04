@@ -557,6 +557,8 @@ class ProviderBatchJobWidget(QWidget):
             return f"バッチAPIジョブ {job_id} は期限切れです ({provider_status})"
         if status == "canceled":
             return f"バッチAPIジョブ {job_id} はキャンセル済みです ({provider_status})"
+        if status == "unrecoverable":
+            return f"バッチAPIジョブ {job_id} は結果ファイル削除済みのため回収できません"
         return f"バッチAPIジョブ {job_id} の状態を確認しました ({provider_status})"
 
     @staticmethod
@@ -918,6 +920,8 @@ class ProviderBatchJobWidget(QWidget):
             # #1150: 想定内の業務エラーでも事後診断できるよう WARNING で記録する
             # (従来はダイアログ + labelStatus のみでログ痕跡ゼロだった)。
             logger.warning(f"バッチAPI status check failed (job {job_id}): {error}")
+            # #1739: 失敗で状態が変わる (結果ファイル削除済み → 回収不能) ため台帳を再描画する
+            self.refresh_jobs(update_label=False)
             show_warning(self, "バッチAPI", str(error))
             self.labelStatus.setText(str(error))
         else:

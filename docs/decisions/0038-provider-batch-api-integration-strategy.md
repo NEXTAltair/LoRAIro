@@ -240,7 +240,7 @@ LoRAIro は `BatchFetchResult.items` を走査して `custom_id = img-{image_id}
 
 また、LoRAIro 内部ではプロバイダの生レスポンスを UI や DB に直接流さず、`BatchStatusResult` へ正規化する。
 
-共通ステータスは以下の 10 種類とする。
+共通ステータスは以下の 11 種類とする。
 
 - `draft`
 - `submitted`
@@ -252,6 +252,7 @@ LoRAIro は `BatchFetchResult.items` を走査して `custom_id = img-{image_id}
 - `canceled`
 - `expired`
 - `imported`
+- `unrecoverable`(provider 側は `completed` だが結果ファイルが削除済みで回収できない LoRAIro 側の終端状態。`completed` からのみ遷移し、provider の status へは対応させない)
 
 プロバイダ固有のステータスは生 JSON と `provider_status` に保持し、共通ステータスへの変換はライブラリおよびサービス層の境界で行う。
 

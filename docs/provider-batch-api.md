@@ -417,6 +417,7 @@ LoRAIro はプロバイダー固有のステータスを共通ステータスへ
 | `canceled` | キャンセル済み | 未処理項目は必要に応じて新しいジョブで再実行する |
 | `expired` | 24 時間ウィンドウ等で期限切れ | 期限切れ項目を新しいジョブで再実行する |
 | `imported` | LoRAIro DB へ取り込み済み | 二重取り込みは不可 |
+| `unrecoverable` | provider 側は完了だが結果ファイルが削除済み(保存期限切れ)で回収できない | 対象画像を新しいジョブで再送する |
 
 ### 状態遷移
 
@@ -426,8 +427,8 @@ submitted   → validating, running, completed, failed, canceling, canceled, exp
 validating  → running, completed, failed, canceling, canceled, expired
 running     → completed, failed, canceling, canceled, expired
 canceling   → completed, canceled, failed
-completed   → imported
-failed, canceled, expired, imported  → terminal (遷移不可)
+completed   → imported, unrecoverable
+failed, canceled, expired, imported, unrecoverable  → terminal (遷移不可)
 ```
 
 ### 項目単位の扱い

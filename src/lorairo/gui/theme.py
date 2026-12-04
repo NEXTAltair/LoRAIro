@@ -362,6 +362,7 @@ _JOB_STATUS_COLORS: dict[str, str] = {
     "canceled": INK_MUTED,
     "cancelled": INK_MUTED,
     "expired": INK_MUTED,
+    "unrecoverable": ERR,
 }
 
 

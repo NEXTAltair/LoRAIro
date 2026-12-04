@@ -357,7 +357,11 @@ _COMMON_STATUSES = {
     "canceled",
     "expired",
     "imported",
+    # #1739: provider 側では completed だが結果ファイルが削除済みで回収できない終端 status。
+    "unrecoverable",
 }
+# #1739: 結果ファイル削除済み (保存期限切れ) で回収不能になったジョブの終端 status。
+UNRECOVERABLE_BATCH_STATUS = "unrecoverable"
 # ADR 0038 共通 status 語彙の公開ビュー (DB 整合点検 ADR 0099 が参照する)。
 COMMON_BATCH_STATUSES: frozenset[str] = frozenset(_COMMON_STATUSES)
 
@@ -418,11 +422,12 @@ _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "validating": {"running", "completed", "failed", "canceling", "canceled", "expired"},
     "running": {"completed", "failed", "canceling", "canceled", "expired"},
     "canceling": {"completed", "canceled", "failed"},
-    "completed": {"imported"},
+    "completed": {"imported", UNRECOVERABLE_BATCH_STATUS},
     "failed": set(),
     "canceled": set(),
     "expired": set(),
     "imported": set(),
+    UNRECOVERABLE_BATCH_STATUS: set(),
 }
 
 
@@ -725,6 +730,7 @@ class ProviderBatchJobService:
                 )
         except ProviderBatchError as error:
             self._attach_affected_image_ids(error, job.id)
+            self._mark_unrecoverable_if_result_missing(error, job)
             raise
         return self._coerce_fetch_result(raw_result, job.provider_job_id or "")
 
@@ -748,6 +754,25 @@ class ProviderBatchJobService:
             }
         )
         error.details = {**details, "affected_image_ids": affected_image_ids}
+
+    def _mark_unrecoverable_if_result_missing(
+        self, error: ProviderBatchError, job: ProviderBatchJob
+    ) -> None:
+        """結果ファイル削除済みの completed ジョブを回収不能 (終端) へ移す (#1739)。
+
+        ``completed`` のまま残すと「完了分を一括取込」と未取込バッジの対象に残り続け、
+        取込のたびに同じ失敗を繰り返す。判定はメッセージ文字列ではなく、境界変換で付与した
+        ``details.reason == "result_file_missing"`` で行う。一過性の取得失敗は再試行できるよう
+        status を変えない。
+        """
+        details = error.details
+        if not isinstance(details, dict) or details.get("reason") != "result_file_missing":
+            return
+        if job.status != "completed":
+            return
+        self.validate_transition(job.status, UNRECOVERABLE_BATCH_STATUS)
+        self._repository.update_provider_batch_job(job.id, {"status": UNRECOVERABLE_BATCH_STATUS})
+        logger.debug(f"バッチAPIジョブ {job.id} は結果ファイル削除済みのため回収不能として記録しました")
 
     def _register_fetch_artifacts(
         self,
@@ -841,6 +866,10 @@ class ProviderBatchJobService:
         next_status = self.normalize_status(
             job.provider, provider_status.status or provider_status.provider_status
         )
+        if job.status == UNRECOVERABLE_BATCH_STATUS and next_status == "completed":
+            # #1739: provider 側は completed のままだが結果は回収できない。completed へ戻すと
+            # 一括取込の対象へ復帰してしまうため、LoRAIro 側の終端 status を保つ。
+            next_status = UNRECOVERABLE_BATCH_STATUS
         self.validate_transition(job.status, next_status)
 
         updates: dict[str, Any] = {

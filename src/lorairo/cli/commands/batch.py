@@ -288,6 +288,13 @@ def _print_job_status_hint(job: Any, project: str) -> None:
     # 完全に import 済み
     elif job_status == "imported":
         console.print("[green]Job is fully imported.[/green]")
+    # #1739: 結果ファイルが provider 側で削除済みで回収不能
+    elif job_status == "unrecoverable":
+        console.print(
+            "[red]Result files were deleted on the provider side. This job's results cannot be"
+            " collected.[/red]"
+        )
+        console.print("[green]Next:[/green] resubmit the affected images (batch submit --image-ids)")
 
 
 def _print_items_table(items: list[Any], job_id: int) -> None:
