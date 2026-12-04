@@ -75,7 +75,7 @@ class DocValidator:
                 missing_paths.append(f"Documentation file missing: {doc_file}")
                 continue
 
-            content = doc_file.read_text()
+            content = doc_file.read_text(encoding="utf-8")
 
             # Extract file paths (pattern: src/lorairo/...)
             path_pattern = r"`(src/lorairo/[^`]+\.py)`"
