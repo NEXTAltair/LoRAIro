@@ -1083,3 +1083,278 @@ def test_on_collect_succeeded_refreshes_results_tab(widget, dependencies, qtbot)
     _wait_collect(widget, qtbot, job_id=42)
 
     fake_results.refresh.assert_called_once_with()
+
+
+# === 一括操作の同時実行上限・まとめ表示 (Issue #1735) ===
+
+
+class _ConcurrencyProbeWorkflow:
+    """refresh を Event で保留し、同時に走っている回収 worker 数の最大値を記録する (#1735)。"""
+
+    def __init__(self, base: MagicMock) -> None:
+        self._base = base
+        self.release = threading.Event()
+        self._lock = threading.Lock()
+        self.active = 0
+        self.max_active = 0
+        self.started = 0
+
+    def refresh(self, job_id: int):
+        with self._lock:
+            self.active += 1
+            self.started += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            self.release.wait(5)
+            return self._base.refresh(job_id)
+        finally:
+            with self._lock:
+                self.active -= 1
+
+    def fetch_results(self, *args, **kwargs):
+        return self._base.fetch_results(*args, **kwargs)
+
+    def import_results(self, *args, **kwargs):
+        return self._base.import_results(*args, **kwargs)
+
+
+def _completed_jobs(job_ids: list[int]) -> list[SimpleNamespace]:
+    return [_job(id=job_id, status="completed", provider_status="completed") for job_id in job_ids]
+
+
+def _wait_bulk_done(widget, qtbot, timeout: int = 10000) -> None:
+    qtbot.waitUntil(
+        lambda: widget._bulk_run is None and not widget._collecting_job_ids,
+        timeout=timeout,
+    )
+
+
+def _capture_logs(func, level: str = "INFO") -> list[tuple[str, str]]:
+    """loguru の指定レベル以上を (level, message) で捕捉する。"""
+    from lorairo.utils.log import logger
+
+    records: list[tuple[str, str]] = []
+    sink_id = logger.add(
+        lambda m: records.append((m.record["level"].name, m.record["message"])), level=level
+    )
+    try:
+        func()
+    finally:
+        logger.remove(sink_id)
+    return records
+
+
+@pytest.mark.unit
+@pytest.mark.gui
+def test_bulk_import_limits_concurrent_collect_workers(widget, dependencies, qtbot, monkeypatch):
+    """#1735: 一括取込は回収 worker の同時実行数を上限で抑え、超過分は順番待ちにする。"""
+    monkeypatch.setattr(widget_module, "show_warning", MagicMock())
+    monkeypatch.setattr(widget_module, "show_critical", MagicMock())
+    workflow, repository = dependencies
+    job_ids = list(range(100, 106))
+    repository.list_provider_batch_jobs.return_value = _completed_jobs(job_ids)
+    repository.get_provider_batch_job.side_effect = lambda job_id: _job(id=job_id, status="completed")
+    workflow.refresh.side_effect = lambda job_id: _job(id=job_id, status="completed")
+    probe = _ConcurrencyProbeWorkflow(workflow)
+    widget.set_dependencies(probe, repository)
+    limit = widget_module._BULK_MAX_CONCURRENT_COLLECTS
+    assert 1 <= limit < len(job_ids)
+
+    try:
+        widget.pushButtonImportAllCompleted.click()
+        qtbot.waitUntil(lambda: probe.started == limit, timeout=5000)
+        # 上限ぶんだけ worker が走り、残りは待ち行列
+        assert len(widget._collect_runners) == limit
+        assert widget._bulk_run is not None
+        assert len(widget._bulk_run.pending) == len(job_ids) - limit
+    finally:
+        probe.release.set()
+
+    _wait_bulk_done(widget, qtbot)
+    assert probe.started == len(job_ids)
+    assert probe.max_active <= limit
+    assert workflow.import_results.call_count == len(job_ids)
+
+
+@pytest.mark.unit
+@pytest.mark.gui
+def test_bulk_import_rebuilds_cards_and_results_tab_once(widget, dependencies, qtbot, monkeypatch):
+    """#1735: 一括中はカード再構築・結果タブ再読込をジョブごとに行わず、終了時に 1 回だけ行う。"""
+    monkeypatch.setattr(widget_module, "show_warning", MagicMock())
+    workflow, repository = dependencies
+    job_ids = [200, 201, 202, 203]
+    repository.list_provider_batch_jobs.return_value = _completed_jobs(job_ids)
+    repository.get_provider_batch_job.side_effect = lambda job_id: _job(id=job_id, status="completed")
+    workflow.refresh.side_effect = lambda job_id: _job(id=job_id, status="completed")
+    widget.set_dependencies(workflow, repository)
+    fake_results = MagicMock()
+    fake_window = SimpleNamespace(
+        tabWidgetMainMode=MagicMock(), tabResults=fake_results, results_tab=fake_results
+    )
+    widget.window = lambda: fake_window  # type: ignore[method-assign]
+    rebuilds: list[int] = []
+    original_rebuild = widget._rebuild_cards
+    monkeypatch.setattr(
+        widget, "_rebuild_cards", lambda jobs: (rebuilds.append(len(jobs)), original_rebuild(jobs))
+    )
+    opened: list[bool] = []
+    widget.open_results_requested.connect(lambda: opened.append(True))
+
+    widget.import_all_completed_jobs()
+    _wait_bulk_done(widget, qtbot)
+
+    assert workflow.import_results.call_count == len(job_ids)
+    assert len(rebuilds) == 1
+    fake_results.refresh.assert_called_once_with()
+    fake_window.tabWidgetMainMode.setCurrentWidget.assert_called_once_with(fake_results)
+    assert opened == [True]
+    assert f"{len(job_ids)}/{len(job_ids)}" in widget.labelStatus.text()
+
+
+@pytest.mark.unit
+@pytest.mark.gui
+def test_bulk_failures_show_single_dialog_listing_job_ids_and_reasons(
+    widget, dependencies, qtbot, monkeypatch
+):
+    """#1735: 一括で複数失敗してもモーダルは 1 回で、失敗ジョブ ID と理由を一覧で示す。"""
+    from lorairo.services.provider_batch_service import ProviderBatchError
+
+    warning = MagicMock()
+    critical = MagicMock()
+    monkeypatch.setattr(widget_module, "show_warning", warning)
+    monkeypatch.setattr(widget_module, "show_critical", critical)
+    workflow, repository = dependencies
+    job_ids = [300, 301, 302]
+    repository.list_provider_batch_jobs.return_value = _completed_jobs(job_ids)
+    repository.get_provider_batch_job.side_effect = lambda job_id: _job(id=job_id, status="completed")
+    workflow.refresh.side_effect = lambda job_id: _job(id=job_id, status="completed")
+
+    def failing_fetch(job_id: int):
+        if job_id == 301:
+            return SimpleNamespace(items=())
+        raise ProviderBatchError(f"結果ファイルは provider 側で削除済みです (job {job_id})")
+
+    workflow.fetch_results.side_effect = failing_fetch
+    widget.set_dependencies(workflow, repository)
+
+    widget.import_all_completed_jobs()
+    _wait_bulk_done(widget, qtbot)
+
+    assert warning.call_count + critical.call_count == 1
+    message = warning.call_args.args[2]
+    for job_id in (300, 302):
+        assert f"job {job_id}" in message
+        assert f"削除済みです (job {job_id})" in message
+    assert "301" not in message.split("\n", 1)[1]
+
+
+@pytest.mark.unit
+@pytest.mark.gui
+def test_bulk_logs_one_info_line_at_start_and_end(widget, dependencies, qtbot, monkeypatch):
+    """#1735: 一括の開始と終了を INFO に 1 行ずつ (対象件数・成功/失敗/変化なしの内訳) 出す。"""
+    from lorairo.services.provider_batch_service import ProviderBatchError
+
+    monkeypatch.setattr(widget_module, "show_warning", MagicMock())
+    workflow, repository = dependencies
+    repository.list_provider_batch_jobs.return_value = [
+        _job(id=400, status="submitted"),
+        _job(id=401, status="running"),
+        _job(id=402, status="running"),
+    ]
+
+    def refresh(job_id: int):
+        if job_id == 400:
+            return _job(id=400, status="completed", provider_status="completed")
+        if job_id == 401:
+            raise ProviderBatchError("adapter 未登録")
+        return _job(id=job_id, status="running", provider_status="in_progress")
+
+    workflow.refresh.side_effect = refresh
+    widget.set_dependencies(workflow, repository)
+
+    def run() -> None:
+        widget.refresh_all_active_jobs()
+        _wait_bulk_done(widget, qtbot)
+
+    records = _capture_logs(run)
+    info = [message for level, message in records if level == "INFO" and "一括" in message]
+    assert len(info) == 2
+    assert "対象 3 件" in info[0]
+    assert "成功 1" in info[1]
+    assert "失敗 1" in info[1]
+    assert "変化なし 1" in info[1]
+
+
+@pytest.mark.unit
+@pytest.mark.gui
+def test_single_job_failure_still_shows_dialog_immediately(widget, dependencies, qtbot, monkeypatch):
+    """#1735: 単発操作 (1 ジョブのボタン) の失敗は従来どおりその場でダイアログを出す。"""
+    from lorairo.services.provider_batch_service import ProviderBatchError
+
+    warning = MagicMock()
+    monkeypatch.setattr(widget_module, "show_warning", warning)
+    workflow, repository = dependencies
+    workflow.refresh.side_effect = ProviderBatchError("adapter 未登録")
+    widget.set_dependencies(workflow, repository)
+
+    _wait_collect(widget, qtbot)
+
+    warning.assert_called_once()
+    assert warning.call_args.args[2] == "adapter 未登録"
+
+
+@pytest.mark.unit
+@pytest.mark.gui
+def test_shutdown_during_bulk_stops_queue_without_dialogs(widget, dependencies, qtbot, monkeypatch):
+    """#1735: 一括中の shutdown は待ち行列を破棄し、残り結果でダイアログを出さない。"""
+    from lorairo.services.provider_batch_service import ProviderBatchError
+
+    warning = MagicMock()
+    monkeypatch.setattr(widget_module, "show_warning", warning)
+    workflow, repository = dependencies
+    job_ids = list(range(500, 505))
+    repository.list_provider_batch_jobs.return_value = _completed_jobs(job_ids)
+    repository.get_provider_batch_job.side_effect = lambda job_id: _job(id=job_id, status="completed")
+    workflow.refresh.side_effect = ProviderBatchError("adapter 未登録")
+    probe = _ConcurrencyProbeWorkflow(workflow)
+    widget.set_dependencies(probe, repository)
+    limit = widget_module._BULK_MAX_CONCURRENT_COLLECTS
+
+    widget.import_all_completed_jobs()
+    qtbot.waitUntil(lambda: probe.started == limit, timeout=5000)
+    probe.release.set()
+    widget.shutdown()
+    _wait_bulk_done(widget, qtbot)
+
+    assert probe.started == limit
+    warning.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.gui
+def test_bulk_summary_lists_partial_imports(widget, dependencies, qtbot, monkeypatch):
+    """#1735 Codex P2: スキップ・エラーが残った取込は成功に数えつつ、終了時の一覧に件数を示す。"""
+    warning = MagicMock()
+    monkeypatch.setattr(widget_module, "show_warning", warning)
+    workflow, repository = dependencies
+    job_ids = [600, 601]
+    repository.list_provider_batch_jobs.return_value = _completed_jobs(job_ids)
+    repository.get_provider_batch_job.side_effect = lambda job_id: _job(id=job_id, status="completed")
+    workflow.refresh.side_effect = lambda job_id: _job(id=job_id, status="completed")
+
+    def import_results(job_id: int, _fetch):
+        if job_id == 600:
+            return SimpleNamespace(imported_count=0, skipped_count=0, error_count=3, total_count=3)
+        return SimpleNamespace(imported_count=2, skipped_count=0, error_count=0, total_count=2)
+
+    workflow.import_results.side_effect = import_results
+    widget.set_dependencies(workflow, repository)
+
+    records = _capture_logs(lambda: (widget.import_all_completed_jobs(), _wait_bulk_done(widget, qtbot)))
+
+    warning.assert_called_once()
+    message = warning.call_args.args[2]
+    assert "job 600: 保存 0/3 件, スキップ 0 件, エラー 3 件" in message
+    assert "job 601" not in message
+    end = [m for level, m in records if level == "INFO" and "一括取込完了" in m]
+    assert end and "スキップ・エラーあり 1" in end[0]
