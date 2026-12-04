@@ -102,3 +102,26 @@ def test_カタログが無ければ失敗する(tmp_path: Path) -> None:
     result = validate_docs.DocValidator(tmp_path).validate_service_counts()
 
     assert not result.passed
+
+
+@pytest.mark.unit
+def test_既定の_encoding_が_cp932_でも_UTF8_の文書のパスを検査できる(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "docs").mkdir()
+    for relative in ("CLAUDE.md", "docs/services.md", "docs/integrations.md", "docs/testing.md"):
+        # "—" の UTF-8 バイト列は CP932 としてデコードできない
+        (tmp_path / relative).write_text("検査対象の文書 — 参照なし", encoding="utf-8")
+    original_read_text = Path.read_text
+
+    def read_text_on_japanese_windows(
+        self: Path, encoding: str | None = None, errors: str | None = None
+    ) -> str:
+        # 日本語 Windows (UTF-8 mode 無効) では encoding 未指定が CP932 になる
+        return original_read_text(self, encoding=encoding or "cp932", errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", read_text_on_japanese_windows)
+
+    result = validate_docs.DocValidator(tmp_path).validate_file_paths()
+
+    assert result.passed, f"{result.message}: {result.details}"
