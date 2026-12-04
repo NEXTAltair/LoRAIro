@@ -749,7 +749,8 @@ def _prepare_project_database(project_db_path: Path) -> Engine:
     """Create or migrate a project image DB before repositories use it.
 
     New DBs are still initialized from SQLAlchemy metadata for compatibility with
-    the existing project creation flow, then stamped to the current Alembic head.
+    the existing project creation flow, and are stamped to the current Alembic head
+    before the tables are created.
     Existing Alembic-managed DBs are upgraded before ``create_all`` can mask
     missing tables, which prevents stale production DBs from failing later during
     search result loading.
@@ -763,9 +764,11 @@ def _prepare_project_database(project_db_path: Path) -> Engine:
     _ensure_wal_journal_mode(engine)
 
     if not _user_table_names(engine):
+        # テーブルより先に stamp する。どこで中断しても、開き直したときは「テーブルが無い」(作り直す) か
+        # 「alembic_version がある」(upgrade の後に不足分を作る) になり、管理外の DB が残らない (Issue #1749)
+        _stamp_alembic_head(project_db_path)
         Base.metadata.create_all(engine)
         _ensure_model_types_seeded(engine)
-        _stamp_alembic_head(project_db_path)
         logger.info(f"Initialized new project DB schema and stamped Alembic head: {project_db_path}")
         return engine
 
