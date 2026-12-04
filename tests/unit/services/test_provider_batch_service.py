@@ -779,6 +779,22 @@ class TestBatchJobErrorConversion:
         assert job.status == UNRECOVERABLE_BATCH_STATUS
         assert job.provider_status == "completed"
 
+    def test_refresh_keeps_imported_when_provider_reports_completed(
+        self, test_provider_batch_repository: ProviderBatchRepository
+    ) -> None:
+        """#1743: 取込済みジョブを refresh しても例外にならず imported を保ち provider_status は更新する。"""
+        adapter = FakeProviderBatchAdapter()
+        service = ProviderBatchJobService(test_provider_batch_repository, {"openai": adapter})
+        job_id = service.submit_batch(make_submit_request())
+        test_provider_batch_repository.update_provider_batch_job(
+            job_id, {"status": "imported", "provider_status": "in_progress"}
+        )
+
+        job = service.refresh(job_id)
+
+        assert job.status == "imported"
+        assert job.provider_status == "completed"
+
     def test_unrecoverable_is_terminal(self) -> None:
         """#1739: unrecoverable からはどの status へも遷移しない。"""
         ProviderBatchJobService.validate_transition("completed", UNRECOVERABLE_BATCH_STATUS)
