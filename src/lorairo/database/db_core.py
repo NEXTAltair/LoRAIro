@@ -763,17 +763,42 @@ def _prepare_project_database(project_db_path: Path) -> Engine:
     return engine
 
 
-def _read_only_schema_reason(connection: Connection, path: Path) -> str | None:
-    """Return an actionable compatibility category without exposing schema internals."""
+def _read_migration_heads(project_db_path: Path) -> set[str]:
+    """migration graph の head revision を読む。
+
+    alembic は versions の走査の失敗を黙って無視して head を空にするため、そのまま比較すると
+    最新の DB も「更新が必要」になる。読めないことは I/O エラーとして送出する (Issue #1732)。
+
+    Raises:
+        MigrationScriptsUnreadableError: versions を読めない、または head が 1 つも得られない場合。
+    """
     from alembic.script import ScriptDirectory
 
+    _ensure_migration_scripts_readable()
+    heads = set(ScriptDirectory.from_config(_make_alembic_config(project_db_path)).get_heads())
+    if not heads:
+        # 失敗が続いていれば errno 付きで送出する。alembic の走査中だけ失敗して直後に回復した
+        # 場合も、空の head を「更新が必要」とは判定しない
+        _ensure_migration_scripts_readable()
+        raise MigrationScriptsUnreadableError(
+            f"マイグレーションスクリプトから head revision を読み取れません: {_MIGRATIONS_DIR / 'versions'}"
+        )
+    return heads
+
+
+def _read_only_schema_reason(connection: Connection, path: Path) -> str | None:
+    """Return an actionable compatibility category without exposing schema internals.
+
+    Raises:
+        MigrationScriptsUnreadableError: migration スクリプトを読み取れない場合。
+    """
     from .schema import Base, ModelType
 
     inspector = inspect(connection)
     tables = set(inspector.get_table_names())
     if "alembic_version" not in tables:
         return "untracked_schema"
-    heads = set(ScriptDirectory.from_config(_make_alembic_config(path)).get_heads())
+    heads = _read_migration_heads(path)
     current = set(connection.execute(text("SELECT version_num FROM alembic_version")).scalars())
     if current != heads:
         return "schema_upgrade_required"
