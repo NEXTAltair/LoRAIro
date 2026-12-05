@@ -615,7 +615,10 @@ class AnnotateTabWidget(QWidget, Ui_AnnotateTab):
 
     @Slot(list, list, bool)
     def _on_batch_tag_write_finished(self, image_ids: list[int], tags: list[str], success: bool) -> None:
-        """バッチタグ書き込み完了時に UI・キャッシュ・ステージングを更新する (#1544)。"""
+        """バッチタグ書き込み完了時に UI・キャッシュを更新する (#1544)。
+
+        タグ追加はステージングの内容に影響しないため、成功しても対象画像はステージングに残す (#1744)。
+        """
         tag_label = ", ".join(f"'{t}'" for t in tags)
         self._batch_tag_write_in_progress = False
         self._batch_tag_add_widget.set_busy(False)
@@ -623,10 +626,6 @@ class AnnotateTabWidget(QWidget, Ui_AnnotateTab):
         if self._dataset_state_manager is not None:
             self._dataset_state_manager.refresh_images(image_ids)
         if success:
-            # 完了したバッチ対象 ID のみをステージングから除外 (非同期書込中に追加された画像は保持)
-            if self._staging_state_manager is not None:
-                self._staging_state_manager.remove_image_ids(image_ids)
-
             self.status_message.emit(f"タグ {tag_label} を {len(image_ids)} 件の画像に追加しました")
             logger.info(
                 f"Batch tag add completed successfully: tags={tags}, {len(image_ids)} images updated"

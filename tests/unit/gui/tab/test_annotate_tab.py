@@ -1867,10 +1867,8 @@ def test_execute_batch_tag_write_no_service_returns_false(tab: AnnotateTabWidget
 
 
 @pytest.mark.gui
-def test_handle_batch_tag_add_success_emits_status_and_clears_staging(
-    tab: AnnotateTabWidget, qtbot
-) -> None:
-    """書込成功で status_message を emit し完了対象のみステージングから除外する (#896, #1544)。"""
+def test_handle_batch_tag_add_success_emits_status_and_keeps_staging(tab: AnnotateTabWidget, qtbot) -> None:
+    """書込成功で status_message を emit し、対象画像はステージングに残す (#896, #1544, #1744)。"""
     tab._image_db_write_service = Mock()
     tab._image_db_write_service.add_tag_batch.return_value = True
     tab._dataset_state_manager = Mock()
@@ -1880,7 +1878,7 @@ def test_handle_batch_tag_add_success_emits_status_and_clears_staging(
         tab._handle_batch_tag_add([1, 2], ["landscape"])
 
     assert "landscape" in blocker.args[0]
-    tab._staging_state_manager.remove_image_ids.assert_called_once_with([1, 2])
+    tab._staging_state_manager.remove_image_ids.assert_not_called()
     tab._staging_state_manager.clear.assert_not_called()
 
 
@@ -1952,7 +1950,7 @@ def test_handle_batch_tag_add_runs_off_gui_thread_and_toggles_busy(tab: Annotate
     assert len(worker_thread_ids) == 1
     assert worker_thread_ids[0] != gui_thread_id
     tab._dataset_state_manager.refresh_images.assert_called_once_with([1, 2])
-    tab._staging_state_manager.remove_image_ids.assert_called_once_with([1, 2])
+    tab._staging_state_manager.remove_image_ids.assert_not_called()
     tab._staging_state_manager.clear.assert_not_called()
 
 
@@ -1960,7 +1958,7 @@ def test_handle_batch_tag_add_runs_off_gui_thread_and_toggles_busy(tab: Annotate
 def test_handle_batch_tag_add_preserves_images_staged_during_async_write(
     tab: AnnotateTabWidget, qtbot
 ) -> None:
-    """Codex P2: 非同期書込中に追加ステージングされた画像は完了時に消去されない。"""
+    """Codex P2 / #1744: 非同期書込中に追加ステージングされた画像も、書込対象も完了時に消去されない。"""
     assert tab._staging_state_manager is not None
     assert tab._dataset_state_manager is not None
     tab._dataset_state_manager._all_images = [
@@ -1979,7 +1977,7 @@ def test_handle_batch_tag_add_preserves_images_staged_during_async_write(
     tab._batch_tag_add_widget.set_busy(True)
     tab._on_batch_tag_write_finished([1, 2], ["cat"], True)
 
-    assert tab._staging_state_manager.get_image_ids() == [3]
+    assert tab._staging_state_manager.get_image_ids() == [1, 2, 3]
 
 
 @pytest.mark.gui
@@ -2011,7 +2009,8 @@ def test_handle_batch_tag_add_writes_each_tag_in_order(tab: AnnotateTabWidget, q
     assert [c.args for c in calls] == [([1, 2], "landscape"), ([1, 2], "sky")]
     assert "landscape" in blocker.args[0]
     assert "sky" in blocker.args[0]
-    tab._staging_state_manager.remove_image_ids.assert_called_once_with([1, 2])
+    tab._staging_state_manager.remove_image_ids.assert_not_called()
+    tab._staging_state_manager.clear.assert_not_called()
 
 
 @pytest.mark.gui
