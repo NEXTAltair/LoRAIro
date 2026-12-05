@@ -2734,3 +2734,57 @@ def test_translation_fix_dialog_opens_for_tag_id_none_row(panel, dataset_tags, m
 
     assert captured == {"canonical": "1girl", "translations": {"ja": "1人の女の子"}}
     assert fallback == []
+
+
+# --- トリガーワードの登録/解除 (#1747) ---
+
+
+def _trigger_tags() -> list[dict]:
+    return [
+        {"tag": "fsotogi", "tag_id": 1, "model_name": None, "source": "Manual"},
+        {"tag": "1girl", "tag_id": 2, "model_name": None, "source": "Manual"},
+    ]
+
+
+def test_trigger_menu_registers_unregistered_tag(panel, capture_menu, qtbot):
+    """未登録タグの右クリックに「トリガーワードとして登録」を出し、type trigger の補正要求を出す。"""
+    panel.set_tags(_trigger_tags(), tag_types={"1girl": "general"}, image_id=1)
+    chip = _chip(panel, "fsotogi")
+
+    actions = _context_menu_actions(chip)
+    assert "トリガーワードとして登録" in actions
+    assert "トリガーワードの登録を解除" not in actions
+
+    action = next(a for a in capture_menu.instances[-1].actions() if a.text() == "トリガーワードとして登録")
+    with qtbot.waitSignal(panel.tag_metadata_edit_requested) as blocker:
+        action.trigger()
+    assert blocker.args == ["fsotogi", "trigger"]
+
+
+def test_trigger_menu_unregisters_registered_tag(panel, capture_menu, qtbot):
+    """type が trigger のタグには「登録を解除」を出し、type unknown への補正要求を出す。"""
+    panel.set_tags(_trigger_tags(), tag_types={"fsotogi": "trigger", "1girl": "general"}, image_id=1)
+    chip = _chip(panel, "fsotogi")
+
+    actions = _context_menu_actions(chip)
+    assert "トリガーワードの登録を解除" in actions
+    assert "トリガーワードとして登録" not in actions
+
+    action = next(
+        a for a in capture_menu.instances[-1].actions() if a.text() == "トリガーワードの登録を解除"
+    )
+    with qtbot.waitSignal(panel.tag_metadata_edit_requested) as blocker:
+        action.trigger()
+    assert blocker.args == ["fsotogi", "unknown"]
+
+
+def test_trigger_registered_chip_shows_trigger_section_label(panel):
+    """トリガーワードは「不明」ではなく「トリガーワード」の種別見出しとツールチップで表示する。"""
+    panel.set_tags(_trigger_tags(), tag_types={"fsotogi": "trigger", "1girl": "general"}, image_id=1)
+    panel._group_by_type_checkbox.setChecked(True)
+
+    headers = [
+        label.text() for label in panel.findChildren(QLabel) if label.text().startswith("トリガーワード")
+    ]
+    assert headers == ["トリガーワード (1)"]
+    assert "種別: トリガーワード" in _chip(panel, "fsotogi").toolTip()

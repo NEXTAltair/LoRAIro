@@ -142,7 +142,14 @@ _ORIGIN_FILTER_OPTIONS: list[tuple[str, str]] = [
 # 学習データセット由来 (KOHYA_DATASET) を含む chip の印 (#1647)。種別グリフ (英字/©) と重ならない記号。
 _DATASET_ORIGIN_GLYPH = "▣"
 
+# トリガーワード (LoRA 学習用に作った語) を表す tagdb type 名 (Issue #1747)。
+# SSoT は genai_tag_db_tools.TRIGGER_TAG_TYPE_NAME。本ウィジェットは DB 非依存のため値のみ複製する
+# (一致はテストで固定)。登録解除時は一括追加と同じ ``unknown`` に戻す。
+_TRIGGER_TYPE_NAME = "trigger"
+_TRIGGER_UNREGISTER_TYPE_NAME = "unknown"
+
 _TYPE_LABELS_JA: dict[str, str] = {
+    _TRIGGER_TYPE_NAME: "トリガーワード",
     "character": "キャラクター",
     "copyright": "版権",
     "artist": "絵師",
@@ -174,6 +181,8 @@ class SelectableTagChip(QLabel):
     translation_add_menu_requested = Signal(str)  # canonical — 翻訳を追加
     translation_fix_menu_requested = Signal(str)  # canonical — 翻訳を修正 (#1054)
     type_edit_menu_requested = Signal(str)  # canonical — タグ情報 (種別) を編集
+    # トリガーワードの登録 (True) / 解除 (False) 要求 (#1747)。親が type 補正として dispatch する。
+    trigger_word_menu_requested = Signal(str, bool)  # canonical, register
     # 使用頻度を見るメニュー要求 (#997)。read-only で TagPanelWidget 内で完結する。
     usage_counts_menu_requested = Signal(str)  # canonical
     # image DB 系編集要求 (#1240)。親が入力/保存先 dispatch を担う。
@@ -207,6 +216,8 @@ class SelectableTagChip(QLabel):
         # 左端ストライプ色 (None = 無印) と表示用グリフ文字を保持する。
         self.stripe_color: str | None = None
         self.type_glyph: str = ""
+        # tagdb type 名 (小文字)。トリガーワード登録/解除メニューの出し分けに使う (#1747)。
+        self.type_name: str | None = None
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         # Ctrl+C を chip フォーカス中に拾えるようクリックフォーカスを許可する。
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -222,6 +233,7 @@ class SelectableTagChip(QLabel):
         Args:
             type_name: tagdb type 名 (小文字)。None / 未登録は無印。
         """
+        self.type_name = type_name
         palette = theme.TAG_TYPE_PALETTE.get(type_name) if type_name else None
         self.stripe_color = palette[1] if palette is not None else None
         self.type_glyph = _TYPE_GLYPHS.get(type_name, "") if type_name else ""
@@ -349,6 +361,15 @@ class SelectableTagChip(QLabel):
         type_action = menu.addAction("タグ情報を編集…")
         type_action.triggered.connect(
             lambda _checked=False: self.type_edit_menu_requested.emit(self.canonical)
+        )
+        # トリガーワードの登録/解除 (#1747)。登録済み (type が trigger) なら解除を出す。
+        is_trigger = self.type_name == _TRIGGER_TYPE_NAME
+        trigger_label = "トリガーワードの登録を解除" if is_trigger else "トリガーワードとして登録"
+        trigger_action = menu.addAction(trigger_label)
+        trigger_action.triggered.connect(
+            lambda _checked=False, register=not is_trigger: self.trigger_word_menu_requested.emit(
+                self.canonical, register
+            )
         )
         freq_action = menu.addAction("使用頻度を見る…")
         freq_action.triggered.connect(
@@ -2395,6 +2416,7 @@ class TagPanelWidget(QWidget):
         chip.translation_add_menu_requested.connect(self._open_translation_dialog)
         chip.translation_fix_menu_requested.connect(self._open_translation_fix_dialog)
         chip.type_edit_menu_requested.connect(self._open_type_edit_dialog)
+        chip.trigger_word_menu_requested.connect(self._on_trigger_word_menu)
         # 使用頻度を見る (#997): read-only、TagPanelWidget 内で完結する。
         chip.usage_counts_menu_requested.connect(self._open_usage_counts_dialog)
         self._tag_chips.append(chip)
@@ -2846,6 +2868,23 @@ class TagPanelWidget(QWidget):
             # 現在 type を初期選択 (#1255 バグ1) したことで、無変更確定でも emit すると
             # 冗長な userdb 書き込み + refinement 再実行が走る。値が変わらなければ skip する。
             logger.debug(f"type 補正をスキップ (無変更): canonical='{canonical}', type='{type_name}'")
+            return
+        self.tag_metadata_edit_requested.emit(canonical, type_name)
+
+    @Slot(str, bool)
+    def _on_trigger_word_menu(self, canonical: str, register: bool) -> None:
+        """トリガーワードの登録/解除を type 補正要求として出す (#1747)。
+
+        登録は type を ``trigger`` に、解除は ``unknown`` に付け替える。保存 (user DB) と
+        refinement 再評価は既存の ``tag_metadata_edit_requested`` の受け手が担う。
+
+        Args:
+            canonical: 対象 canonical タグ。
+            register: True で登録、False で解除。
+        """
+        type_name = _TRIGGER_TYPE_NAME if register else _TRIGGER_UNREGISTER_TYPE_NAME
+        if self._tag_types.get(canonical) == type_name:
+            logger.debug(f"トリガーワード操作をスキップ (無変更): canonical='{canonical}'")
             return
         self.tag_metadata_edit_requested.emit(canonical, type_name)
 

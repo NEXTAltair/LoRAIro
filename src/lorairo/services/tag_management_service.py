@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from typing import NamedTuple, cast
 
 from genai_tag_db_tools import (
+    TRIGGER_TAG_TYPE_NAME,
     TagReaderProtocol,
     TagWriterProtocol,
     delete_user_translation,
@@ -384,6 +385,25 @@ class TagManagementService:
         entry = self._fetch_exact_match_entry(tag, repo=repo)
         return self._evaluate_translation_quality_from_entry(tag, entry, repo=repo)
 
+    @staticmethod
+    def _is_trigger_row(row: TagRecordPublic | None) -> bool:
+        """完全一致行がいずれかの format で type ``trigger`` を持つかを返す (#1747)。
+
+        search は format を絞らずに引くため、ユーザー DB の type patch (Lorairo format) も
+        ``format_statuses`` に含まれる。追加の DB 参照はしない。
+
+        Args:
+            row: 完全一致行。無ければ None。
+
+        Returns:
+            トリガーワードとして登録されていれば True。
+        """
+        if row is None:
+            return False
+        type_names: list[object] = [row.type_name]
+        type_names.extend(status.get("type_name") for status in (row.format_statuses or {}).values())
+        return any(isinstance(name, str) and name.lower() == TRIGGER_TAG_TYPE_NAME for name in type_names)
+
     def _evaluate_translation_quality_from_entry(
         self, tag: str, entry: _ExactMatchEntry, *, repo: object | None = None
     ) -> list[RefinementRecommendation]:
@@ -415,6 +435,10 @@ class TagManagementService:
             return []
         candidates = self._collect_ja_candidates(translations)
         recommendations: list[RefinementRecommendation] = []
+        if not candidates and self._is_trigger_row(entry.row):
+            # トリガーワード (#1747) は学習用に作った語で訳語を持たないため、翻訳未登録を
+            # missing_translation の ⚠ にしない。登録済みの訳がある場合は下の分岐で評価する。
+            return []
         if not candidates:
             # 実在タグだが ja 翻訳が未登録/空 → missing_translation を発火させる。
             rec = recommend_translation_quality(
