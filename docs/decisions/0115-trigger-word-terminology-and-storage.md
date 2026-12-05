@@ -3,7 +3,7 @@ type: ADR
 title: トリガーワード系の 4 経路は用語を分けて明示し、保存先は変えない
 status: Accepted
 timestamp: 2026-12-01
-tags: [gui, terminology, trigger-word, import, export, dataset]
+tags: [gui, terminology, trigger-word, import, export, dataset, tag-db]
 ---
 
 # ADR 0115: トリガーワード系の 4 経路は用語を分けて明示し、保存先は変えない
@@ -18,7 +18,7 @@ tags: [gui, terminology, trigger-word, import, export, dataset]
 
 スキーマ・保存先・コード上の識別子 (`all_image_tags` / `trigger_word` / `ExportOverlay.add`) は変えない。利用者に見える文言とドキュメントの用語だけを、次の表のとおり分ける。
 
-### 1. 4 経路の用語・保存先・出力への反映
+### 1. 経路ごとの用語・保存先・出力への反映
 
 | 経路 | GUI の表記 | コード上の識別子 | 保存先 | エクスポートへの反映 |
 |---|---|---|---|---|
@@ -26,6 +26,7 @@ tags: [gui, terminology, trigger-word, import, export, dataset]
 | B. Kohya 取り込みのフォルダ単位 | 「フォルダのトリガーワード」 | `DatasetFolder.trigger_word` / `trigger_candidate` | `dataset_folders.trigger_word` 列 (null 可) | 書き出しは参照しない。出力されるのは学習テキストに入っている分だけ (ADR 0098 §5)。追加時の先頭付与・欠落検出・版の差分表示・版一覧の表示に使うメタデータ |
 | C. 版作成ダイアログ | 「フォルダのトリガーワード」 | `trigger_word` | 作成時に学習テキストの先頭へ付与し、B と同じ列へ保存 | 付与した分は学習テキストに入るので、Kohya 書き出しに出る |
 | D. エクスポート overlay | 「出力時に先頭へ付ける語」 | `ExportOverlay.add` (ADR 0080) | 保存しない (一時 overlay)。補完用の語彙だけユーザー DB の format `lorairo_trigger` に登録する | 通常エクスポートで先頭へリテラルのまま付ける。DB は変えない |
+| E. 画像のタグをトリガーワードとして登録する | タグのチップの右クリック「トリガーワードとして登録」/「トリガーワードの登録を解除」。種別の見出しは「トリガーワード」 | type 名 `trigger` (`genai_tag_db_tools.TRIGGER_TAG_TYPE_NAME`)。GUI は `tag_metadata_edit_requested` で type 補正として送る | ユーザー DB (プロジェクトの `user_tags.sqlite`) の format `Lorairo` (id 1000) の type patch (`USER_TAG_TYPE_PATCH`)。解除は type を `unknown` に戻す | 出力は変えない (タグの文字列はそのまま)。見直し判定で `missing_format_status`・`unknown_type`・`missing_translation` の ⚠ を付けない |
 
 ### 2. 用語の使い分け
 
@@ -33,6 +34,15 @@ tags: [gui, terminology, trigger-word, import, export, dataset]
 - 画像ごとに付くタグ (A) は「全画像に付けるタグ」と呼ぶ。トリガーワードの入力に使うことは妨げないが、画面の語としては使わない。
 - エクスポート時だけ先頭へ付ける語 (D) は「出力時に先頭へ付ける語」と呼び、タグ・フォルダの値のどちらとも区別する。
 - A と B は互いに無関係で、片方の値がもう片方へ同期されることはない。
+- 画像に付いたタグそのものを学習用の語として扱う印 (E) は「トリガーワードとして登録」と呼ぶ。B のフォルダの値とも D の語彙 (`lorairo_trigger` format) とも同期しない。
+
+### 4. E (タグをトリガーワードとして登録する) の決め事
+
+- type `trigger` は Danbooru 系に無い「学習用に作った語」を表す type として、タグ DB ライブラリ側を SSoT にして新設する。既存の type (`general` / `unknown` 等) の流用や、理由コードの「全画像で無視」ではしのがない。配布版のベースタグ DB は変えず、type 名と format 対応はユーザー DB に自動作成される。
+- 見直し判定の除外はライブラリ側で行う。いずれかの format (ユーザー DB の patch を含む) で type が `trigger` のタグには `missing_format_status` と `unknown_type` を付けない。CLI など LoRAIro 以外の経路でも同じ判定になる。LoRAIro 側は、訳語を持たない造語なので翻訳未登録の `missing_translation` も付けない (登録済みの訳は従来どおり評価する)。
+- 解除は type を `unknown` に戻す。一括追加で入る状態と同じで、⚠ も戻る。元の type を覚えておく仕組みは持たない (別の type にしたい場合は「タグ情報を編集…」を使う)。
+- 既にユーザー DB に `unknown` で入っているトリガーワードは、起動時に自動では付け替えない。どの造語がトリガーワードかは利用者にしか分からないため、右クリックから登録してもらう。
+- D の語彙 (`lorairo_trigger` format、type `unknown`) とは保存場所も意味も別のままにする。
 
 ### 3. 現状の挙動として残すもの
 
@@ -54,10 +64,12 @@ tags: [gui, terminology, trigger-word, import, export, dataset]
 - 取り込み・版作成・エクスポートの画面文言と、それを参照するテストの期待文言が揃う。
 - 今後、トリガーワードに関わる欄を足すときは、上の 3 つの語のどれに当たるかを決めてから名前を付ける。
 - フォルダの `trigger_word` が書き出しに直接効かない点は、現状の挙動として残る。
+- E で登録したタグは、どの画像に付いていても ⚠ が出なくなる。登録はプロジェクトのユーザー DB に残るため、開き直しても有効で、別プロジェクトには及ばない。
 
 ## Related
 
 - Issue #1701
+- Issue #1747 (経路 E)
 - Epic #1684 (GUI 抜本見直し)
 - ADR 0080 (エクスポート前タグ編集の 2 層オーバーレイ契約)
 - ADR 0098 (Kohya-ss 学習データセットのデータモデル。§5 トリガーワードの扱い)
