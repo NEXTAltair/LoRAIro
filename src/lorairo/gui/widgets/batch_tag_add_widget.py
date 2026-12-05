@@ -97,7 +97,7 @@ class BatchTagAddWidget(QWidget):
     5. 受け側が ImageDBWriteService.add_tag_batch() をタグごとに呼んで DB 更新
 
     後方互換性:
-    - _on_clear_staging_clicked(): main_window._handle_batch_tag_add() が直接呼び出す
+    - _on_clear_staging_clicked(): 本番コードからの呼び出し元は無い (「クリア」ボタンは StagingWidget 側のハンドラに接続される)
     - _refresh_staging_list_ui(): main_window が hasattr 確認後呼び出す
     - add_selected_images_to_staging(): main_window から呼ばれる公開 API
     - add_image_ids_to_staging(): main_window から呼ばれる公開 API
@@ -243,7 +243,8 @@ class BatchTagAddWidget(QWidget):
         """「クリア」ボタンクリックハンドラ。
 
         ステージングリストを全削除。
-        main_window._handle_batch_tag_add() が成功時に直接呼び出す。
+        本番コードからの呼び出し元は無い (テストのみ)。「クリア」ボタンは
+        StagingWidget.ui 上で StagingWidget._on_clear_staging_clicked に接続されている。
         """
         self._staging_widget.clear()
 
