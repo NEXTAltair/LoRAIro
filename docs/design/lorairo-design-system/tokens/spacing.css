@@ -30,6 +30,6 @@
   /* ---- semantic ---- */
   --pad-card:    var(--gap-3);
   --pad-input:   3px var(--gap-2);
-  --pad-btn:     6px 14px;
+  --pad-btn:     4px 12px;  /* theme.py QPushButton / DsButton base: SPACE_1 × SPACE_3 */
   --pad-chip:    1px 9px;
 }

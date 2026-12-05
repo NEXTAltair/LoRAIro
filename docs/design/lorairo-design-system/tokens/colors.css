@@ -16,6 +16,7 @@
   /* ---- ink : near-black body, two softer greys ---- */
   --ink:          #1a1a1a;  /* body text */
   --ink-soft:     #4a4a4a;  /* secondary / helper text */
+  --ink-muted:    #6b6b6b;  /* informative faint text, WCAG 4.5:1 on card/paper/paper-shade (#1571) */
   --ink-faint:    #9a9a9a;  /* placeholder, disabled */
 
   /* ---- line : warm hairline borders ---- */
@@ -41,6 +42,11 @@
   --info:        #3d6f9e;  /* running, progress */
   --info-soft:   #e1ebf4;
   --info-border: #bcd2e5;
+
+  /* ---- tagdb userdb : teal for edits that apply to the tag itself (ADR 0083 §2) ---- */
+  --udb:         #2f8079;
+  --udb-soft:    #dcebe8;
+  --udb-border:  #b6d8d2;
 
   /* ---- terminal pane syntax (dark JSONL/code pane) ---- */
   --terminal-fg:    #d8d4c8;

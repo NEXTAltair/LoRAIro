@@ -2,8 +2,10 @@ import React from "react";
 
 /**
  * LoRAIro button. Mirrors QSS QPushButton: bordered card-fill default,
- * accent-filled primary, transparent ghost (QToolButton). Hover tints the
- * border + text accent; press fills accent-soft.
+ * accent-filled primary, paper-shade secondary, transparent ghost (QToolButton).
+ * Hover tints the border + text accent; press fills accent-soft.
+ * `primary` / `secondary` mirror the Qt `DsButton` part
+ * (src/lorairo/gui/widgets/ds_button.py, kind × size).
  */
 export function Button({
   variant = "default",
@@ -15,9 +17,11 @@ export function Button({
 }) {
   const [hover, setHover] = React.useState(false);
   const [active, setActive] = React.useState(false);
+  const [focus, setFocus] = React.useState(false);
 
   const sizes = {
-    base: { padding: "6px 14px", fontSize: "var(--fs-base)" },
+    // Qt: base = SPACE_1 × SPACE_3 (4×12), small = (SPACE_1-1) × (SPACE_2+2) (3×10)
+    base: { padding: "var(--pad-btn)", fontSize: "var(--fs-base)" },
     small: { padding: "3px 10px", fontSize: "var(--fs-small)" },
   };
 
@@ -40,9 +44,18 @@ export function Button({
     look = {
       background: active && !disabled ? "var(--accent-hover)" : "var(--accent)",
       borderColor: active && !disabled ? "var(--accent-hover)" : "var(--accent)",
-      color: "#fff",
+      color: "var(--text-on-accent)",
       fontWeight: 600,
       ...(hover && !disabled ? { background: "var(--accent-hover)", borderColor: "var(--accent-hover)" } : {}),
+      // accent 塗りと同色の枠ではフォーカスが見えないため ink へ切り替える (DsButton と同じ)
+      ...(focus && !disabled ? { borderColor: "var(--ink)" } : {}),
+    };
+  } else if (variant === "secondary") {
+    look = {
+      background: hover && !disabled ? "var(--line)" : "var(--paper-shade)",
+      color: "var(--ink-soft)",
+      borderColor: focus && !disabled ? "var(--accent)" : "var(--line)",
+      fontWeight: 600,
     };
   } else if (variant === "ghost") {
     look = {
@@ -63,7 +76,7 @@ export function Button({
         background: variant === "ghost" ? "transparent" : "var(--paper-shade)",
         color: "var(--ink-faint)",
         borderColor: variant === "ghost" ? "transparent" : "var(--line)",
-        fontWeight: variant === "primary" ? 600 : undefined,
+        fontWeight: variant === "primary" || variant === "secondary" ? 600 : undefined,
       }
     : {};
 
@@ -76,6 +89,8 @@ export function Button({
       onMouseLeave={() => { setHover(false); setActive(false); }}
       onMouseDown={() => setActive(true)}
       onMouseUp={() => setActive(false)}
+      onFocus={() => setFocus(true)}
+      onBlur={() => setFocus(false)}
       {...rest}
     >
       {children}
