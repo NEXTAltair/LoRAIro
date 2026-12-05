@@ -10,6 +10,11 @@
       "pattern": "uv\\s+run\\s+(--[\\w-]+\\s+)*--active",
       "reason": "並列実行時に .venv を破損させる原因（Issue #222）。--active は単一プロセスかつ VIRTUAL_ENV と pyproject.toml の Python が完全一致する場合のみ安全",
       "suggestion": "既存の共有環境の Python を直接使うか、対象環境を明示した uv run --no-sync を使ってください。通常の検証では環境を同期しません。"
+    },
+    {
+      "pattern": "^(?!.*\\bflock\\b)(?:.*[\\s;&|(])?(?:uv\\s+run\\b[^;&|\\n]*\\bmypy\\b|make\\s+mypy\\b|(?:\\S*/)?\\.venv/bin/mypy\\b)",
+      "reason": "mypy は 1 本で 1.7〜2.9 GB を使う。サブエージェントが並行して複数本起動すると Dev Container のメモリが急増する (Issue #1651)。同時実行を 1 本までにするため flock で直列化する",
+      "suggestion": "flock /tmp/lorairo-mypy.lock uv run --no-sync mypy <変更したファイル> (型定義を変えたときだけ。全体の型チェックは CI に任せる)"
     }
   ],
   "worktree_uv_guard": true
