@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 import pytest
 from PySide6.QtWidgets import QLabel
 
+from lorairo.domain.tag_source import TagSource
 from lorairo.gui.widgets.export_overlay_bar import ExportOverlayBar
 from lorairo.services.export_overlay import ExportTagOverlay
 from lorairo.services.trigger_vocab import VocabEntry
@@ -472,3 +473,106 @@ class TestOverlayWording:
         assert "出力時に先頭へ付ける語" in texts
         assert "trigger" not in texts
         assert "先頭へ付ける語" in bar._trigger_edit.placeholderText()
+
+
+class TestTagSourceSelection:
+    """含めるタグの出所の選択 (ADR 0118, #1760)。"""
+
+    @staticmethod
+    def _sources() -> list[TagSource]:
+        return [
+            TagSource(model_id=1, name="KOHYA_DATASET", tag_count=30, image_count=3),
+            TagSource(model_id=2, name="MANUAL_EDIT", tag_count=6, image_count=3),
+            TagSource(model_id=3, name="wd-vit-tagger", tag_count=9, image_count=1),
+        ]
+
+    def test_hidden_and_unrestricted_before_sources_are_set(self, bar: ExportOverlayBar) -> None:
+        """選択肢が未設定のときは選択ボタンを出さず、出所で絞らない (None)。"""
+        assert bar._source_btn.isHidden()
+        assert bar.selected_tag_model_ids() is None
+
+    def test_all_sources_checked_means_no_restriction(self, bar: ExportOverlayBar) -> None:
+        """出所を設定した直後は全部含める側で、絞り込みなし (None) になる。"""
+        bar.set_tag_sources(self._sources())
+
+        assert not bar._source_btn.isHidden()
+        assert bar.selected_tag_model_ids() is None
+        assert bar._source_btn.text() == "タグの出所: すべて"
+
+    def test_unchecking_a_source_restricts_to_the_rest(self, bar: ExportOverlayBar) -> None:
+        """出所を外すと、残りの出所の model_id だけが返る。"""
+        bar.set_tag_sources(self._sources())
+
+        bar._source_actions[2].setChecked(False)
+
+        assert bar.selected_tag_model_ids() == frozenset({1, 3})
+        assert bar._source_btn.text() == "タグの出所: 2/3"
+
+    def test_unchecking_every_source_returns_empty_set(self, bar: ExportOverlayBar) -> None:
+        """全部外すと空集合を返す (None と区別でき、呼び出し側が止められる)。"""
+        bar.set_tag_sources(self._sources())
+
+        for action in bar._source_actions.values():
+            action.setChecked(False)
+
+        assert bar.selected_tag_model_ids() == frozenset()
+
+    def test_toggle_emits_tag_sources_changed(self, bar: ExportOverlayBar, qtbot) -> None:
+        """出所の選択を変えると tag_sources_changed が emit される。"""
+        bar.set_tag_sources(self._sources())
+
+        with qtbot.waitSignal(bar.tag_sources_changed, timeout=1000):
+            bar._source_actions[1].setChecked(False)
+
+    def test_single_source_hides_the_selector(self, bar: ExportOverlayBar) -> None:
+        """出所が 1 つしかなければ選ぶ意味が無いので隠し、絞り込みなしのままにする。"""
+        bar.set_tag_sources(self._sources()[:1])
+
+        assert bar._source_btn.isHidden()
+        assert bar.selected_tag_model_ids() is None
+
+    def test_exclusion_survives_when_only_the_excluded_source_remains(self, bar: ExportOverlayBar) -> None:
+        """外した出所だけが残る集合に変わっても除外を解かず、選択ボタンも出し続ける (Codex P2)。"""
+        bar.set_tag_sources(self._sources())
+        bar._source_actions[2].setChecked(False)
+
+        bar.set_tag_sources(self._sources()[1:2])
+
+        assert bar.selected_tag_model_ids() == frozenset()
+        assert not bar._source_btn.isHidden()
+
+    def test_exclusion_survives_when_other_source_is_removed(self, bar: ExportOverlayBar) -> None:
+        """外した出所と含める出所が 1 つずつに減っても、含める側だけが返る。"""
+        bar.set_tag_sources(self._sources())
+        bar._source_actions[2].setChecked(False)
+
+        bar.set_tag_sources([self._sources()[0], self._sources()[1]])
+
+        assert bar.selected_tag_model_ids() == frozenset({1})
+
+    def test_selector_hides_again_once_nothing_is_excluded(self, bar: ExportOverlayBar) -> None:
+        """除外が無く出所が 1 つに減ったときは、従来どおり選択ボタンを隠して絞り込まない。"""
+        bar.set_tag_sources(self._sources())
+
+        bar.set_tag_sources(self._sources()[:1])
+
+        assert bar._source_btn.isHidden()
+        assert bar.selected_tag_model_ids() is None
+
+    def test_refresh_keeps_unchecked_source_unchecked(self, bar: ExportOverlayBar) -> None:
+        """対象が変わって選択肢を作り直しても、外した出所は外したままにする。"""
+        bar.set_tag_sources(self._sources())
+        bar._source_actions[2].setChecked(False)
+
+        bar.set_tag_sources(self._sources())
+
+        assert bar.selected_tag_model_ids() == frozenset({1, 3})
+
+    def test_refresh_checks_newly_appearing_source(self, bar: ExportOverlayBar) -> None:
+        """新しく現れた出所は含める側で始まる。"""
+        bar.set_tag_sources(self._sources()[:2])
+        bar._source_actions[2].setChecked(False)
+
+        bar.set_tag_sources(self._sources())
+
+        assert bar.selected_tag_model_ids() == frozenset({1, 3})

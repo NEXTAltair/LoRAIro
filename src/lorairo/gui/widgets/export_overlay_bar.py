@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from loguru import logger
 from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -29,14 +30,17 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QProgressBar,
     QScrollArea,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from lorairo.domain.tag_source import TagSource
 from lorairo.gui import theme
 from lorairo.gui.widgets.ds_button import DsButton
 from lorairo.gui.widgets.ds_removable_chip import RemovableChip
@@ -109,6 +113,7 @@ class ExportOverlayBar(QWidget):
     validate_requested = Signal()
     export_requested = Signal()
     cancel_requested = Signal()
+    tag_sources_changed = Signal()  # 含めるタグの出所の選択が変わった (ADR 0118)
 
     def __init__(
         self,
@@ -141,6 +146,9 @@ class ExportOverlayBar(QWidget):
 
         self._selected_image_id: int | None = None
         self._selected_db_tags: list[str] = []
+
+        # 含めるタグの出所 (ADR 0118)。選択肢が揃うまでは空 (= 絞り込まない)。
+        self._source_actions: dict[int, QAction] = {}
 
         self._setup_ui()
         self._refresh_chips()
@@ -251,6 +259,49 @@ class ExportOverlayBar(QWidget):
         （表示ラベルではなく itemData の値）。
         """
         return str(self._format_combo.currentData())
+
+    def set_tag_sources(self, sources: list[TagSource]) -> None:
+        """含めるタグの出所の選択肢を、対象画像にある出所で置き換える (ADR 0118)。
+
+        直前に外した出所はそのまま外した状態を保つ。新しく現れた出所は含める側で始める。
+        選択ボタンは、出所が 2 つ以上あるか、外した出所が残っているときに出す
+        (出所が 1 つに減っても、外した出所の除外を黙って解除しない)。
+
+        Args:
+            sources: 対象画像にあるタグの出所。
+        """
+        unchecked = {
+            model_id for model_id, action in self._source_actions.items() if not action.isChecked()
+        }
+        menu = self._source_menu
+        menu.clear()
+        self._source_actions = {}
+        for source in sources:
+            action = menu.addAction(f"{source.name}  ({source.tag_count} タグ / {source.image_count} 枚)")
+            action.setCheckable(True)
+            action.setChecked(source.model_id not in unchecked)
+            action.toggled.connect(self._on_source_toggled)
+            self._source_actions[source.model_id] = action
+        any_unchecked = any(not action.isChecked() for action in self._source_actions.values())
+        self._source_btn.setVisible(len(sources) >= 2 or any_unchecked)
+        self._update_source_button_text()
+        self.tag_sources_changed.emit()
+
+    def selected_tag_model_ids(self) -> frozenset[int] | None:
+        """含めるタグの出所 (``tags.model_id``) を返す。
+
+        すべての出所を含める (または選択肢が無い) ときは None を返し、
+        出所による絞り込みをしない従来の挙動になる。1 つも選ばれていないときは空集合を返す。
+        出所が 1 つしか残っていなくても、外してあれば除外として扱う。
+        """
+        if not self._source_actions:
+            return None
+        checked = frozenset(
+            model_id for model_id, action in self._source_actions.items() if action.isChecked()
+        )
+        if len(checked) == len(self._source_actions):
+            return None
+        return checked
 
     def changed_since_enabled(self) -> bool:
         """changed-since フィルタが有効かを返す。"""
@@ -462,6 +513,17 @@ class ExportOverlayBar(QWidget):
             self._format_combo.addItem(label, value)
         row.addWidget(self._format_combo)
 
+        # 含めるタグの出所 (ADR 0118)。選択肢が 2 つ以上あるときだけ表示する。
+        self._source_menu = QMenu(self)
+        self._source_btn = QToolButton()
+        self._source_btn.setObjectName("tagSourceBtn")
+        self._source_btn.setToolTip("エクスポートに含めるタグの出所 (取り込み・手動・タガーなど) を選ぶ")
+        self._source_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._source_btn.setMenu(self._source_menu)
+        self._source_btn.setVisible(False)
+        row.addWidget(self._source_btn)
+        self._update_source_button_text()
+
         self._status_label = QLabel("")
         self._status_label.setObjectName("exportStatusLabel")
         self._status_label.setStyleSheet(f"color: {theme.INK_SOFT}; font-size: {theme.FONT_SIZE_SMALL}px;")
@@ -503,6 +565,19 @@ class ExportOverlayBar(QWidget):
         row.addWidget(self._export_btn)
 
         return row
+
+    def _update_source_button_text(self) -> None:
+        """出所選択ボタンの表示を現在の選択数に合わせる。"""
+        total = len(self._source_actions)
+        checked = sum(1 for action in self._source_actions.values() if action.isChecked())
+        label = "すべて" if checked == total else f"{checked}/{total}"
+        self._source_btn.setText(f"タグの出所: {label}")
+
+    @Slot(bool)
+    def _on_source_toggled(self, _checked: bool) -> None:
+        """出所の選択が変わったらボタン表示を更新して通知する。"""
+        self._update_source_button_text()
+        self.tag_sources_changed.emit()
 
     # ------------------------------------------------------------------
     # Slots: trigger 入力
