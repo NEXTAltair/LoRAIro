@@ -107,6 +107,8 @@ def _folder_plan_line(folder: FolderImportPlan) -> str:
     scan = folder.scan
     if scan is not None:
         line += f"  images={scan.image_count}  without_text={scan.images_without_text}"
+        if scan.texts_without_image:
+            line += f"  texts_without_image={scan.texts_without_image}"
         if scan.trigger_candidate:
             line += f"  candidate={scan.trigger_candidate} ({scan.trigger_match_rate:.0%})"
     return line
@@ -122,6 +124,7 @@ def _folder_plan_item(folder: FolderImportPlan) -> dict[str, object]:
         "trigger_word": folder.trigger_word,
         "images": scan.image_count if scan else None,
         "images_without_text": scan.images_without_text if scan else None,
+        "texts_without_image": scan.texts_without_image if scan else None,
         "trigger_candidate": scan.trigger_candidate if scan else None,
         "trigger_match_rate": scan.trigger_match_rate if scan else None,
     }
@@ -275,6 +278,8 @@ def _print_versions_result(
                     "images_without_text": result.images_without_text,
                     "tags_added": result.tags_added,
                     "tags_removed": result.tags_removed,
+                    "texts_linked_by_name": result.texts_linked_by_name,
+                    "unmatched_texts": result.unmatched_texts,
                     "training_config_ids": result.training_config_ids,
                 }
             )
@@ -294,7 +299,8 @@ def _print_versions_result(
             f"Imported version '{candidate.version_name}'  version_id={result.version_id}  "
             f"parent_version_id={parent}  folders={result.folder_count}  images={result.image_count}  "
             f"skipped_images={result.skipped_images}  images_without_text={result.images_without_text}  "
-            f"tags_added={result.tags_added}  tags_removed={result.tags_removed}",
+            f"tags_added={result.tags_added}  tags_removed={result.tags_removed}  "
+            f"texts_linked_by_name={result.texts_linked_by_name}  unmatched_texts={result.unmatched_texts}",
             markup=False,
         )
         previous = result.version_id
@@ -454,6 +460,14 @@ def import_dataset(
     never removed (ADR 0104). Use `dataset copy-tags VERSION_ID --align` to match a chosen version.
     Fails without creating a version when no folder is imported.
 
+    To bring back learning texts edited outside LoRAIro, import the edited folder as a new version
+    with --parent-version. The version stores the files exactly as they are (removed tags included).
+    Images already registered are reused (same pHash). A folder that holds only .txt/.caption files
+    (no images) is linked by file name to the images of the parent version (same folder and name, or
+    a name unique in that version); texts with no matching image are counted as unmatched_texts.
+    Library tags are still only added; run `dataset copy-tags VERSION_ID --align` to match them
+    to the new version (ADR 0117).
+
     When DIRECTORY is a parent folder (no <repeats>_<name> folders directly under it), the
     folders holding them are searched up to 4 levels deep (default exclusions such as sample*,
     reg, log and *__Processed are not entered; archives such as .7z are not extracted). Each one
@@ -520,6 +534,8 @@ def import_dataset(
                 images_without_text=result.images_without_text,
                 tags_added=result.tags_added,
                 tags_removed=result.tags_removed,
+                texts_linked_by_name=result.texts_linked_by_name,
+                unmatched_texts=result.unmatched_texts,
                 training_config_ids=result.training_config_ids,
             )
         else:
@@ -530,6 +546,11 @@ def import_dataset(
             console.print(f"skipped_images: {result.skipped_images}")
             console.print(f"images_without_text: {result.images_without_text}")
             console.print(f"tags_added: {result.tags_added}  tags_removed: {result.tags_removed}")
+            if result.texts_linked_by_name or result.unmatched_texts:
+                console.print(
+                    f"texts_linked_by_name: {result.texts_linked_by_name}  "
+                    f"unmatched_texts: {result.unmatched_texts}"
+                )
             if result.training_config_ids:
                 ids = ", ".join(str(i) for i in result.training_config_ids)
                 console.print(f"training_config_ids: {ids}")
