@@ -166,6 +166,71 @@ class TestDatasetExportService:
                 expected = "anime, girl, school_uniform, A young anime girl in school uniform"
                 assert content == expected
 
+    @pytest.fixture
+    def export_candidates(self, dataset_export_service, tmp_path):
+        """TXT 形式を指定オプションで書き出し、.txt の内容を返すヘルパー。"""
+
+        def _export(image_data: dict, **options) -> str:
+            output_path = tmp_path / "export"
+            output_path.mkdir(exist_ok=True)
+            with (
+                patch.object(
+                    dataset_export_service,
+                    "_resolve_processed_image_path",
+                    return_value=Path("/mock/processed/test_project_00001.webp"),
+                ),
+                patch.object(dataset_export_service, "_get_image_export_data", return_value=image_data),
+            ):
+                dataset_export_service.export_dataset_txt_format(
+                    image_ids=[1], output_path=output_path, resolution=512, **options
+                )
+            return (output_path / "test_project_00001.txt").read_bytes().decode("utf-8")
+
+        return _export
+
+    def test_export_txt_caption_candidates_keeps_caption_newlines(
+        self, export_candidates, sample_image_data
+    ):
+        """タグ候補 / 区切り行 / キャプション候補の順で書き、キャプション内の改行を保つ (#1758)。"""
+        sample_image_data["captions"] = [{"caption": "1行目の文。\n\n2行目の文。", "rejected_at": None}]
+
+        content = export_candidates(sample_image_data, caption_candidates=True)
+
+        assert content == "anime, girl, school_uniform\n---===---\n1行目の文。\n\n2行目の文。"
+
+    def test_export_txt_caption_candidates_without_caption_has_tags_only(
+        self, export_candidates, sample_image_data
+    ):
+        """キャプションの無い画像はタグ候補だけで、区切り行を出さない (#1758)。"""
+        sample_image_data["captions"] = []
+
+        content = export_candidates(sample_image_data, caption_candidates=True)
+
+        assert content == "anime, girl, school_uniform"
+
+    def test_export_txt_caption_candidates_uses_resolved_caption_only(
+        self, export_candidates, sample_image_data
+    ):
+        """reject 済みのキャプションは候補に含めず、採用中の 1 本だけを書く (#1758)。"""
+        sample_image_data["captions"] = [
+            {"caption": "却下された説明", "rejected_at": datetime(2026, 1, 1, tzinfo=UTC)},
+            {"caption": "採用中の説明", "rejected_at": None},
+        ]
+
+        content = export_candidates(sample_image_data, caption_candidates=True)
+
+        assert content == "anime, girl, school_uniform\n---===---\n採用中の説明"
+
+    def test_export_txt_without_caption_candidates_never_writes_separator(
+        self, export_candidates, sample_image_data
+    ):
+        """既存形式 (タグ分離・キャプション統合) の出力は複数候補形式の影響を受けない (#1758)。"""
+        separate = export_candidates(sample_image_data)
+        merged = export_candidates(sample_image_data, merge_caption=True)
+
+        assert separate == "anime, girl, school_uniform"
+        assert merged == "anime, girl, school_uniform, A young anime girl in school uniform"
+
     def test_export_dataset_json_format_success(
         self, dataset_export_service, mock_file_system_manager, sample_image_data
     ):

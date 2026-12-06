@@ -317,6 +317,44 @@ def test_export_requested_runs_worker(
 
 
 @pytest.mark.gui
+@pytest.mark.parametrize(
+    ("export_format", "expected_candidates"),
+    [("txt_separate", False), ("txt_merged", False), ("txt_candidates", True)],
+)
+def test_export_passes_caption_candidates_only_for_candidates_format(
+    qtbot,
+    monkeypatch,
+    service_container: Mock,
+    staging_manager: StagingStateManager,
+    export_format: str,
+    expected_candidates: bool,
+) -> None:
+    """複数候補形式を選んだときだけ caption_candidates=True が書き出しへ渡る (#1758)。"""
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: "/tmp/export_out")
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(
+        "lorairo.gui.tab.export_tab.show_warning", lambda *a, **k: QMessageBox.StandardButton.Ok
+    )
+    export_service = service_container.dataset_export_service
+    export_service.export_with_criteria.return_value = "/tmp/export_out"
+
+    widget = ExportTabWidget(service_container=service_container, staging_state_manager=staging_manager)
+    qtbot.addWidget(widget)
+    staging_manager.add_image_ids([1, 2, 3])
+    monkeypatch.setattr(widget, "_start_export_worker", lambda worker: worker.run())
+    combo = widget._overlay_bar._format_combo
+    combo.setCurrentIndex(combo.findData(export_format))
+
+    widget._overlay_bar._export_btn.click()
+
+    _, kwargs = export_service.export_with_criteria.call_args
+    assert kwargs["format_type"] == "txt"
+    assert kwargs["caption_candidates"] is expected_candidates
+
+
+@pytest.mark.gui
 def test_export_applies_changed_since_filter(
     qtbot, monkeypatch, service_container: Mock, staging_manager: StagingStateManager
 ) -> None:

@@ -922,7 +922,7 @@ class ExportTabWidget(QWidget):
         QSettings("LoRAIro", "LoRAIro").setValue(_SETTINGS_LAST_OUTPUT_DIR, directory)
 
         export_format = self._overlay_bar.selected_format()
-        # ExportOverlayBar は canonical 値 (txt_separate/txt_merged/json) を返す。
+        # ExportOverlayBar は canonical 値 (txt_separate/txt_merged/txt_candidates/json) を返す。
         merge_caption = export_format == "txt_merged"
 
         # 出力 overlay (trigger/exclude/replace) を組む。空 overlay は None でレガシー挙動を維持。

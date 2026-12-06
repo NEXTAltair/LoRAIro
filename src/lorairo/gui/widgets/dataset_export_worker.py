@@ -45,7 +45,7 @@ class DatasetExportWorker(QObject):
             image_ids: List of image IDs to export
             output_path: Output directory path
             resolution: Image resolution (512, 768, 1024, 1536)
-            export_format: Export format ("txt_separate", "txt_merged", "json")
+            export_format: Export format ("txt_separate", "txt_merged", "txt_candidates", "json")
             merge_caption: Whether to merge captions with tags
             overlay_plan: 出力オーバーレイプラン (ADR 0080)。None で従来挙動を維持する。
         """
@@ -113,6 +113,7 @@ class DatasetExportWorker(QObject):
                     resolution=self.resolution,
                     criteria=criteria,
                     merge_caption=merge_option,
+                    caption_candidates=self.export_format == "txt_candidates",
                     overlay_plan=self.overlay_plan,
                     report=self.report,
                     progress_callback=_on_progress,

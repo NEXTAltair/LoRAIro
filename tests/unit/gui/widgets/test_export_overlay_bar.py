@@ -321,6 +321,13 @@ class TestExportActions:
         bar._format_combo.setCurrentIndex(idx)
         assert bar.selected_format() == "txt_merged"
 
+    def test_format_includes_txt_candidates(self, bar: ExportOverlayBar) -> None:
+        """タグ候補とキャプション候補の複数候補形式 txt_candidates が選択可能であること (#1758)。"""
+        values = [bar._format_combo.itemData(i) for i in range(bar._format_combo.count())]
+        assert "txt_candidates" in values
+        bar._format_combo.setCurrentIndex(values.index("txt_candidates"))
+        assert bar.selected_format() == "txt_candidates"
+
     def test_changed_since_filter_defaults_disabled(self, bar: ExportOverlayBar) -> None:
         """changed-since フィルタは既定で無効であること。"""
         assert bar.changed_since_enabled() is False

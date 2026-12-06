@@ -52,10 +52,11 @@ if TYPE_CHECKING:
 # エクスポート解像度の選択肢（image.py の target_resolutions と一致）。
 _RESOLUTION_CHOICES: list[int] = [512, 768, 1024, 1536]
 # 出力形式の (値, 表示ラベル)。値は既存 DatasetExportWorker の export_format に一致させる
-# （txt_separate / txt_merged / json）。実書き出しは #949 / DatasetExportWorker が担う。
+# （txt_separate / txt_merged / txt_candidates / json）。実書き出しは #949 / DatasetExportWorker が担う。
 _FORMAT_CHOICES: list[tuple[str, str]] = [
     ("txt_separate", "TXT（タグ分離）"),
     ("txt_merged", "TXT（キャプション統合）"),
+    ("txt_candidates", "TXT（タグ候補とキャプション候補）"),
     ("json", "JSON"),
 ]
 
@@ -244,7 +245,7 @@ class ExportOverlayBar(QWidget):
         self._resolution_combo.blockSignals(False)
 
     def selected_format(self) -> str:
-        """選択中の出力形式値（"txt_separate" | "txt_merged" | "json"）を返す。
+        """選択中の出力形式値（"txt_separate" | "txt_merged" | "txt_candidates" | "json"）を返す。
 
         既存 DatasetExportWorker の export_format に渡せる canonical 値を返す
         （表示ラベルではなく itemData の値）。
