@@ -906,6 +906,20 @@ class TestTagSourceSwitch:
         assert widget._source_combo.isHidden()
         assert widget.displayed_tags_text() == "a, b"
 
+    def test_selection_resets_when_combo_gets_hidden(self, widget, mixed):
+        """選択中の出所があっても、次の画像でコンボが隠れるなら統合表示へ戻し、全タグを出す (Codex P2)。"""
+        widget.update_data(mixed, image_id=1)
+        widget._source_combo.setCurrentIndex(widget._source_combo.findData(1))
+        one_named_source = AnnotationData(
+            tags=[self._tag("a", 1, "KOHYA_DATASET"), {"tag": "orphan", "tag_id": None, "model_id": None}]
+        )
+
+        widget.update_data(one_named_source, image_id=2)
+
+        assert widget._source_combo.isHidden()
+        assert widget._source_combo.currentData() is None
+        assert widget.displayed_tags_text() == "a, orphan"
+
     def test_combo_hidden_when_tags_have_no_model_id(self, widget):
         """model_id を持たないタグ行 (従来データ) では切り替えコンボを出さず、全タグを表示する。"""
         data = AnnotationData(tags=[{"tag": "a", "tag_id": None}, {"tag": "b", "tag_id": None}])

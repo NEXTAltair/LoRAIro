@@ -531,6 +531,34 @@ class TestTagSourceSelection:
         assert bar._source_btn.isHidden()
         assert bar.selected_tag_model_ids() is None
 
+    def test_exclusion_survives_when_only_the_excluded_source_remains(self, bar: ExportOverlayBar) -> None:
+        """外した出所だけが残る集合に変わっても除外を解かず、選択ボタンも出し続ける (Codex P2)。"""
+        bar.set_tag_sources(self._sources())
+        bar._source_actions[2].setChecked(False)
+
+        bar.set_tag_sources(self._sources()[1:2])
+
+        assert bar.selected_tag_model_ids() == frozenset()
+        assert not bar._source_btn.isHidden()
+
+    def test_exclusion_survives_when_other_source_is_removed(self, bar: ExportOverlayBar) -> None:
+        """外した出所と含める出所が 1 つずつに減っても、含める側だけが返る。"""
+        bar.set_tag_sources(self._sources())
+        bar._source_actions[2].setChecked(False)
+
+        bar.set_tag_sources([self._sources()[0], self._sources()[1]])
+
+        assert bar.selected_tag_model_ids() == frozenset({1})
+
+    def test_selector_hides_again_once_nothing_is_excluded(self, bar: ExportOverlayBar) -> None:
+        """除外が無く出所が 1 つに減ったときは、従来どおり選択ボタンを隠して絞り込まない。"""
+        bar.set_tag_sources(self._sources())
+
+        bar.set_tag_sources(self._sources()[:1])
+
+        assert bar._source_btn.isHidden()
+        assert bar.selected_tag_model_ids() is None
+
     def test_refresh_keeps_unchecked_source_unchecked(self, bar: ExportOverlayBar) -> None:
         """対象が変わって選択肢を作り直しても、外した出所は外したままにする。"""
         bar.set_tag_sources(self._sources())

@@ -264,7 +264,8 @@ class ExportOverlayBar(QWidget):
         """含めるタグの出所の選択肢を、対象画像にある出所で置き換える (ADR 0118)。
 
         直前に外した出所はそのまま外した状態を保つ。新しく現れた出所は含める側で始める。
-        出所が 2 つに満たないときは選ぶ意味が無いので、選択ボタンを隠す。
+        選択ボタンは、出所が 2 つ以上あるか、外した出所が残っているときに出す
+        (出所が 1 つに減っても、外した出所の除外を黙って解除しない)。
 
         Args:
             sources: 対象画像にあるタグの出所。
@@ -281,17 +282,19 @@ class ExportOverlayBar(QWidget):
             action.setChecked(source.model_id not in unchecked)
             action.toggled.connect(self._on_source_toggled)
             self._source_actions[source.model_id] = action
-        self._source_btn.setVisible(len(sources) >= 2)
+        any_unchecked = any(not action.isChecked() for action in self._source_actions.values())
+        self._source_btn.setVisible(len(sources) >= 2 or any_unchecked)
         self._update_source_button_text()
         self.tag_sources_changed.emit()
 
     def selected_tag_model_ids(self) -> frozenset[int] | None:
         """含めるタグの出所 (``tags.model_id``) を返す。
 
-        すべての出所を含める (または選択肢が 2 つに満たない) ときは None を返し、
+        すべての出所を含める (または選択肢が無い) ときは None を返し、
         出所による絞り込みをしない従来の挙動になる。1 つも選ばれていないときは空集合を返す。
+        出所が 1 つしか残っていなくても、外してあれば除外として扱う。
         """
-        if len(self._source_actions) < 2:
+        if not self._source_actions:
             return None
         checked = frozenset(
             model_id for model_id, action in self._source_actions.items() if action.isChecked()

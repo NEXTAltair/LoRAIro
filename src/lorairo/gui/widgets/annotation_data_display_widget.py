@@ -594,10 +594,13 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
         self._source_combo.addItem("出所: すべて (統合表示)", None)
         for model_id, name in names.items():
             self._source_combo.addItem(f"出所: {name}", model_id)
-        restored = self._source_combo.findData(previous) if previous is not None else 0
+        # コンボを隠すとき (出所が 2 つに満たない) は統合表示へ戻す。絞り込みが残ったまま
+        # 隠すと、出所不明のタグが消えたまま統合表示へ戻せなくなる。
+        selectable = len(names) >= 2
+        restored = self._source_combo.findData(previous) if previous is not None and selectable else 0
         self._source_combo.setCurrentIndex(max(restored, 0))
         self._source_combo.blockSignals(False)
-        self._source_combo.setVisible(len(names) >= 2)
+        self._source_combo.setVisible(selectable)
 
     def _render_tags(self, data: AnnotationData, *, keep_tag_types: bool = False) -> None:
         """選択中の出所に絞ったタグを TagPanelWidget へ渡す。出所未選択なら全タグを渡す。
