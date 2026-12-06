@@ -922,3 +922,26 @@ class TestTagSourceSwitch:
         widget._source_combo.setCurrentIndex(widget._source_combo.findData(1))
 
         assert [t["tag"] for t in widget.current_data.tags] == ["kohya_a", "stamp", "tagger_a"]
+
+    def test_switching_source_keeps_tag_types_resolved_by_worker(self, widget, mixed):
+        """出所を切り替えても、worker が解決済みのタグ type は消えない (Codex P2)。"""
+        widget.update_data(mixed, image_id=1)
+        widget.apply_tag_metadata({}, {}, {"kohya_a": "character", "stamp": "general"})
+
+        widget._source_combo.setCurrentIndex(widget._source_combo.findData(1))
+        assert widget._tag_panel._tag_types == {"kohya_a": "character", "stamp": "general"}
+
+        widget._source_combo.setCurrentIndex(0)
+        assert widget._tag_panel._tag_types == {"kohya_a": "character", "stamp": "general"}
+
+    def test_new_image_still_replaces_tag_types(self, widget, mixed):
+        """別画像へ切り替えたときは、従来どおりその画像の type 情報で置き換わる。"""
+        widget.update_data(mixed, image_id=1)
+        widget.apply_tag_metadata({}, {}, {"kohya_a": "character"})
+
+        widget.update_data(
+            AnnotationData(tags=mixed.tags, tag_types={"stamp": "general"}),
+            image_id=2,
+        )
+
+        assert widget._tag_panel._tag_types == {"stamp": "general"}

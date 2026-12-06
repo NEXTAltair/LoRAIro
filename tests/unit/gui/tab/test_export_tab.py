@@ -441,6 +441,27 @@ def test_export_passes_selected_tag_sources(
 
 
 @pytest.mark.gui
+@pytest.mark.parametrize("refresh", ["annotation_edit", "db_mutation"])
+def test_tag_sources_are_reloaded_after_tag_edits(
+    qtbot, monkeypatch, service_container: Mock, staging_manager: StagingStateManager, refresh: str
+) -> None:
+    """タグの追加・reject で出所の構成が変わったら、選択肢を取り直し、外した出所は外したままにする (Codex P2)。"""
+    widget = _prepare_source_export(qtbot, monkeypatch, service_container, staging_manager)
+    widget._overlay_bar._source_actions[2].setChecked(False)
+    # 手動編集 (出所 4) が追加された状態を DB が返す
+    new_source = TagSource(model_id=4, name="MANUAL_EDIT2", tag_count=1, image_count=1)
+    service_container.dataset_export_service.get_tag_sources.return_value = [*_TAG_SOURCES, new_source]
+
+    if refresh == "annotation_edit":
+        widget._refresh_after_annotation_edit()
+    else:
+        widget._refresh_after_db_mutation([1])
+
+    assert list(widget._overlay_bar._source_actions) == [1, 2, 3, 4]
+    assert widget._overlay_bar.selected_tag_model_ids() == frozenset({1, 3, 4})
+
+
+@pytest.mark.gui
 def test_export_is_blocked_when_no_tag_source_is_selected(
     qtbot, monkeypatch, service_container: Mock, staging_manager: StagingStateManager
 ) -> None:

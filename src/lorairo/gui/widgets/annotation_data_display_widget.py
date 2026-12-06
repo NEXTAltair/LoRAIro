@@ -596,8 +596,16 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
         self._source_combo.blockSignals(False)
         self._source_combo.setVisible(len(names) >= 2)
 
-    def _render_tags(self, data: AnnotationData) -> None:
-        """選択中の出所に絞ったタグを TagPanelWidget へ渡す。出所未選択なら全タグを渡す。"""
+    def _render_tags(self, data: AnnotationData, *, keep_tag_types: bool = False) -> None:
+        """選択中の出所に絞ったタグを TagPanelWidget へ渡す。出所未選択なら全タグを渡す。
+
+        Args:
+            data: 表示するアノテーションデータ。
+            keep_tag_types: True なら ``data.tag_types`` を渡さず、TagPanelWidget が保持する
+                type 情報を使う。出所の切り替えだけの再描画では、background worker が解決済みの
+                type (``apply_tag_metadata`` が TagPanelWidget にだけ反映したもの) を、
+                ``data`` の古い空の値で消さないために使う。
+        """
         selected = self._source_combo.currentData()
         tags = data.tags if selected is None else filter_tags_by_source(data.tags, {selected})
         self._tag_panel.set_tags(
@@ -606,13 +614,13 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
             data.available_languages,
             image_id=self._displayed_image_id,
             usage_counts=data.tag_usage_counts,
-            tag_types=data.tag_types,
+            tag_types=None if keep_tag_types else data.tag_types,
         )
 
     @Slot(int)
     def _on_source_changed(self, _index: int) -> None:
         """出所の選択が変わったら、同じ画像のタグを選択に合わせて描画し直す。"""
-        self._render_tags(self.current_data)
+        self._render_tags(self.current_data, keep_tag_types=True)
 
     def _update_caption_display(self, caption: str) -> None:
         """キャプション表示を更新"""

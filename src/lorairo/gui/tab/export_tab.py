@@ -461,9 +461,18 @@ class ExportTabWidget(QWidget):
         self._render_thumbnails(image_ids)
         self._update_scope_counts()
         self._update_available_resolutions(image_ids)
-        self._overlay_bar.set_tag_sources(
+        self._reload_tag_sources(image_ids)
+
+    def _reload_tag_sources(self, image_ids: list[int]) -> None:
+        """対象画像にあるタグの出所を取り直して出力バーの選択肢にする (ADR 0118)。
+
+        ステージング集合の変化だけでなく、タグの追加・reject で出所の構成が変わったときにも呼ぶ。
+        外した出所は外したまま保たれる。
+        """
+        sources = (
             self._service_container.dataset_export_service.get_tag_sources(image_ids) if image_ids else []
         )
+        self._overlay_bar.set_tag_sources(sources)
 
     @Slot()
     def _on_tag_sources_changed(self) -> None:
@@ -674,6 +683,7 @@ class ExportTabWidget(QWidget):
             self._staging_tag_panel.load_tags(self._image_ids)
         self._dataset_state_manager.refresh_images(image_ids)
         self._on_filter_tag_changed(active)
+        self._reload_tag_sources(self._image_ids)
 
     @Slot(str)
     def _on_db_reject_everywhere(self, tag: str) -> None:
@@ -839,6 +849,7 @@ class ExportTabWidget(QWidget):
         if self._aggregation_service is not None:
             self._staging_tag_panel.load_tags(self._image_ids)
         self._on_filter_tag_changed(active)
+        self._reload_tag_sources(self._image_ids)
 
     @Slot()
     def _on_current_image_cleared(self) -> None:
