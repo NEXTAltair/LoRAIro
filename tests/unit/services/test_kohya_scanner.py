@@ -59,6 +59,35 @@ def test_scan_ignores_text_without_image(tmp_path: Path) -> None:
     assert [i.file_stem for i in scan_kohya_directory(tmp_path)[0].images] == ["x"]
 
 
+def test_scan_collects_texts_without_image_by_stem(tmp_path: Path) -> None:
+    """同名の画像が無い学習テキストは、名前ごとに拡張子 (.txt → .caption の順) をまとめて残す (#1759)。"""
+    folder = tmp_path / "5_a"
+    _make_image(folder / "x.png")
+    (folder / "x.txt").write_text("with image")
+    (folder / "b.caption").write_text("a caption")
+    (folder / "b.txt").write_text("a, b")
+    (folder / "c.txt").write_text("")
+    (folder / "notes.md").write_text("ignored")
+
+    scanned = scan_kohya_directory(tmp_path)[0]
+
+    assert [(t.file_stem, [x.extension for x in t.texts]) for t in scanned.text_only] == [
+        ("b", [".txt", ".caption"]),
+        ("c", [".txt"]),
+    ]
+    assert scanned.text_only[0].texts[0].elements == ["a", "b"]
+    assert scanned.text_only[1].texts[0].raw_text == ""
+
+
+def test_scan_text_only_folder_has_no_images(tmp_path: Path) -> None:
+    folder = tmp_path / "5_a"
+    folder.mkdir()
+    (folder / "x.txt").write_text("a")
+    scanned = scan_kohya_directory(tmp_path)[0]
+    assert scanned.images == []
+    assert [t.file_stem for t in scanned.text_only] == ["x"]
+
+
 def test_trigger_candidate_uses_most_common_first_element(tmp_path: Path) -> None:
     for i in range(5):
         _make_image(tmp_path / "5_a" / f"{i}.png")

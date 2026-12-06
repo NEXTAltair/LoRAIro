@@ -65,6 +65,21 @@ lorairo-cli dataset resync-tags -p my-project
 
 GUI の稼働中は CLI から書き込めないことがあるため、GUI を閉じてから実行してください。
 
+### 外部で編集した学習テキストを新しい版として取り込み直す
+
+LoRAIro の外で編集した `.txt` 一式は、`--parent-version` に元の版を指定して `dataset import` で新しい版として取り込みます。版の学習テキストはファイルの内容そのまま(タグの削除も含む)になり、登録済みの画像は pHash の一致で再利用されて二重に登録されません。画像を含まず `.txt` / `.caption` だけを置いたフォルダは、親の版で同じフォルダ・同じ名前(フォルダが違えば版の中で一意な名前)の画像に紐付けます。紐付け先の無いテキストは `unmatched_texts` に数え、取り込みません(規則は ADR 0117)。
+
+取り込みでは通常タグは足すだけです。削除も通常タグに反映したいときは、取り込んだ版に `copy-tags --align` で揃えます。
+
+```bash
+# 版 12 を書き出して外部で編集したフォルダを、版 12 の子の版として取り込む
+lorairo-cli dataset import ./edited -p my-project --dataset my-dataset --version v13 --parent-version 12 --dry-run
+lorairo-cli dataset import ./edited -p my-project --dataset my-dataset --version v13 --parent-version 12
+# 通常タグも新しい版に揃える(取り込んだ版の ID を指定する)
+lorairo-cli dataset copy-tags 13 -p my-project --align --dry-run
+lorairo-cli dataset copy-tags 13 -p my-project --align
+```
+
 ### `--project` / `-p` に指定する値
 
 `--project` には、プロジェクトの `.lorairo-project` メタデータにある `name` を指定します。フォルダ名やパスではありません。

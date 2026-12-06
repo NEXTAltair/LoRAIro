@@ -7,7 +7,7 @@
 import re
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -58,6 +58,14 @@ class ScannedImage:
 
 
 @dataclass(frozen=True)
+class ScannedTextOnly:
+    """同名の画像が無い学習テキスト (外部で編集したテキスト一式の取り込み用、Issue #1759)。"""
+
+    file_stem: str
+    texts: list[ScannedText]
+
+
+@dataclass(frozen=True)
 class ScannedFolder:
     """スキャンした Kohya 形式フォルダ。"""
 
@@ -68,6 +76,9 @@ class ScannedFolder:
     images: list[ScannedImage]
     trigger_candidate: str | None
     trigger_match_rate: float
+    # 同名の画像が無い学習テキスト (Issue #1759)。画像を含まないフォルダでだけ、
+    # 親の版の画像へファイル名で紐付ける
+    text_only: list[ScannedTextOnly] = field(default_factory=list)
 
 
 def parse_folder_name(dir_name: str) -> tuple[int, str] | None:
@@ -210,6 +221,10 @@ def _scan_folder(
         images.append(ScannedImage(image_path, image_path.stem, texts))
         logger.debug(f"画像をスキャン: {image_path}")
 
+    text_only = _scan_text_only(dir_path, {image.file_stem for image in images}, cancel_check)
+    if text_only is None:
+        return None
+
     trigger_candidate, match_rate = _detect_trigger(images)
     return ScannedFolder(
         dir_path=dir_path,
@@ -219,7 +234,33 @@ def _scan_folder(
         images=images,
         trigger_candidate=trigger_candidate,
         trigger_match_rate=match_rate,
+        text_only=text_only,
     )
+
+
+def _scan_text_only(
+    dir_path: Path,
+    image_stems: set[str],
+    cancel_check: Callable[[], bool] | None = None,
+) -> list[ScannedTextOnly] | None:
+    """同名の画像が無い学習テキストを、名前 (拡張子を除く) ごとにまとめて読む。キャンセル時は None。"""
+    texts_by_stem: dict[str, list[ScannedText]] = {}
+    for text_path in sorted(dir_path.iterdir(), key=lambda p: p.name):
+        if cancel_check is not None and cancel_check():
+            return None
+        if not text_path.is_file() or text_path.suffix not in TEXT_EXTENSIONS:
+            continue
+        if text_path.stem in image_stems:
+            continue
+        raw_text = _read_raw_text(text_path)
+        texts_by_stem.setdefault(text_path.stem, []).append(
+            ScannedText(text_path.suffix, raw_text, split_elements(raw_text))
+        )
+    # 拡張子の並びは画像付きの学習テキストと同じ (TEXT_EXTENSIONS の順) にそろえる
+    return [
+        ScannedTextOnly(stem, sorted(texts, key=lambda t: TEXT_EXTENSIONS.index(t.extension)))
+        for stem, texts in sorted(texts_by_stem.items())
+    ]
 
 
 def scan_kohya_directory(
