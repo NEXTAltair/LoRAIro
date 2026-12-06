@@ -55,12 +55,15 @@ class FolderScanSummary:
         images_without_text: 学習テキスト (`.txt` / `.caption`) が無い画像数。
         trigger_candidate: 先頭要素の共通性から出したトリガーワード候補。閾値未満なら None。
         trigger_match_rate: 最頻の先頭要素を先頭に持つ画像の割合 (0.0〜1.0)。
+        texts_without_image: 同名の画像が無い学習テキストの数 (拡張子違いは 1 つと数える)。
+            画像を含まないフォルダでは、親の版の画像へファイル名で紐付ける (Issue #1759)。
     """
 
     image_count: int
     images_without_text: int
     trigger_candidate: str | None
     trigger_match_rate: float
+    texts_without_image: int = 0
 
 
 @dataclass(frozen=True)
@@ -262,6 +265,10 @@ class DatasetImportResult:
             登録に失敗した画像は数えない。
         tags_added: `KOHYA_DATASET` 行の無い画像へ足した `KOHYA_DATASET` の `Tag` 行数 (ADR 0104 §1)。
         tags_removed: 削除した `KOHYA_DATASET` の `Tag` 行数。取り込みは追加だけなので常に 0。
+        texts_linked_by_name: 画像を含まないフォルダの学習テキストのうち、親の版の画像へ
+            ファイル名で紐付けた数 (Issue #1759、ADR 0117)。
+        unmatched_texts: 画像を含まないフォルダの学習テキストのうち、親の版に同じ名前の画像が
+            無く、取り込まなかった数。
     """
 
     dataset_id: int
@@ -273,6 +280,8 @@ class DatasetImportResult:
     images_without_text: int = 0
     tags_added: int = 0
     tags_removed: int = 0
+    texts_linked_by_name: int = 0
+    unmatched_texts: int = 0
 
 
 @dataclass(frozen=True)
@@ -397,6 +406,7 @@ def summarize_folder(folder: ScannedFolder) -> FolderScanSummary:
         images_without_text=sum(1 for image in folder.images if not image.texts),
         trigger_candidate=folder.trigger_candidate,
         trigger_match_rate=folder.trigger_match_rate,
+        texts_without_image=len(folder.text_only),
     )
 
 
@@ -450,6 +460,81 @@ def _validate_folders(
             )
         targets.append((folder_plan, scanned))
     return targets
+
+
+def _is_text_only_folder(folder: ScannedFolder) -> bool:
+    """画像を含まず、学習テキストだけを持つフォルダか (Issue #1759)。"""
+    return not folder.images and bool(folder.text_only)
+
+
+@dataclass(frozen=True)
+class _ParentImageIndex:
+    """親の版の画像を、ファイル名で引くための索引 (ADR 0117)。"""
+
+    by_folder: dict[tuple[str, str], int]
+    by_stem: dict[str, set[int]]
+
+    def resolve(self, dir_name: str, file_stem: str) -> int | None:
+        """同じフォルダ・同じ名前の画像を返す。フォルダが違えば、名前が版の中で一意なときだけ返す。"""
+        image_id = self.by_folder.get((dir_name, file_stem))
+        if image_id is not None:
+            return image_id
+        candidates = self.by_stem.get(file_stem, set())
+        return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def _build_parent_image_index(repository: DatasetRepository, parent_version_id: int) -> _ParentImageIndex:
+    """親の版のフォルダ名・画像名から画像 ID への索引を作る。"""
+    snapshot = repository.get_version_snapshot(parent_version_id)
+    by_folder: dict[tuple[str, str], int] = {}
+    by_stem: dict[str, set[int]] = {}
+    for folder in snapshot.folders:
+        for image in folder.images:
+            by_folder[(folder.dir_name, image.file_stem)] = image.image_id
+            by_stem.setdefault(image.file_stem, set()).add(image.image_id)
+    return _ParentImageIndex(by_folder, by_stem)
+
+
+def _link_text_only_folder(
+    scanned: ScannedFolder,
+    parent_index: _ParentImageIndex | None,
+    check_cancel: Callable[[], None] | None,
+) -> tuple[list[FolderImageSpec], int]:
+    """画像を含まないフォルダの学習テキストを、親の版の画像へファイル名で紐付ける (ADR 0117 §3)。
+
+    画像を含むフォルダ (画像の無いテキストは取り込まない) と、索引が無い場合は何も紐付けない。
+
+    Returns:
+        紐付けた画像と学習テキスト、および紐付け先が無く取り込まなかったテキストの数。
+    """
+    images: list[FolderImageSpec] = []
+    if parent_index is None or not _is_text_only_folder(scanned):
+        return images, 0
+    linked_ids: set[int] = set()
+    unmatched = 0
+    for text_only in scanned.text_only:
+        if check_cancel is not None:
+            check_cancel()
+        image_id = parent_index.resolve(scanned.dir_name, text_only.file_stem)
+        # 同じ画像へ 2 つの名前が紐付く場合は、後の名前を取り込まない
+        if image_id is None or image_id in linked_ids:
+            unmatched += 1
+            logger.debug(
+                f"親の版に紐付けられる画像が無いため取り込みません: {scanned.dir_name}/{text_only.file_stem}"
+            )
+            continue
+        linked_ids.add(image_id)
+        images.append(
+            FolderImageSpec(
+                image_id=image_id,
+                file_stem=text_only.file_stem,
+                texts=[
+                    LearningTextSpec(text.extension, text.raw_text, list(text.elements))
+                    for text in text_only.texts
+                ],
+            )
+        )
+    return images, unmatched
 
 
 def _build_plan(
@@ -641,6 +726,10 @@ class DatasetImportService:
     ) -> DatasetImportResult:
         """計画に従ってディレクトリを取り込み、新しい版を作る。
 
+        画像を含まず学習テキストだけを持つフォルダは、画像を登録せず、親の版で同じフォルダ・同じ名前
+        (フォルダが違えば版の中で一意な名前) の画像へ紐付ける (外部で編集したテキスト一式の取り込み、
+        Issue #1759、ADR 0117)。画像を含むフォルダは従来どおり pHash で重複を判定して登録する。
+
         書き込み前に計画の検証と設定 json の正規化を済ませ、版の作成で衝突した場合は
         何も書かない。フォルダは 1 つずつ 1 トランザクションで追加するが、版は最後まで作業中
         (`is_working=True`) にしておき、書き終えてから確定する。途中で失敗したら、この取り込みで
@@ -663,7 +752,9 @@ class DatasetImportService:
             DatasetConflictError: 同じデータセットに同名の版がある、計画に同じフォルダが重複する、
                 フォルダ内で画像名が重複する場合。
             EmptyDatasetImportError: 取り込むフォルダが 1 つも無い場合 (空の版は作らない)。
-            ValueError: 計画のフォルダがスキャン結果に無い、または設定 json が読めない場合。
+            ValueError: 計画のフォルダがスキャン結果に無い、設定 json が読めない、または画像を含まない
+                フォルダ (学習テキストだけ) があるのに親の版が指定されていない場合。
+            LookupError: 画像を含まないフォルダの紐付けに使う親の版が存在しない場合。
             OSError: 設定 json を読めない場合。
         """
         scanned_by_dir = {folder.dir_name: folder for folder in scan_kohya_directory(root)}
@@ -674,6 +765,9 @@ class DatasetImportService:
         ]
         if not targets:
             raise _empty_import_error(root, _train_data_dir_hints(root, prepared_configs))
+        # 画像を含まないフォルダの学習テキストは、親の版の画像へファイル名で紐付ける (ADR 0117)。
+        # 親の版が無いと紐付け先が無いため、書き込みの前に拒否する
+        parent_index = self._parent_index_for_text_only(plan, targets)
 
         logger.info(
             f"データセット取り込み開始: {root} (dataset='{plan.dataset_name}', "
@@ -692,8 +786,12 @@ class DatasetImportService:
             image_count = 0
             skipped_images = 0
             images_without_text = 0
+            texts_linked_by_name = 0
+            unmatched_texts = 0
             for position, (folder_plan, scanned) in enumerate(targets):
-                images: list[FolderImageSpec] = []
+                images, unmatched = _link_text_only_folder(scanned, parent_index, check_cancel)
+                texts_linked_by_name += len(images)
+                unmatched_texts += unmatched
                 for scanned_image in scanned.images:
                     if check_cancel is not None:
                         check_cancel()
@@ -749,7 +847,8 @@ class DatasetImportService:
             f"データセット取り込み完了: version_id={version_id}, folders={len(targets)}, "
             f"images={image_count}, skipped={skipped_images}, without_text={images_without_text}, "
             f"configs={len(training_config_ids)}, tags_added={tag_sync.tags_added}, "
-            f"tags_removed={tag_sync.tags_removed}"
+            f"tags_removed={tag_sync.tags_removed}, texts_linked_by_name={texts_linked_by_name}, "
+            f"unmatched_texts={unmatched_texts}"
         )
         return DatasetImportResult(
             dataset_id=dataset_id,
@@ -761,7 +860,27 @@ class DatasetImportService:
             images_without_text=images_without_text,
             tags_added=tag_sync.tags_added,
             tags_removed=tag_sync.tags_removed,
+            texts_linked_by_name=texts_linked_by_name,
+            unmatched_texts=unmatched_texts,
         )
+
+    def _parent_index_for_text_only(
+        self, plan: DatasetImportPlan, targets: list[tuple[FolderImportPlan, ScannedFolder]]
+    ) -> _ParentImageIndex | None:
+        """画像を含まないフォルダがあれば、紐付けに使う親の版の索引を作る。無ければ None。
+
+        Raises:
+            ValueError: 画像を含まないフォルダがあるのに親の版が指定されていない場合。
+            LookupError: 親の版が存在しない場合。
+        """
+        if not any(_is_text_only_folder(scanned) for _, scanned in targets):
+            return None
+        if plan.parent_version_id is None:
+            raise ValueError(
+                "画像を含まないフォルダ (学習テキストだけ) を取り込むには、"
+                "紐付け先の画像を持つ親の版を指定してください"
+            )
+        return _build_parent_image_index(self._repository, plan.parent_version_id)
 
     def _rollback_import(self, version_id: int, training_config_ids: list[int]) -> None:
         """取り込みの途中で失敗した版・フォルダ・設定 json を削除する。

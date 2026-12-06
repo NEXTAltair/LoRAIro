@@ -123,6 +123,7 @@ ADR は OKF (Open Knowledge Format) バンドルとして管理する。各 ADR 
 | [0113](0113-project-merge-with-version-history.md) | 複数プロジェクトを画像・タグ・データセットの版履歴ごと統合する | 2026-12-03 | Accepted |
 | [0114](0114-gui-one-screen-one-task.md) | GUI は 1 画面 1 作業で組み、取り込みは 1 つのダイアログで作業を切り替える | 2026-11-29 | Accepted |
 | [0115](0115-trigger-word-terminology-and-storage.md) | トリガーワード系の 4 経路は用語を分けて明示し、保存先は変えない | 2026-12-01 | Accepted |
+| [0117](0117-reimport-externally-edited-learning-texts.md) | 外部で編集した学習テキスト一式は、既存画像に紐付けた新しい版として取り込む | 2026-12-06 | Accepted |
 | [0118](0118-tag-source-selection-for-export-and-display.md) | タグの出所 (tags.model_id) を、エクスポートの対象と画像詳細の表示で選べるようにする | 2026-12-06 | Accepted |
 <!-- OKF-TABLE:END -->
 
