@@ -37,6 +37,7 @@ class DatasetExportWorker(QObject):
         export_format: str,
         merge_caption: bool = False,
         overlay_plan: ExportOverlayPlan | None = None,
+        tag_model_ids: frozenset[int] | None = None,
     ) -> None:
         """Initialize export worker.
 
@@ -48,6 +49,7 @@ class DatasetExportWorker(QObject):
             export_format: Export format ("txt_separate", "txt_merged", "txt_candidates", "json")
             merge_caption: Whether to merge captions with tags
             overlay_plan: 出力オーバーレイプラン (ADR 0080)。None で従来挙動を維持する。
+            tag_model_ids: 含めるタグの出所 (``tags.model_id``) 集合。None で全出所 (ADR 0118)。
         """
         super().__init__()
         self.export_service = export_service
@@ -57,6 +59,7 @@ class DatasetExportWorker(QObject):
         self.export_format = export_format
         self.merge_caption = merge_caption
         self.overlay_plan = overlay_plan
+        self.tag_model_ids = tag_model_ids
         self._cancelled = False
         self.report = ExportResult(image_ids)
 
@@ -101,6 +104,7 @@ class DatasetExportWorker(QObject):
                     resolution=self.resolution,
                     criteria=criteria,
                     overlay_plan=self.overlay_plan,
+                    tag_model_ids=self.tag_model_ids,
                     report=self.report,
                     progress_callback=_on_progress,
                     should_cancel=lambda: self._cancelled,
@@ -115,6 +119,7 @@ class DatasetExportWorker(QObject):
                     merge_caption=merge_option,
                     caption_candidates=self.export_format == "txt_candidates",
                     overlay_plan=self.overlay_plan,
+                    tag_model_ids=self.tag_model_ids,
                     report=self.report,
                     progress_callback=_on_progress,
                     should_cancel=lambda: self._cancelled,

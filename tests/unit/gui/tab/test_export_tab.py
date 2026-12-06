@@ -13,6 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from lorairo.domain.tag_source import TagSource
 from lorairo.gui.state.staging_state import StagingStateManager
 from lorairo.gui.tab.export_tab import ExportTabWidget
 from lorairo.gui.widgets.export_overlay_bar import ExportOverlayBar
@@ -37,6 +38,8 @@ def service_container() -> Mock:
         "issues": [],
     }
     container.dataset_export_service.get_available_resolutions.return_value = {}
+    # ADR 0118: タグの出所の選択肢はデフォルトで無し (個別テストで上書きする)。
+    container.dataset_export_service.get_tag_sources.return_value = []
     return container
 
 
@@ -352,6 +355,131 @@ def test_export_passes_caption_candidates_only_for_candidates_format(
     _, kwargs = export_service.export_with_criteria.call_args
     assert kwargs["format_type"] == "txt"
     assert kwargs["caption_candidates"] is expected_candidates
+
+
+_TAG_SOURCES = [
+    TagSource(model_id=1, name="KOHYA_DATASET", tag_count=30, image_count=3),
+    TagSource(model_id=2, name="MANUAL_EDIT", tag_count=6, image_count=3),
+    TagSource(model_id=3, name="wd-vit-tagger", tag_count=9, image_count=1),
+]
+
+
+def _prepare_source_export(
+    qtbot, monkeypatch, service_container: Mock, staging_manager: StagingStateManager
+) -> ExportTabWidget:
+    """出所の選択肢 3 件を持つエクスポートタブを作り、書き出しを同期実行にして返す。"""
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: "/tmp/export_out")
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(
+        "lorairo.gui.tab.export_tab.show_warning", lambda *a, **k: QMessageBox.StandardButton.Ok
+    )
+    export_service = service_container.dataset_export_service
+    export_service.export_with_criteria.return_value = "/tmp/export_out"
+    export_service.get_tag_sources.return_value = _TAG_SOURCES
+
+    widget = ExportTabWidget(service_container=service_container, staging_state_manager=staging_manager)
+    qtbot.addWidget(widget)
+    widget.show()
+    qtbot.waitUntil(lambda: widget.isVisible(), timeout=1000)
+    staging_manager.add_image_ids([1, 2, 3])
+    monkeypatch.setattr(widget, "_start_export_worker", lambda worker: worker.run())
+    return widget
+
+
+@pytest.mark.gui
+def test_staging_change_loads_tag_sources_into_overlay_bar(
+    qtbot, monkeypatch, service_container: Mock, staging_manager: StagingStateManager
+) -> None:
+    """ステージング集合が変わると、その画像にあるタグの出所が出力バーの選択肢になる (#1760)。"""
+    widget = _prepare_source_export(qtbot, monkeypatch, service_container, staging_manager)
+
+    service_container.dataset_export_service.get_tag_sources.assert_called_with([1, 2, 3])
+    assert list(widget._overlay_bar._source_actions) == [1, 2, 3]
+
+
+@pytest.mark.gui
+@pytest.mark.parametrize("export_format", ["txt_separate", "json"])
+def test_export_without_source_selection_passes_no_restriction(
+    qtbot,
+    monkeypatch,
+    service_container: Mock,
+    staging_manager: StagingStateManager,
+    export_format: str,
+) -> None:
+    """出所を絞らない既定では tag_model_ids=None が渡り、従来どおり全出所を書き出す (#1760)。"""
+    widget = _prepare_source_export(qtbot, monkeypatch, service_container, staging_manager)
+    combo = widget._overlay_bar._format_combo
+    combo.setCurrentIndex(combo.findData(export_format))
+
+    widget._overlay_bar._export_btn.click()
+
+    _, kwargs = service_container.dataset_export_service.export_with_criteria.call_args
+    assert kwargs["tag_model_ids"] is None
+
+
+@pytest.mark.gui
+@pytest.mark.parametrize("export_format", ["txt_separate", "json"])
+def test_export_passes_selected_tag_sources(
+    qtbot,
+    monkeypatch,
+    service_container: Mock,
+    staging_manager: StagingStateManager,
+    export_format: str,
+) -> None:
+    """外した出所を除いた model_id 集合が書き出しへ渡る (#1760)。"""
+    widget = _prepare_source_export(qtbot, monkeypatch, service_container, staging_manager)
+    combo = widget._overlay_bar._format_combo
+    combo.setCurrentIndex(combo.findData(export_format))
+    widget._overlay_bar._source_actions[2].setChecked(False)
+
+    widget._overlay_bar._export_btn.click()
+
+    _, kwargs = service_container.dataset_export_service.export_with_criteria.call_args
+    assert kwargs["tag_model_ids"] == frozenset({1, 3})
+
+
+@pytest.mark.gui
+def test_export_is_blocked_when_no_tag_source_is_selected(
+    qtbot, monkeypatch, service_container: Mock, staging_manager: StagingStateManager
+) -> None:
+    """出所を 1 つも選んでいないときは、タグが空の出力を作らず警告して止める (#1760)。"""
+    warnings: list[str] = []
+    widget = _prepare_source_export(qtbot, monkeypatch, service_container, staging_manager)
+    monkeypatch.setattr(
+        "lorairo.gui.tab.export_tab.show_warning", lambda _parent, _title, message: warnings.append(message)
+    )
+    for action in widget._overlay_bar._source_actions.values():
+        action.setChecked(False)
+
+    widget._overlay_bar._export_btn.click()
+
+    service_container.dataset_export_service.export_with_criteria.assert_not_called()
+    assert warnings == ["含めるタグの出所が 1 つも選ばれていません。"]
+
+
+@pytest.mark.gui
+def test_preview_follows_selected_tag_sources(
+    qtbot, monkeypatch, service_container: Mock, staging_manager: StagingStateManager
+) -> None:
+    """選択画像の出力プレビューも、選んだ出所のタグだけになる (#1760)。"""
+    widget = _prepare_source_export(qtbot, monkeypatch, service_container, staging_manager)
+    widget._on_current_image_data_changed(
+        {
+            "id": 1,
+            "tags": [
+                {"tag": "kohya_a", "model_id": 1},
+                {"tag": "stamp", "model_id": 2},
+                {"tag": "tagger_a", "model_id": 3},
+            ],
+        }
+    )
+    assert widget._overlay_bar._selected_db_tags == ["kohya_a", "stamp", "tagger_a"]
+
+    widget._overlay_bar._source_actions[2].setChecked(False)
+
+    assert widget._overlay_bar._selected_db_tags == ["kohya_a", "tagger_a"]
 
 
 @pytest.mark.gui

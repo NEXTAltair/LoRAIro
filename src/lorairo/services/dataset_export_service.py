@@ -20,6 +20,7 @@ from ..database.access_policy import is_read_only, read_only_scope
 from ..database.db_core import resolve_stored_path
 from ..database.db_manager import ImageDatabaseManager
 from ..database.filter_criteria import ImageFilterCriteria
+from ..domain.tag_source import TagSource, filter_tags_by_source
 from ..filesystem import FileSystemManager
 from ..utils.language_keys import canonical_language_key, translation_for_language
 from .caption_batch_edit import resolve_export_caption
@@ -444,6 +445,7 @@ class DatasetExportService:
         progress_callback: Callable[[int, int, int], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
         caption_candidates: bool = False,
+        tag_model_ids: frozenset[int] | None = None,
     ) -> Path:
         """Export dataset in TXT format compatible with kohya-ss training.
 
@@ -469,6 +471,8 @@ class DatasetExportService:
             should_cancel: Optional predicate checked before each image; True stops processing.
             caption_candidates: True なら .txt を「タグ候補 / ``---===---`` / キャプション候補」の
                 複数候補形式で書く (kohya sd-scripts の multiline caption)。``merge_caption`` より優先する。
+            tag_model_ids: 含めるタグの出所 (``tags.model_id``) 集合。None は出所で絞らず従来どおり
+                全出所を含める (ADR 0118)。
 
         Returns:
             Path: Path to the exported dataset directory
@@ -512,6 +516,7 @@ class DatasetExportService:
                 resolution=resolution,
                 merge_caption=merge_caption,
                 caption_candidates=caption_candidates,
+                tag_model_ids=tag_model_ids,
                 tag_format=tag_format,
                 overlay_plan=overlay_plan,
                 language_roots=language_roots,
@@ -552,6 +557,7 @@ class DatasetExportService:
         resolution: int,
         merge_caption: bool,
         caption_candidates: bool,
+        tag_model_ids: frozenset[int] | None,
         tag_format: str,
         overlay_plan: ExportOverlayPlan | None,
         language_roots: list[tuple[str, Path]],
@@ -568,7 +574,9 @@ class DatasetExportService:
             processed_image_path, image_data = export_input
             base_filename = processed_image_path.stem
 
-            export_tags = self._resolve_export_tags(image_data["tags"])
+            export_tags = self._resolve_export_tags(
+                filter_tags_by_source(image_data["tags"], tag_model_ids)
+            )
             export_caption = self._resolve_export_caption(image_data["captions"])
             tag_list = [tag_data["tag"] for tag_data in export_tags]
             canonical_tags = self._build_export_tag_list(
@@ -631,6 +639,7 @@ class DatasetExportService:
         report: ExportResult | None = None,
         progress_callback: Callable[[int, int, int], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        tag_model_ids: frozenset[int] | None = None,
     ) -> Path:
         """Export dataset in JSON metadata format compatible with kohya-ss.
 
@@ -654,6 +663,8 @@ class DatasetExportService:
                 Records completed files and failures without changing the Path return value.
             progress_callback: Optional callback invoked as (completed_count, total_count, image_id).
             should_cancel: Optional predicate checked before each image; True stops processing.
+            tag_model_ids: 含めるタグの出所 (``tags.model_id``) 集合。None は出所で絞らず従来どおり
+                全出所を含める (ADR 0118)。
 
         Returns:
             Path: Path to the exported dataset directory
@@ -700,6 +711,7 @@ class DatasetExportService:
             if self._export_single_json_image(
                 image_id=image_id,
                 resolution=resolution,
+                tag_model_ids=tag_model_ids,
                 tag_format=tag_format,
                 overlay_plan=overlay_plan,
                 language_roots=language_roots,
@@ -732,6 +744,7 @@ class DatasetExportService:
         *,
         image_id: int,
         resolution: int,
+        tag_model_ids: frozenset[int] | None,
         tag_format: str,
         overlay_plan: ExportOverlayPlan | None,
         language_roots: list[tuple[str, Path]],
@@ -753,7 +766,9 @@ class DatasetExportService:
             ):
                 return False
 
-            export_tags = self._resolve_export_tags(image_data["tags"])
+            export_tags = self._resolve_export_tags(
+                filter_tags_by_source(image_data["tags"], tag_model_ids)
+            )
             export_caption = self._resolve_export_caption(image_data["captions"])
             tag_list = [tag_data["tag"] for tag_data in export_tags]
             canonical_tags = self._build_export_tag_list(
@@ -1241,6 +1256,19 @@ class DatasetExportService:
             if strict:
                 raise
             return None
+
+    def get_tag_sources(self, image_ids: list[int]) -> list[TagSource]:
+        """対象画像にある採用中タグの出所を件数付きで返す (ADR 0118)。
+
+        エクスポートで含める出所 (``tag_model_ids``) を選ぶ UI の選択肢に使う。
+
+        Args:
+            image_ids: エクスポート対象の画像 ID。
+
+        Returns:
+            出所ごとの TagSource (タグ行数の多い順)。
+        """
+        return self.db_manager.get_tag_sources(image_ids)
 
     def get_available_resolutions(self, image_ids: list[int]) -> dict[int, list[int]]:
         """Get available processed resolutions for given image IDs.

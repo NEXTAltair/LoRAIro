@@ -21,6 +21,7 @@ from ..domain.generation_metadata import (
     GenerationMetadataResult,
     GenerationMetadataStatus,
 )
+from ..domain.tag_source import TagSource
 from ..filesystem import FileSystemManager
 from ..utils.log import logger
 from ..utils.tools import calculate_phash
@@ -1844,6 +1845,18 @@ class ImageDatabaseManager:
 
         """
         return self.image_repo.get_batch_available_resolutions(image_ids)
+
+    def get_tag_sources(self, image_ids: list[int]) -> list[TagSource]:
+        """対象画像にある採用中タグの出所を件数付きで取得します (ADR 0118)。
+
+        Args:
+            image_ids: 画像IDリスト
+
+        Returns:
+            出所ごとの TagSource (タグ行数の多い順)
+
+        """
+        return self.image_repo.get_tag_sources(image_ids)
 
     def filter_image_ids_with_tag_changes_since(self, image_ids: list[int], since: datetime) -> list[int]:
         """指定日時以降にタグ変更があった image_id に絞り込む (#614)。

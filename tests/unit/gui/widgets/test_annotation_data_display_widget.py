@@ -824,3 +824,101 @@ class TestTagsChipBoundedScroll:
         widget.update_data(self._make_data(2))
         qtbot.waitUntil(lambda: widget._tags_scroll.height() > 0, timeout=2000)
         assert widget._tags_scroll.height() < widget._TAGS_MAX_HEIGHT
+
+
+class TestTagSourceSwitch:
+    """タグの出所 (model_id) 別の表示切り替え (ADR 0118, #1760)。"""
+
+    @pytest.fixture
+    def widget(self, qtbot):
+        w = AnnotationDataDisplayWidget()
+        qtbot.addWidget(w)
+        return w
+
+    @staticmethod
+    def _tag(name: str, model_id: int | None, model_name: str) -> dict:
+        return {"tag": name, "tag_id": None, "model_id": model_id, "model_name": model_name}
+
+    @pytest.fixture
+    def mixed(self) -> AnnotationData:
+        """KOHYA_DATASET / MANUAL_EDIT / タガーの 3 出所が混在する画像。"""
+        return AnnotationData(
+            tags=[
+                self._tag("kohya_a", 1, "KOHYA_DATASET"),
+                self._tag("stamp", 2, "MANUAL_EDIT"),
+                self._tag("tagger_a", 3, "wd-vit-tagger"),
+            ]
+        )
+
+    def test_default_is_merged_view_of_every_source(self, widget, mixed):
+        """既定は全出所を統合した従来どおりの表示で、切り替えコンボが現れる。"""
+        widget.update_data(mixed, image_id=1)
+
+        assert widget.displayed_tags_text() == "kohya_a, stamp, tagger_a"
+        assert not widget._source_combo.isHidden()
+        assert widget._source_combo.count() == 4
+        assert widget._source_combo.currentData() is None
+
+    def test_selecting_a_source_shows_only_its_tags(self, widget, mixed):
+        """出所を選ぶと、その出所のタグだけが表示される。"""
+        widget.update_data(mixed, image_id=1)
+
+        widget._source_combo.setCurrentIndex(widget._source_combo.findData(2))
+
+        assert widget.displayed_tags_text() == "stamp"
+
+    def test_switching_back_to_merged_restores_every_tag(self, widget, mixed):
+        """統合表示へ戻すと全出所のタグが再び表示される。"""
+        widget.update_data(mixed, image_id=1)
+        widget._source_combo.setCurrentIndex(widget._source_combo.findData(2))
+
+        widget._source_combo.setCurrentIndex(0)
+
+        assert widget.displayed_tags_text() == "kohya_a, stamp, tagger_a"
+
+    def test_selection_is_kept_for_next_image_with_same_source(self, widget, mixed):
+        """次の画像にも同じ出所があれば、選択した出所のまま表示する。"""
+        widget.update_data(mixed, image_id=1)
+        widget._source_combo.setCurrentIndex(widget._source_combo.findData(3))
+
+        widget.update_data(mixed, image_id=2)
+
+        assert widget._source_combo.currentData() == 3
+        assert widget.displayed_tags_text() == "tagger_a"
+
+    def test_selection_falls_back_to_merged_when_source_missing(self, widget, mixed):
+        """次の画像に選択中の出所が無ければ、統合表示へ戻す。"""
+        widget.update_data(mixed, image_id=1)
+        widget._source_combo.setCurrentIndex(widget._source_combo.findData(3))
+        other = AnnotationData(tags=[self._tag("x", 1, "KOHYA_DATASET"), self._tag("y", 2, "MANUAL_EDIT")])
+
+        widget.update_data(other, image_id=2)
+
+        assert widget._source_combo.currentData() is None
+        assert widget.displayed_tags_text() == "x, y"
+
+    def test_combo_hidden_when_image_has_single_source(self, widget):
+        """出所が 1 つしかない画像では切り替えコンボを出さず、表示は従来のまま。"""
+        data = AnnotationData(tags=[self._tag("a", 1, "KOHYA_DATASET"), self._tag("b", 1, "KOHYA_DATASET")])
+
+        widget.update_data(data, image_id=1)
+
+        assert widget._source_combo.isHidden()
+        assert widget.displayed_tags_text() == "a, b"
+
+    def test_combo_hidden_when_tags_have_no_model_id(self, widget):
+        """model_id を持たないタグ行 (従来データ) では切り替えコンボを出さず、全タグを表示する。"""
+        data = AnnotationData(tags=[{"tag": "a", "tag_id": None}, {"tag": "b", "tag_id": None}])
+
+        widget.update_data(data, image_id=1)
+
+        assert widget._source_combo.isHidden()
+        assert widget.displayed_tags_text() == "a, b"
+
+    def test_current_data_keeps_every_tag_while_filtered(self, widget, mixed):
+        """表示を絞っても保持するデータは全タグのまま (他の処理が出所に影響されない)。"""
+        widget.update_data(mixed, image_id=1)
+
+        widget._source_combo.setCurrentIndex(widget._source_combo.findData(1))
+
+        assert [t["tag"] for t in widget.current_data.tags] == ["kohya_a", "stamp", "tagger_a"]

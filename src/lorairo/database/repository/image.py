@@ -56,6 +56,7 @@ from ...domain.registration_date_range import (
     utc_to_local_date,
 )
 from ...domain.score_scaler import calibrate_to_display, display_weight_for
+from ...domain.tag_source import TagSource
 from ...utils.log import logger
 from ..filter_criteria import ImageFilterCriteria, KeywordSearchGroup
 from ..schema import (
@@ -1140,6 +1141,51 @@ class ImageRepository(BaseRepository):
             ]
             for image_id in image_ids
         }
+
+    def get_tag_sources(self, image_ids: list[int]) -> list[TagSource]:
+        """対象画像にある採用中タグの出所 (``tags.model_id``) を件数付きで一覧する (ADR 0118)。
+
+        Args:
+            image_ids: 対象の画像 ID。
+
+        Returns:
+            出所ごとの ``TagSource``。タグ行数の多い順 (同数は名前順)。``model_id`` が NULL の行は
+            出所として選べないので含めない。
+
+        Raises:
+            SQLAlchemyError: データベース操作でエラーが発生した場合。
+        """
+        if not image_ids:
+            return []
+
+        tag_counts: dict[int, int] = {}
+        image_sets: dict[int, set[int]] = {}
+        names: dict[int, str] = {}
+        with self.session_factory() as session:
+            for i in range(0, len(image_ids), self.BATCH_CHUNK_SIZE):
+                chunk = image_ids[i : i + self.BATCH_CHUNK_SIZE]
+                rows = session.execute(
+                    select(Tag.model_id, Model.name, Tag.image_id)
+                    .join(Model, Model.id == Tag.model_id)
+                    .where(Tag.image_id.in_(chunk), Tag.rejected_at.is_(None))
+                ).all()
+                for model_id, name, image_id in rows:
+                    if model_id is None or image_id is None:
+                        continue  # join と IN 条件で除かれているが、型を int に絞る
+                    names[model_id] = name
+                    tag_counts[model_id] = tag_counts.get(model_id, 0) + 1
+                    image_sets.setdefault(model_id, set()).add(image_id)
+
+        sources = [
+            TagSource(
+                model_id=model_id,
+                name=names[model_id],
+                tag_count=tag_counts[model_id],
+                image_count=len(image_sets[model_id]),
+            )
+            for model_id in tag_counts
+        ]
+        return sorted(sources, key=lambda source: (-source.tag_count, source.name))
 
     def get_processed_image(
         self,

@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...database.db_core import resolve_stored_path
+from ...domain.tag_source import filter_tags_by_source
 from ...services.caption_batch_edit import CAPTION_EDIT_MODES, CaptionEditMode, apply_caption_batch_edit
 from ...services.export_overlay import ExportOverlayPlan, ExportTagOverlay, ScopedOverlayRule
 from ...services.service_container import SERVICE_WIRING_ERRORS
@@ -151,6 +152,8 @@ class ExportTabWidget(QWidget):
         # 詳細ペインの in-place タグ編集かを「同一 image_id でタグ集合が変化したか」で判別する。
         self._last_preview_image_id: int | None = None
         self._last_preview_tags: frozenset[str] | None = None
+        # プレビューを出所指定で再計算するため、直近の選択画像のタグ行 (全出所) を保持する (ADR 0118)
+        self._last_preview_tag_rows: list[dict[str, Any]] = []
 
         # 左ペインのタグ集計サービス (db_manager がある場合のみ)。
         self._aggregation_service: StagingTagAggregationService | None = (
@@ -249,6 +252,7 @@ class ExportTabWidget(QWidget):
         self._overlay_bar.export_requested.connect(self._on_export_requested)
         self._overlay_bar.cancel_requested.connect(self._on_cancel_export_requested)
         self._overlay_bar.validate_requested.connect(self._on_validate_requested)
+        self._overlay_bar.tag_sources_changed.connect(self._on_tag_sources_changed)
         root.addWidget(self._overlay_bar)
 
     @Slot()
@@ -457,6 +461,35 @@ class ExportTabWidget(QWidget):
         self._render_thumbnails(image_ids)
         self._update_scope_counts()
         self._update_available_resolutions(image_ids)
+        self._overlay_bar.set_tag_sources(
+            self._service_container.dataset_export_service.get_tag_sources(image_ids) if image_ids else []
+        )
+
+    @Slot()
+    def _on_tag_sources_changed(self) -> None:
+        """含めるタグの出所の選択が変わったら、選択画像の出力プレビューを選択に合わせる (ADR 0118)。"""
+        if self._last_preview_image_id is None:
+            return
+        self._overlay_bar.set_selected_image(
+            self._last_preview_image_id, self._preview_tag_names(self._last_preview_tag_rows)
+        )
+
+    def _preview_tag_names(self, tag_rows: list[dict[str, Any]]) -> list[str]:
+        """タグ行から、選択中の出所に絞った出現順 unique のタグ名を返す。"""
+        selected = filter_tags_by_source(tag_rows, self._overlay_bar.selected_tag_model_ids())
+        return self._unique_tag_names(selected)
+
+    @staticmethod
+    def _unique_tag_names(tag_rows: list[dict[str, Any]]) -> list[str]:
+        """タグ行から出現順を保った unique なタグ名を返す。"""
+        seen: set[str] = set()
+        names: list[str] = []
+        for tag in tag_rows:
+            name = tag.get("tag")
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+        return names
 
     def _update_available_resolutions(self, image_ids: list[int]) -> None:
         """対象画像に実在する解像度で overlay bar の選択肢を更新する (#1106)。
@@ -769,17 +802,16 @@ class ExportTabWidget(QWidget):
             self._overlay_bar.set_selected_image(None, [])
             self._last_preview_image_id = None
             self._last_preview_tags = None
+            self._last_preview_tag_rows = []
             return
         image_id = image_data.get("id")
         # 同一タグが複数モデル由来で重複し得るため、export の _resolve_export_tags と同じく
         # 出現順を保った unique 化を行う。プレビューに "smile, smile" が出るのを防ぐ (Codex P2)。
-        seen: set[str] = set()
-        db_tags: list[str] = []
-        for t in image_data.get("tags", []):
-            if isinstance(t, dict) and t.get("tag") and t["tag"] not in seen:
-                seen.add(t["tag"])
-                db_tags.append(t["tag"])
-        self._overlay_bar.set_selected_image(image_id, db_tags)
+        tag_rows = [t for t in image_data.get("tags", []) if isinstance(t, dict)]
+        self._last_preview_tag_rows = tag_rows
+        # in-place 編集判定には出所指定の影響を受けない全出所のタグ名を使い、プレビューだけを出所で絞る。
+        db_tags = self._unique_tag_names(tag_rows)
+        self._overlay_bar.set_selected_image(image_id, self._preview_tag_names(tag_rows))
 
         # in-place 編集判定: 同一画像でタグ集合が変わったとき集計/絞り込みを再計算する (Codex P2)。
         tags_key = frozenset(db_tags)
@@ -893,6 +925,12 @@ class ExportTabWidget(QWidget):
             )
             return
 
+        # 含めるタグの出所 (ADR 0118)。None は全出所 (従来どおり)。空集合はタグが 1 件も出ないので止める。
+        tag_model_ids = self._overlay_bar.selected_tag_model_ids()
+        if tag_model_ids is not None and not tag_model_ids:
+            show_warning(self, "エクスポート", "含めるタグの出所が 1 つも選ばれていません。")
+            return
+
         resolution = self._overlay_bar.selected_resolution()
         if not self._validate_export_resolution(effective_ids, resolution):
             return
@@ -940,6 +978,7 @@ class ExportTabWidget(QWidget):
             export_format=export_format,
             merge_caption=merge_caption,
             overlay_plan=overlay_plan,
+            tag_model_ids=tag_model_ids,
         )
         worker.progress.connect(self._on_export_progress)
         worker.finished.connect(self._on_export_finished)

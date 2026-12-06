@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractScrollArea,
     QApplication,
+    QComboBox,
     QGroupBox,
     QHeaderView,
     QLabel,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ...domain.tag_source import filter_tags_by_source
 from ...gui.designer.AnnotationDataDisplayWidget_ui import Ui_AnnotationDataDisplayWidget
 from ...utils.log import logger
 from .caption_review_panel import CaptionReviewPanel
@@ -158,6 +160,8 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
 
         # 現在のデータ
         self.current_data: AnnotationData = AnnotationData()
+        # 表示中の画像 ID (出所切り替えでの再描画に使う)
+        self._displayed_image_id: int | None = None
 
         # UI初期化
         self._setup_tag_panel()
@@ -183,6 +187,15 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
         self.verticalLayoutTags.removeWidget(self.tableWidgetTags)
         self.tableWidgetTags.setParent(None)
         self.tableWidgetTags.deleteLater()
+
+        # タグの出所 (取り込み・手動・タガーなど) の表示切り替え (ADR 0118)。
+        # 既定は全出所の統合表示で、出所が 2 つ以上ある画像だけ表示する。
+        self._source_combo = QComboBox(self.groupBoxTags)
+        self._source_combo.setObjectName("tagSourceCombo")
+        self._source_combo.setToolTip("タグを出所 (取り込み・手動・タガーなど) で切り替えて表示する")
+        self._source_combo.setVisible(False)
+        self._source_combo.currentIndexChanged.connect(self._on_source_changed)
+        self.verticalLayoutTags.addWidget(self._source_combo)
 
         self._tag_panel = TagPanelWidget(self.groupBoxTags)
         self.verticalLayoutTags.addWidget(self._tag_panel)
@@ -524,18 +537,13 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
         """
         try:
             self.current_data = data
+            self._displayed_image_id = image_id
+            self._refresh_source_combo(data.tags)
 
             # タグ表示更新 (TagPanelWidget へ委譲)。image_id が変わったときだけ表示状態を
             # リセットし、同一画像の reject reload では ✕ の非表示などを保持する。
             # 使用頻度の第2軸 (metric_source, #990) は set_tags へ統合して 1 度で描画する。
-            self._tag_panel.set_tags(
-                data.tags,
-                data.tag_translations,
-                data.available_languages,
-                image_id=image_id,
-                usage_counts=data.tag_usage_counts,
-                tag_types=data.tag_types,
-            )
+            self._render_tags(data)
 
             # キャプション表示更新
             self._update_caption_display(data.caption)
@@ -565,6 +573,46 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
 
         except Exception as e:
             logger.opt(exception=True).error(f"Error updating annotation data: {e}")
+
+    def _refresh_source_combo(self, tags: list[dict[str, Any]]) -> None:
+        """出所コンボを、表示する画像のタグにある出所で組み直す (ADR 0118)。
+
+        先頭は全出所の統合表示。直前に選んだ出所が新しい画像にもあれば選択を保ち、無ければ
+        統合表示に戻す。出所が 2 つに満たない画像ではコンボを隠す。
+        """
+        previous = self._source_combo.currentData()
+        names: dict[int, str] = {}
+        for tag in tags:
+            model_id = tag.get("model_id")
+            if isinstance(model_id, int) and model_id not in names:
+                names[model_id] = str(tag.get("model_name") or "Unknown")
+        self._source_combo.blockSignals(True)
+        self._source_combo.clear()
+        self._source_combo.addItem("出所: すべて (統合表示)", None)
+        for model_id, name in names.items():
+            self._source_combo.addItem(f"出所: {name}", model_id)
+        restored = self._source_combo.findData(previous) if previous is not None else 0
+        self._source_combo.setCurrentIndex(max(restored, 0))
+        self._source_combo.blockSignals(False)
+        self._source_combo.setVisible(len(names) >= 2)
+
+    def _render_tags(self, data: AnnotationData) -> None:
+        """選択中の出所に絞ったタグを TagPanelWidget へ渡す。出所未選択なら全タグを渡す。"""
+        selected = self._source_combo.currentData()
+        tags = data.tags if selected is None else filter_tags_by_source(data.tags, {selected})
+        self._tag_panel.set_tags(
+            tags,
+            data.tag_translations,
+            data.available_languages,
+            image_id=self._displayed_image_id,
+            usage_counts=data.tag_usage_counts,
+            tag_types=data.tag_types,
+        )
+
+    @Slot(int)
+    def _on_source_changed(self, _index: int) -> None:
+        """出所の選択が変わったら、同じ画像のタグを選択に合わせて描画し直す。"""
+        self._render_tags(self.current_data)
 
     def _update_caption_display(self, caption: str) -> None:
         """キャプション表示を更新"""
@@ -721,6 +769,8 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
         try:
             # データリセット
             self.current_data = AnnotationData()
+            self._displayed_image_id = None
+            self._refresh_source_combo([])
 
             # タグ欄クリア (TagPanelWidget へ委譲)
             self._tag_panel.clear()

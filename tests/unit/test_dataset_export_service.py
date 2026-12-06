@@ -275,6 +275,108 @@ class TestDatasetExportService:
                 assert image_metadata["tags"] == "anime, girl, school_uniform"
                 assert image_metadata["caption"] == "A young anime girl in school uniform"
 
+    @pytest.fixture
+    def mixed_source_image_data(self, sample_image_data):
+        """出所 (model_id) が混在するタグ: 1=KOHYA_DATASET, 2=MANUAL_EDIT, 3=タガー (#1760)。"""
+        sample_image_data["tags"] = [
+            {"tag": "kohya_a", "model_id": 1, "rejected_at": None},
+            {"tag": "shared", "model_id": 1, "rejected_at": None},
+            {"tag": "stamp", "model_id": 2, "rejected_at": None},
+            {"tag": "shared", "model_id": 2, "rejected_at": None},
+            {"tag": "tagger_a", "model_id": 3, "rejected_at": None},
+        ]
+        return sample_image_data
+
+    def _export_json_tags(self, service, image_data: dict, tmp_path: Path, **options) -> str:
+        """JSON 形式で書き出し、1 枚目の tags 文字列を返す。"""
+        output_path = tmp_path / "export_json"
+        output_path.mkdir(exist_ok=True)
+        with (
+            patch.object(
+                service,
+                "_resolve_processed_image_path",
+                return_value=Path("/mock/processed/test_project_00001.webp"),
+            ),
+            patch.object(service, "_get_image_export_data", return_value=image_data),
+        ):
+            service.export_dataset_json_format(
+                image_ids=[1], output_path=output_path, resolution=512, **options
+            )
+        metadata = json.loads((output_path / "metadata.json").read_text(encoding="utf-8"))
+        return next(iter(metadata.values()))["tags"]
+
+    def test_export_txt_without_tag_model_ids_includes_every_source(
+        self, export_candidates, mixed_source_image_data
+    ):
+        """出所を指定しない既定では全出所のタグを従来どおり (重複は 1 件に畳んで) 出す (#1760)。"""
+        content = export_candidates(mixed_source_image_data)
+
+        assert content == "kohya_a, shared, stamp, tagger_a"
+
+    def test_export_txt_with_tag_model_ids_keeps_only_selected_sources(
+        self, export_candidates, mixed_source_image_data
+    ):
+        """出所を指定すると、指定外の出所のタグは出力から除かれる (#1760)。"""
+        content = export_candidates(mixed_source_image_data, tag_model_ids=frozenset({1}))
+
+        assert content == "kohya_a, shared"
+
+    def test_export_txt_with_several_tag_model_ids_unions_them(
+        self, export_candidates, mixed_source_image_data
+    ):
+        """複数の出所を指定すると和集合を出し、同じタグが両方にあっても 1 件にする (#1760)。"""
+        content = export_candidates(mixed_source_image_data, tag_model_ids=frozenset({1, 2}))
+
+        assert content == "kohya_a, shared, stamp"
+
+    def test_export_txt_with_tag_model_ids_excludes_rows_without_model_id(
+        self, export_candidates, mixed_source_image_data
+    ):
+        """出所不明 (model_id なし) のタグは、出所を指定したときは含めない (#1760)。"""
+        mixed_source_image_data["tags"].append({"tag": "orphan", "model_id": None, "rejected_at": None})
+
+        assert "orphan" in export_candidates(mixed_source_image_data)
+        assert "orphan" not in export_candidates(
+            mixed_source_image_data, tag_model_ids=frozenset({1, 2, 3})
+        )
+
+    def test_export_txt_candidates_applies_tag_model_ids_to_tag_side_only(
+        self, export_candidates, mixed_source_image_data
+    ):
+        """複数候補形式でも出所指定はタグ候補にだけ効き、キャプション候補は変わらない (#1760)。"""
+        mixed_source_image_data["captions"] = [{"caption": "説明文", "rejected_at": None}]
+
+        content = export_candidates(
+            mixed_source_image_data, caption_candidates=True, tag_model_ids=frozenset({3})
+        )
+
+        assert content == "tagger_a\n---===---\n説明文"
+
+    def test_export_json_without_tag_model_ids_includes_every_source(
+        self, dataset_export_service, mixed_source_image_data, tmp_path
+    ):
+        """JSON 形式でも、出所を指定しない既定では全出所のタグを出す (#1760)。"""
+        tags = self._export_json_tags(dataset_export_service, mixed_source_image_data, tmp_path)
+
+        assert tags == "kohya_a, shared, stamp, tagger_a"
+
+    def test_export_json_with_tag_model_ids_keeps_only_selected_sources(
+        self, dataset_export_service, mixed_source_image_data, tmp_path
+    ):
+        """JSON 形式でも、出所を指定すると指定外の出所のタグは除かれる (#1760)。"""
+        tags = self._export_json_tags(
+            dataset_export_service, mixed_source_image_data, tmp_path, tag_model_ids=frozenset({2, 3})
+        )
+
+        assert tags == "stamp, shared, tagger_a"
+
+    def test_get_tag_sources_delegates_to_db_manager(self, dataset_export_service):
+        """出所一覧の取得は DB マネージャーへ委譲する (#1760)。"""
+        dataset_export_service.db_manager.get_tag_sources.return_value = ["sentinel"]
+
+        assert dataset_export_service.get_tag_sources([1, 2]) == ["sentinel"]
+        dataset_export_service.db_manager.get_tag_sources.assert_called_once_with([1, 2])
+
     def test_export_dataset_txt_format_deduplicates_tags_and_excludes_rejected(
         self, dataset_export_service, mock_file_system_manager
     ):
