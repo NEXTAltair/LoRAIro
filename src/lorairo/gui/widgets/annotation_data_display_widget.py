@@ -162,6 +162,8 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
         self.current_data: AnnotationData = AnnotationData()
         # 表示中の画像 ID (出所切り替えでの再描画に使う)
         self._displayed_image_id: int | None = None
+        # 親が反映した Clef レビュー結果 (出所切り替えの再描画で警告表示を失わないよう保持する)
+        self._review_result: Any = None
 
         # UI初期化
         self._setup_tag_panel()
@@ -344,6 +346,7 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
         """Apply a freshness-checked saved result to the existing annotation rows."""
         from ...services.annotation_review_service import AnnotationReviewResult
 
+        self._review_result = result
         self._tag_panel.set_annotation_review_result(result)
         caption_ids: set[int] = set()
         if isinstance(result, AnnotationReviewResult) and result.status in (
@@ -621,6 +624,10 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
     def _on_source_changed(self, _index: int) -> None:
         """出所の選択が変わったら、同じ画像のタグを選択に合わせて描画し直す。"""
         self._render_tags(self.current_data, keep_tag_types=True)
+        # set_tags は警告表示を消すので、保持している判定を新しい表示行に対して付け直す。
+        # 判定の鮮度 (画像 ID・表示中タグ行との一致) は TagPanelWidget 側が確認する。
+        if self._review_result is not None:
+            self._tag_panel.set_annotation_review_result(self._review_result)
 
     def _update_caption_display(self, caption: str) -> None:
         """キャプション表示を更新"""
@@ -778,6 +785,7 @@ class AnnotationDataDisplayWidget(QWidget, Ui_AnnotationDataDisplayWidget):
             # データリセット
             self.current_data = AnnotationData()
             self._displayed_image_id = None
+            self._review_result = None
             self._refresh_source_combo([])
 
             # タグ欄クリア (TagPanelWidget へ委譲)

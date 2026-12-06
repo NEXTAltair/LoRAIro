@@ -945,3 +945,40 @@ class TestTagSourceSwitch:
         )
 
         assert widget._tag_panel._tag_types == {"stamp": "general"}
+
+    def test_switching_source_keeps_review_warnings_for_displayed_rows(self, widget):
+        """出所を切り替えても Clef レビューの警告は、表示中の行に付け直される (Codex P2)。"""
+        from lorairo.services.annotation_review_service import AnnotationReviewItem, AnnotationReviewResult
+
+        data = AnnotationData(
+            tags=[
+                {"id": 7, "tag": "dog", "tag_id": 1, "model_id": 1, "model_name": "KOHYA_DATASET"},
+                {"id": 8, "tag": "solo", "tag_id": 2, "model_id": 2, "model_name": "MANUAL_EDIT"},
+            ]
+        )
+        widget.update_data(data, image_id=5)
+        review = AnnotationReviewResult(
+            5,
+            "fingerprint",
+            "clef-flash",
+            (
+                AnnotationReviewItem("tag_7", "tag", "dog", 0.125, "warning"),
+                AnnotationReviewItem("tag_8", "tag", "solo", 0.875, "ok"),
+            ),
+            "completed",
+        )
+        widget.set_annotation_review_result(review)
+
+        def warned() -> set[str]:
+            return {chip.canonical for chip in widget._tag_chips if chip.review_warning}
+
+        assert warned() == {"dog"}
+
+        widget._source_combo.setCurrentIndex(widget._source_combo.findData(1))
+        assert warned() == {"dog"}
+
+        widget._source_combo.setCurrentIndex(widget._source_combo.findData(2))
+        assert warned() == set()
+
+        widget._source_combo.setCurrentIndex(0)
+        assert warned() == {"dog"}
