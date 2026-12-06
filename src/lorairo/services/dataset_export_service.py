@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
 # ADR 0068 Phase 3: 学習 export のデフォルト target format
 _DEFAULT_EXPORT_TAG_FORMAT = "danbooru"
+# 複数候補形式の区切り行。kohya sd-scripts は行頭一致で判定し、`#` 以降をコメントとして扱う。
+CAPTION_CANDIDATE_SEPARATOR = "---===---"
 _CANONICAL_TAG_LANGUAGE = "canonical"
 _EXPORT_TRANSLATION_CACHE_IMAGES = 500
 
@@ -441,6 +443,7 @@ class DatasetExportService:
         report: ExportResult | None = None,
         progress_callback: Callable[[int, int, int], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        caption_candidates: bool = False,
     ) -> Path:
         """Export dataset in TXT format compatible with kohya-ss training.
 
@@ -464,6 +467,8 @@ class DatasetExportService:
                 Records completed files and failures without changing the Path return value.
             progress_callback: Optional callback invoked as (completed_count, total_count, image_id).
             should_cancel: Optional predicate checked before each image; True stops processing.
+            caption_candidates: True なら .txt を「タグ候補 / ``---===---`` / キャプション候補」の
+                複数候補形式で書く (kohya sd-scripts の multiline caption)。``merge_caption`` より優先する。
 
         Returns:
             Path: Path to the exported dataset directory
@@ -506,6 +511,7 @@ class DatasetExportService:
                 image_id=image_id,
                 resolution=resolution,
                 merge_caption=merge_caption,
+                caption_candidates=caption_candidates,
                 tag_format=tag_format,
                 overlay_plan=overlay_plan,
                 language_roots=language_roots,
@@ -521,12 +527,31 @@ class DatasetExportService:
         logger.info(f"TXT format export completed: {exported_count}/{len(image_ids)} images exported")
         return output_path
 
+    @staticmethod
+    def _join_caption_candidates(tags: str, caption: str) -> str:
+        """タグ候補とキャプション候補を kohya の複数候補区切りで連結する。
+
+        キャプション内の改行は保持する。片方が空なら区切り行を出さず、もう片方だけを返す
+        (空の候補を学習に混ぜない)。
+
+        Args:
+            tags: カンマ区切りのタグ候補 (1 行)。
+            caption: キャプション候補 (改行を含みうる)。
+
+        Returns:
+            ``.txt`` に書き出す文字列。
+        """
+        if not tags or not caption:
+            return tags or caption
+        return f"{tags}\n{CAPTION_CANDIDATE_SEPARATOR}\n{caption}"
+
     def _export_single_txt_image(
         self,
         *,
         image_id: int,
         resolution: int,
         merge_caption: bool,
+        caption_candidates: bool,
         tag_format: str,
         overlay_plan: ExportOverlayPlan | None,
         language_roots: list[tuple[str, Path]],
@@ -571,7 +596,9 @@ class DatasetExportService:
                         translation_cache_by_language[tag_language],
                     )
                 )
-                if merge_caption and captions:
+                if caption_candidates:
+                    tags = self._join_caption_candidates(tags, captions)
+                elif merge_caption and captions:
                     tags = f"{tags}, {captions}" if tags else captions
 
                 with open(txt_file, "w", encoding="utf-8") as f:

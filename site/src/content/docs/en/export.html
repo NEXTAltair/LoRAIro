@@ -23,7 +23,7 @@
   <figcaption>Format, resolution, and validation settings (1280×720)</figcaption>
 </figure>
 
-<p>Resolution choices are 512, 768, 1024 and 1536. Formats include TXT with separate tags (「TXT（タグ分離）」), TXT with merged captions (「TXT（キャプション統合）」), and JSON. Choose the format your training tool expects.</p>
+<p>Resolution choices are 512, 768, 1024 and 1536. Formats include TXT with separate tags (「TXT（タグ分離）」), TXT with merged captions (「TXT（キャプション統合）」), TXT with tag and caption candidates (「TXT（タグ候補とキャプション候補）」), and JSON. The candidates format writes the tags on the first line, a <code>---===---</code> separator line, then the adopted caption with its line breaks kept; an image without a caption gets the tags only. It is meant for training tools that can switch between candidates, such as kohya sd-scripts with enable_multiline_caption. Choose the format your training tool expects.</p>
 <p>Temporary output exclusions differ from database rejects. See <a href="../editing/">tag editing</a>.</p>
 <h2 id="specify-image-ids-in-the-cli">Specify image IDs in the CLI</h2>
 <p>The current <code>export create</code> does not accept search filters. Search first and check the target IDs. Old examples using <code>--tags cat</code> no longer work.</p>
