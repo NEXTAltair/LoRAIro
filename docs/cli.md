@@ -2336,8 +2336,8 @@ lorairo-cli --json describe "tags add"
 **Output `TagsEditItem`**
 
 - `image_id`: `int` (required)
-- `action`: `add | remove | replace` (required)
-- `tags`: `list[str]?` (optional, default `None`) - Tags operated on (add/remove commands).
+- `action`: `add | remove | replace | restore` (required)
+- `tags`: `list[str]?` (optional, default `None`) - Tags operated on (add/remove/restore commands).
 - `from`: `str?` (optional, default `None`) - Source tag (replace command only). Wire key is 'from'.
 - `to`: `str?` (optional, default `None`) - Destination tag (replace command only). Wire key is 'to'.
 - `status`: `str` (required)
@@ -2347,7 +2347,7 @@ lorairo-cli --json describe "tags add"
 
 Chunk-progress row emitted by --image-ids-file (bulk) instead of per-image TagsEditItem (Issue #1216). Count fields vary by action.
 
-- `action`: `add | remove | replace` (required)
+- `action`: `add | remove | replace | restore` (required)
 - `chunk_images`: `int` (required) - Number of image IDs processed in this chunk.
 - `processed`: `int` (required) - Cumulative image IDs processed so far.
 - `status`: `dry_run | changed` (required)
@@ -2355,6 +2355,8 @@ Chunk-progress row emitted by --image-ids-file (bulk) instead of per-image TagsE
 - `would_add`: `int?` (optional, default `None`)
 - `removed`: `int?` (optional, default `None`)
 - `would_remove`: `int?` (optional, default `None`)
+- `restored`: `int?` (optional, default `None`)
+- `would_restore`: `int?` (optional, default `None`)
 - `changed`: `int?` (optional, default `None`)
 - `skipped`: `int?` (optional, default `None`)
 - `from`: `str?` (optional, default `None`)
@@ -2551,8 +2553,8 @@ lorairo-cli --json describe "tags remove"
 **Output `TagsEditItem`**
 
 - `image_id`: `int` (required)
-- `action`: `add | remove | replace` (required)
-- `tags`: `list[str]?` (optional, default `None`) - Tags operated on (add/remove commands).
+- `action`: `add | remove | replace | restore` (required)
+- `tags`: `list[str]?` (optional, default `None`) - Tags operated on (add/remove/restore commands).
 - `from`: `str?` (optional, default `None`) - Source tag (replace command only). Wire key is 'from'.
 - `to`: `str?` (optional, default `None`) - Destination tag (replace command only). Wire key is 'to'.
 - `status`: `str` (required)
@@ -2562,7 +2564,7 @@ lorairo-cli --json describe "tags remove"
 
 Chunk-progress row emitted by --image-ids-file (bulk) instead of per-image TagsEditItem (Issue #1216). Count fields vary by action.
 
-- `action`: `add | remove | replace` (required)
+- `action`: `add | remove | replace | restore` (required)
 - `chunk_images`: `int` (required) - Number of image IDs processed in this chunk.
 - `processed`: `int` (required) - Cumulative image IDs processed so far.
 - `status`: `dry_run | changed` (required)
@@ -2570,6 +2572,8 @@ Chunk-progress row emitted by --image-ids-file (bulk) instead of per-image TagsE
 - `would_add`: `int?` (optional, default `None`)
 - `removed`: `int?` (optional, default `None`)
 - `would_remove`: `int?` (optional, default `None`)
+- `restored`: `int?` (optional, default `None`)
+- `would_restore`: `int?` (optional, default `None`)
 - `changed`: `int?` (optional, default `None`)
 - `skipped`: `int?` (optional, default `None`)
 - `from`: `str?` (optional, default `None`)
@@ -2584,7 +2588,7 @@ Chunk-progress row emitted by --image-ids-file (bulk) instead of per-image TagsE
 - `tags`: `list[str]` (required)
 - `removed`: `int` (required)
 - `dry_run`: `bool` (required)
-- `mode`: `soft_reject` (optional, default `soft_reject`) - Removal mode (Issue #1217): `soft_reject` marks rejected_at and is reversible via tags restore / re-add.
+- `mode`: `soft_reject` (optional, default `soft_reject`) - Removal mode (Issue #1217): `soft_reject` marks rejected_at and is reversible across all layers via `tags restore`.
 - `would_remove`: `int?` (optional, default `None`) - Estimated soft-reject count if --apply were run (dry-run only, Issue #1217).
 
 **Error `CliErrorResponse`**
@@ -2629,8 +2633,8 @@ lorairo-cli --json describe "tags replace"
 **Output `TagsEditItem`**
 
 - `image_id`: `int` (required)
-- `action`: `add | remove | replace` (required)
-- `tags`: `list[str]?` (optional, default `None`) - Tags operated on (add/remove commands).
+- `action`: `add | remove | replace | restore` (required)
+- `tags`: `list[str]?` (optional, default `None`) - Tags operated on (add/remove/restore commands).
 - `from`: `str?` (optional, default `None`) - Source tag (replace command only). Wire key is 'from'.
 - `to`: `str?` (optional, default `None`) - Destination tag (replace command only). Wire key is 'to'.
 - `status`: `str` (required)
@@ -2640,7 +2644,7 @@ lorairo-cli --json describe "tags replace"
 
 Chunk-progress row emitted by --image-ids-file (bulk) instead of per-image TagsEditItem (Issue #1216). Count fields vary by action.
 
-- `action`: `add | remove | replace` (required)
+- `action`: `add | remove | replace | restore` (required)
 - `chunk_images`: `int` (required) - Number of image IDs processed in this chunk.
 - `processed`: `int` (required) - Cumulative image IDs processed so far.
 - `status`: `dry_run | changed` (required)
@@ -2648,6 +2652,8 @@ Chunk-progress row emitted by --image-ids-file (bulk) instead of per-image TagsE
 - `would_add`: `int?` (optional, default `None`)
 - `removed`: `int?` (optional, default `None`)
 - `would_remove`: `int?` (optional, default `None`)
+- `restored`: `int?` (optional, default `None`)
+- `would_restore`: `int?` (optional, default `None`)
 - `changed`: `int?` (optional, default `None`)
 - `skipped`: `int?` (optional, default `None`)
 - `from`: `str?` (optional, default `None`)
@@ -2663,6 +2669,84 @@ Chunk-progress row emitted by --image-ids-file (bulk) instead of per-image TagsE
 - `skipped`: `int` (required)
 - `errors`: `int` (required)
 - `dry_run`: `bool` (required)
+
+**Error `CliErrorResponse`**
+
+Structured error payload emitted as kind=error by the CLI boundary.
+
+- `kind`: `error` (optional, default `error`)
+- `ok`: `false` (optional, default `False`)
+- `code`: `str` (required)
+- `message`: `str` (required)
+- `retryable`: `bool` (required)
+- `user_action_required`: `bool` (required)
+- `hint`: `str?` (optional, default `None`)
+- `details`: `dict?` (optional, default `None`)
+
+### `tags restore`
+
+Restore soft-rejected tags across all layers on images. Default dry-run; use --apply to write.
+
+- Read only: `false`
+- Strict read only: `false` (root `--read-only`; see [contract](cli-read-only.md))
+- Conditional initialization: `['db_create', 'schema_migration', 'model_seed', 'directory_create']`
+- Side effects: `db_read`, `db_write`
+
+#### Compact Introspection
+
+```bash
+lorairo-cli --json describe "tags restore"
+```
+
+#### Models
+
+**Input `TagsRestoreInput`**
+
+- `project`: `str` (required) - Project name: the `name` in the project's .lorairo-project metadata, not a folder path. A GUI-created project uses its folder name; a CLI-created one uses the name given to `project create`. Run `lorairo-cli project list` to see the names. (CLI: `--project`, `-p`)
+- `image_ids`: `str?` (optional, default `None`) - Comma-separated image IDs, max 500 (or use image_ids_file). (CLI: `--image-ids`)
+- `image_ids_file`: `str?` (optional, default `None`) - Path to a newline/comma-separated image ID list for bulk operations (chunked internally, max 100,000; mutually exclusive with image_ids, Issue #1216). For tags commands, bulk mode emits TagsBulkProgressItem chunk-progress rows instead of per-image TagsEditItem. (CLI: `--image-ids-file`)
+- `tags`: `str` (required) - Comma-separated tags to restore. (CLI: `--tags`)
+- `apply`: `bool` (optional, default `False`) - Write to DB. Default is dry-run. (CLI: `--apply`)
+
+**Output `TagsEditItem`**
+
+- `image_id`: `int` (required)
+- `action`: `add | remove | replace | restore` (required)
+- `tags`: `list[str]?` (optional, default `None`) - Tags operated on (add/remove/restore commands).
+- `from`: `str?` (optional, default `None`) - Source tag (replace command only). Wire key is 'from'.
+- `to`: `str?` (optional, default `None`) - Destination tag (replace command only). Wire key is 'to'.
+- `status`: `str` (required)
+- `reason`: `str?` (optional, default `None`)
+
+**Output `TagsBulkProgressItem`**
+
+Chunk-progress row emitted by --image-ids-file (bulk) instead of per-image TagsEditItem (Issue #1216). Count fields vary by action.
+
+- `action`: `add | remove | replace | restore` (required)
+- `chunk_images`: `int` (required) - Number of image IDs processed in this chunk.
+- `processed`: `int` (required) - Cumulative image IDs processed so far.
+- `status`: `dry_run | changed` (required)
+- `added`: `int?` (optional, default `None`)
+- `would_add`: `int?` (optional, default `None`)
+- `removed`: `int?` (optional, default `None`)
+- `would_remove`: `int?` (optional, default `None`)
+- `restored`: `int?` (optional, default `None`)
+- `would_restore`: `int?` (optional, default `None`)
+- `changed`: `int?` (optional, default `None`)
+- `skipped`: `int?` (optional, default `None`)
+- `from`: `str?` (optional, default `None`)
+- `to`: `str?` (optional, default `None`)
+
+**Output `TagsRestoreResult`**
+
+- `kind`: `result` (optional, default `result`)
+- `ok`: `true` (optional, default `True`)
+- `message`: `str` (required)
+- `target_images`: `int` (required)
+- `tags`: `list[str]` (required)
+- `restored`: `int` (required)
+- `dry_run`: `bool` (required)
+- `would_restore`: `int?` (optional, default `None`) - Estimated restore count if --apply were run (dry-run only, Issue #1764).
 
 **Error `CliErrorResponse`**
 

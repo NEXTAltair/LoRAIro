@@ -1165,6 +1165,27 @@ class TestRejectReasonWritePaths:
             ).scalar_one()
         assert rejected_at is None
 
+    def test_preview_and_restore_batch_lifts_kohya_dataset_layer_rejection(
+        self, annotation_repository, memory_session_factory, image_id
+    ) -> None:
+        """KOHYA_DATASET レイヤーで soft-reject されたタグも preview / restore で解除できる (#1764)。"""
+        with memory_session_factory() as session:
+            model_id = ModelRepository.get_or_create_kohya_dataset_model(session)
+            session.add(Tag(image_id=image_id, tag="crossdressing", model_id=model_id, existing=True))
+            session.commit()
+        annotation_repository.remove_tag_from_images_batch([image_id], "crossdressing", reason="not_needed")
+
+        preview = annotation_repository.preview_restore_tag_for_images_batch([image_id], "crossdressing")
+        assert preview == [(image_id, "changed")]
+        assert self._reject_reason(memory_session_factory, image_id, "crossdressing") == "not_needed"
+
+        ok, per_item = annotation_repository.restore_tag_for_images_batch([image_id], "crossdressing")
+        assert (ok, per_item) == (True, [(image_id, "changed")])
+        assert self._reject_reason(memory_session_factory, image_id, "crossdressing") is None
+        assert annotation_repository.preview_restore_tag_for_images_batch([image_id], "crossdressing") == [
+            (image_id, "skipped")
+        ]
+
     def test_get_rejected_tags_includes_reason(
         self, annotation_repository, memory_session_factory, image_id
     ) -> None:

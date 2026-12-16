@@ -1121,3 +1121,59 @@ def test_cli_resolve_tag_ids_rejects_both_register_options(
     )
 
     assert result.exit_code != 0
+
+
+def test_cli_tags_restore_lifts_kohya_dataset_soft_reject(
+    cli_runner: CliRunner, project_dir: Path, kohya_root: Path
+) -> None:
+    """tags restore が KOHYA_DATASET 層の soft-reject を dry-run 見積り付きで解除する (#1764)。"""
+    _import(cli_runner, kohya_root, "--exclude-dir", "3_skipme")
+    b1_id = _image_ids_by_stem(project_dir)["b1"]
+
+    rm = cli_runner.invoke(
+        app,
+        [
+            "--json",
+            "tags",
+            "remove",
+            "-p",
+            PROJECT,
+            "--image-ids",
+            str(b1_id),
+            "--tags",
+            "blue eyes",
+            "--apply",
+        ],
+    )
+    assert rm.exit_code == 0, rm.stdout + rm.stderr
+    assert ("blue eyes", "__kohya_dataset__") not in _shown_tags(cli_runner, project_dir, b1_id)
+
+    dry = cli_runner.invoke(
+        app,
+        ["--json", "tags", "restore", "-p", PROJECT, "--image-ids", str(b1_id), "--tags", "blue eyes"],
+    )
+    assert dry.exit_code == 0, dry.stdout + dry.stderr
+    dry_result = json.loads(dry.stdout.strip().splitlines()[-1])
+    assert dry_result["would_restore"] == 1
+    assert dry_result["restored"] == 0
+    assert ("blue eyes", "__kohya_dataset__") not in _shown_tags(cli_runner, project_dir, b1_id)
+
+    apply = cli_runner.invoke(
+        app,
+        [
+            "--json",
+            "tags",
+            "restore",
+            "-p",
+            PROJECT,
+            "--image-ids",
+            str(b1_id),
+            "--tags",
+            "blue eyes",
+            "--apply",
+        ],
+    )
+    assert apply.exit_code == 0, apply.stdout + apply.stderr
+    apply_result = json.loads(apply.stdout.strip().splitlines()[-1])
+    assert apply_result["restored"] == 1
+    assert ("blue eyes", "__kohya_dataset__") in _shown_tags(cli_runner, project_dir, b1_id)

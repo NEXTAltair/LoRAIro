@@ -907,6 +907,58 @@ class AnnotationRepository(BaseRepository):
                 )
             )
 
+    def _plan_tag_restore(
+        self, session: Session, image_ids: list[int], normalized_tag: str
+    ) -> tuple[list[tuple[int, str]], set[int]]:
+        """タグ却下解除の適用計画 (image_id ごとの changed/skipped) を読み取り専用で組み立てる。
+
+        ``restore_tag_for_images_batch`` と ``preview_restore_tag_for_images_batch`` が
+        共有する (dry-run 見積りと実適用の判定ロジックをドリフトさせない)。
+
+        Args:
+            session: SQLAlchemy セッション。
+            image_ids: 対象画像 ID リスト。
+            normalized_tag: strip + lower 済みタグ文字列。
+
+        Returns:
+            ([(image_id, "changed"|"skipped"), ...], 復活対象 image_id の集合)。
+        """
+        # rejected_at が値を持つ (= soft-reject 済み) 行を image ごとに把握
+        rejected_rows = session.execute(
+            select(Tag.image_id)
+            .where(
+                Tag.image_id.in_(image_ids),
+                # 保存値の大小混在に追従する (#1288)
+                func.lower(Tag.tag) == normalized_tag,
+                Tag.rejected_at.is_not(None),
+            )
+            .distinct()
+        ).scalars()
+        rejected_image_ids = {iid for iid in rejected_rows if iid is not None}
+        per_item = [
+            (image_id, "changed" if image_id in rejected_image_ids else "skipped") for image_id in image_ids
+        ]
+        return per_item, rejected_image_ids
+
+    def preview_restore_tag_for_images_batch(self, image_ids: list[int], tag: str) -> list[tuple[int, str]]:
+        """タグ却下解除の dry-run 見積り (would_restore の根拠) を返す (読み取り専用)。
+
+        ``restore_tag_for_images_batch`` と同じ判定 (``_plan_tag_restore``) で
+        image_id ごとの changed/skipped を返す。DB へは書き込まない。
+
+        Args:
+            image_ids: 対象画像 ID リスト。
+            tag: 却下解除予定のタグ (正規化前可)。
+
+        Returns:
+            [(image_id, "changed"|"skipped"), ...]。入力が空の場合は空リスト。
+        """
+        if not image_ids or not tag.strip():
+            return []
+        with self.session_factory() as session:
+            per_item, _ = self._plan_tag_restore(session, image_ids, tag.strip().lower())
+            return per_item
+
     def restore_tag_for_images_batch(
         self,
         image_ids: list[int],
@@ -914,7 +966,8 @@ class AnnotationRepository(BaseRepository):
     ) -> tuple[bool, list[tuple[int, str]]]:
         """soft-reject されたタグを復活する (rejected_at を NULL に戻す、Issue #792)。
 
-        ``remove_tag_from_images_batch`` の逆操作。rejected_at が値を持つ行のみ対象。
+        ``remove_tag_from_images_batch`` の逆操作。rejected_at が値を持つ行のみ対象
+        (model_id を問わず全レイヤーが対象)。
 
         Args:
             image_ids: 対象画像の ID リスト。
@@ -934,25 +987,10 @@ class AnnotationRepository(BaseRepository):
             return (False, [])
 
         normalized_tag = tag.strip().lower()
-        per_item: list[tuple[int, str]] = []
 
         with self.session_factory() as session:
             try:
-                # rejected_at が値を持つ (= soft-reject 済み) 行を image ごとに把握
-                rejected_rows = session.execute(
-                    select(Tag.image_id)
-                    .where(
-                        Tag.image_id.in_(image_ids),
-                        # 保存値の大小混在に追従する (#1288)
-                        func.lower(Tag.tag) == normalized_tag,
-                        Tag.rejected_at.is_not(None),
-                    )
-                    .distinct()
-                ).scalars()
-                rejected_image_ids = set(rejected_rows)
-
-                for image_id in image_ids:
-                    per_item.append((image_id, "changed" if image_id in rejected_image_ids else "skipped"))
+                per_item, rejected_image_ids = self._plan_tag_restore(session, image_ids, normalized_tag)
 
                 if rejected_image_ids:
                     session.execute(

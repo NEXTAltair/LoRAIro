@@ -1,6 +1,6 @@
 """Tag editing commands.
 
-カンマ区切り image_ids に対してタグを追加・削除・置換するコマンド群。
+カンマ区切り image_ids に対してタグを追加・削除・却下解除・置換するコマンド群。
 エージェントが判断した操作を安全に実行するための CLI インターフェース。
 
 デフォルトは dry-run (DB 非更新)。--apply を付けた場合のみ書き込む。
@@ -16,6 +16,8 @@ import typer
 from genai_tag_db_tools.utils.cleanup_str import TagCleaner
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from lorairo.database.repository.annotation_record import (
         AnnotationRepository,
         ManualTagClassification,
@@ -352,26 +354,34 @@ def add(
                 console.print(f"追加見込み: {total_would_add} 件 (既存重複はスキップ)")
 
 
-def _estimate_removals(
-    annotation_repo: AnnotationRepository, image_ids: list[int], tag_list: list[str]
-) -> int:
-    """dry-run の削除見込み件数 (would_remove) を読み取り専用で見積もる (Issue #1217)。
-
-    実適用と同じ判定 (_plan_tag_removal) を使う preview なので dry-run と apply が
-    乖離しない。正規化後に同じタグへ畳まれる重複入力 (`bad_tag,BAD_TAG`) は、apply
-    では 1 回目の soft-reject 後に 2 回目がスキップされるため、preview でも 2 回目
-    以降を見積りから除外する (Codex P2)。
-    """
-    planned_tags: set[str] = set()
-    would_remove = 0
+def _dedupe_normalized_tags(tag_list: list[str]) -> list[str]:
+    """正規化後 (strip + lower) に重複するタグを除いて初出順を保つ。"""
+    seen: set[str] = set()
+    unique: list[str] = []
     for tag in tag_list:
         normalized = tag.strip().lower()
-        if normalized in planned_tags:
-            continue
-        planned_tags.add(normalized)
-        plan = annotation_repo.preview_remove_tag_from_images_batch(image_ids, tag)
-        would_remove += sum(1 for _, s in plan if s == "changed")
-    return would_remove
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            unique.append(tag)
+    return unique
+
+
+def _estimate_tag_changes(
+    preview_fn: Callable[[list[int], str], list[tuple[int, str]]],
+    image_ids: list[int],
+    tag_list: list[str],
+) -> int:
+    """dry-run の変更見込み件数 (would_remove / would_restore) を読み取り専用で見積もる。
+
+    実適用と同じ判定を使う preview なので dry-run と apply が乖離しない。
+    正規化後に同じタグへ畳まれる重複入力 (`bad_tag,BAD_TAG`) は、apply では
+    1 回目の後に 2 回目がスキップされるため、preview でも 2 回目以降を除外する (Codex P2)。
+    """
+    would_change = 0
+    for tag in _dedupe_normalized_tags(tag_list):
+        plan = preview_fn(image_ids, tag)
+        would_change += sum(1 for _, s in plan if s == "changed")
+    return would_change
 
 
 def _iter_id_chunks(image_ids: list[int]) -> list[list[int]]:
@@ -379,64 +389,128 @@ def _iter_id_chunks(image_ids: list[int]) -> list[list[int]]:
     return [image_ids[i : i + BULK_CHUNK_SIZE] for i in range(0, len(image_ids), BULK_CHUNK_SIZE)]
 
 
-def _bulk_remove(
-    container: ServiceContainer, image_ids: list[int], tag_list: list[str], dry_run: bool
+def _bulk_tag_toggle(
+    container: ServiceContainer,
+    image_ids: list[int],
+    tag_list: list[str],
+    dry_run: bool,
+    *,
+    action: str,
+    preview_fn: Callable[[list[int], str], list[tuple[int, str]]],
+    apply_fn: Callable[[list[int], str], tuple[bool, list[tuple[int, str]]]],
+    apply_count_key: str,
+    dry_count_key: str,
+    chunk_verb_dry: str,
+    chunk_verb_apply: str,
+    result_prefix_verb: str,
+    rich_summary_fn: Callable[[int, int], str],
+    extra_result_fields: dict[str, object] | None = None,
 ) -> None:
-    """--image-ids-file 由来の大量 ID をチャンク処理し進捗を逐次出力する (Issue #1216)。
+    """--image-ids-file 由来の大量 ID に対して remove / restore をチャンク処理する (Issue #1216)。
 
-    per-image 行は数千規模で出力過大になるため、チャンクごとの進捗行に集約する
-    (CSV 直接指定の per-image 出力とは別経路)。
+    per-image 行は数千規模で出力過大になるため、チャンクごとの進捗行に集約する。
+    書き込み前に全 ID を事前検証し、partial-apply を防ぐ (Codex P2)。
     """
-    annotation_repo = container.db_manager.annotation_repo
     _validate_all_image_ids(container, image_ids)
-    total_removed = 0
-    would_remove = 0
+    unique_tags = _dedupe_normalized_tags(tag_list)
+    total_applied = 0
+    total_would = 0
     processed = 0
     for chunk in _iter_id_chunks(image_ids):
         chunk_count = 0
         if dry_run:
-            chunk_count = _estimate_removals(annotation_repo, chunk, tag_list)
-            would_remove += chunk_count
+            chunk_count = _estimate_tag_changes(preview_fn, chunk, unique_tags)
+            total_would += chunk_count
         else:
-            for tag in tag_list:
-                _, results = annotation_repo.remove_tag_from_images_batch(chunk, tag)
+            for tag in unique_tags:
+                _, results = apply_fn(chunk, tag)
                 chunk_count += sum(1 for _, s in results if s == "changed")
-            total_removed += chunk_count
+            total_applied += chunk_count
         processed += len(chunk)
         if is_json_mode():
             emit_item(
                 {
-                    "action": "remove",
+                    "action": action,
                     "chunk_images": len(chunk),
                     "processed": processed,
-                    ("would_remove" if dry_run else "removed"): chunk_count,
+                    (dry_count_key if dry_run else apply_count_key): chunk_count,
                     "status": "dry_run" if dry_run else "changed",
                 }
             )
         else:
             console.print(
-                f"[{processed}/{len(image_ids)}] {'削除見込み' if dry_run else '削除'} {chunk_count} 件"
+                f"[{processed}/{len(image_ids)}] "
+                f"{chunk_verb_dry if dry_run else chunk_verb_apply} {chunk_count} 件"
             )
     result_fields: dict[str, object] = {
         "target_images": len(image_ids),
         "tags": tag_list,
-        "removed": total_removed,
+        apply_count_key: total_applied,
         "dry_run": dry_run,
-        "mode": "soft_reject",
     }
+    if extra_result_fields:
+        result_fields.update(extra_result_fields)
     if dry_run:
-        result_fields["would_remove"] = would_remove
+        result_fields[dry_count_key] = total_would
     if is_json_mode():
         emit_result(
-            f"{'[dry-run] ' if dry_run else ''}Removed tags from {len(image_ids)} image(s)",
+            f"{'[dry-run] ' if dry_run else ''}{result_prefix_verb} {len(image_ids)} image(s)",
             **result_fields,
         )
     else:
         prefix = "[dry-run] " if dry_run else ""
-        console.print(
-            f"{prefix}{OK} {len(image_ids)} 件の画像から {tag_list} を削除"
+        console.print(f"{prefix}{OK} {rich_summary_fn(total_applied, total_would)}")
+
+
+def _bulk_remove(
+    container: ServiceContainer, image_ids: list[int], tag_list: list[str], dry_run: bool
+) -> None:
+    """--image-ids-file 由来の大量 ID へタグ削除 (soft-reject) をチャンク処理する (Issue #1216)。"""
+    annotation_repo = container.db_manager.annotation_repo
+    _bulk_tag_toggle(
+        container,
+        image_ids,
+        tag_list,
+        dry_run,
+        action="remove",
+        preview_fn=annotation_repo.preview_remove_tag_from_images_batch,
+        apply_fn=annotation_repo.remove_tag_from_images_batch,
+        apply_count_key="removed",
+        dry_count_key="would_remove",
+        chunk_verb_dry="削除見込み",
+        chunk_verb_apply="削除",
+        result_prefix_verb="Removed tags from",
+        rich_summary_fn=lambda _removed, would_remove: (
+            f"{len(image_ids)} 件の画像から {tag_list} を削除"
             f"{f'予定 (削除見込み {would_remove} 件, soft-reject)' if dry_run else '完了 (soft-reject)'}"
-        )
+        ),
+        extra_result_fields={"mode": "soft_reject"},
+    )
+
+
+def _bulk_restore(
+    container: ServiceContainer, image_ids: list[int], tag_list: list[str], dry_run: bool
+) -> None:
+    """--image-ids-file 由来の大量 ID へタグ却下解除をチャンク処理する (Issue #1764)。"""
+    annotation_repo = container.db_manager.annotation_repo
+    _bulk_tag_toggle(
+        container,
+        image_ids,
+        tag_list,
+        dry_run,
+        action="restore",
+        preview_fn=annotation_repo.preview_restore_tag_for_images_batch,
+        apply_fn=annotation_repo.restore_tag_for_images_batch,
+        apply_count_key="restored",
+        dry_count_key="would_restore",
+        chunk_verb_dry="解除見込み",
+        chunk_verb_apply="解除",
+        result_prefix_verb="Restored tags on",
+        rich_summary_fn=lambda total_restored, would_restore: (
+            f"{len(image_ids)} 件の画像で {tag_list} の却下を解除"
+            f"{f'予定 (解除見込み {would_restore} 件)' if dry_run else f'完了 (解除 {total_restored} 件)'}"
+        ),
+    )
 
 
 @app.command("remove")
@@ -488,7 +562,9 @@ def remove(
         would_remove = 0
 
         if dry_run:
-            would_remove = _estimate_removals(annotation_repo, image_ids, tag_list)
+            would_remove = _estimate_tag_changes(
+                annotation_repo.preview_remove_tag_from_images_batch, image_ids, tag_list
+            )
         else:
             for tag in tag_list:
                 _, item_results = annotation_repo.remove_tag_from_images_batch(image_ids, tag)
@@ -515,8 +591,7 @@ def remove(
                 "tags": tag_list,
                 "removed": total_removed,
                 "dry_run": dry_run,
-                # 削除は rejected_at を立てる soft-reject (可逆)。復元手段があることを
-                # 機械可読にする (Issue #1217)。
+                # 削除は rejected_at を立てる soft-reject (可逆)。tags restore で解除可能。
                 "mode": "soft_reject",
             }
             if dry_run:
@@ -530,6 +605,98 @@ def remove(
             console.print(
                 f"{prefix}{OK} {len(image_ids)} 件の画像から {tag_list} を削除"
                 f"{f'予定 (削除見込み {would_remove} 件, soft-reject)' if dry_run else '完了 (soft-reject)'}"
+            )
+
+
+@app.command("restore")
+def restore(
+    project: str = typer.Option(..., "--project", "-p", help=PROJECT_OPTION_HELP),
+    image_ids_csv: str | None = typer.Option(None, "--image-ids", help="Comma-separated image IDs"),
+    image_ids_file: str | None = typer.Option(
+        None,
+        "--image-ids-file",
+        help="Path to a newline/comma-separated image ID list (bulk; chunked internally, Issue #1216).",
+    ),
+    tags_csv: str = typer.Option(..., "--tags", help="Comma-separated tags to restore"),
+    apply: bool = typer.Option(False, "--apply", help="Write to DB (default: dry-run)"),
+) -> None:
+    """Restore soft-rejected tags on images across all layers.
+
+    指定した image_ids の soft-reject 済みタグ (KOHYA_DATASET / AI / MANUAL_EDIT を含む
+    全レイヤー) の却下状態 (rejected_at / reject_reason) を解除します。
+    対象タグの却下済み行が存在しない画像はスキップします（エラーにしません）。
+    デフォルトは dry-run です。--apply を付けると DB に書き込みます。
+
+    ID は --image-ids (カンマ区切り、最大 500) か --image-ids-file (数千規模のリスト
+    ファイル、CLI 内部でチャンク分割 + 進捗逐次出力、Issue #1216) のどちらかで指定します。
+
+    Example:
+        lorairo-cli tags restore --project proj --image-ids 1,2,3 --tags "bad_tag" --apply
+        lorairo-cli tags restore --project proj --image-ids-file ids.txt --tags "crossdressing" --apply
+    """
+    with command_boundary():
+        image_ids, is_file = resolve_image_ids_input(image_ids_csv, image_ids_file)
+
+        tag_list = [t.strip() for t in tags_csv.split(",") if t.strip()]
+        if not tag_list:
+            raise typer.BadParameter("--tags に有効な値がありません。")
+
+        api_get_project(project)
+        container = get_service_container()
+        container.set_active_project(project)
+
+        dry_run = not apply
+
+        if is_file:
+            _bulk_restore(container, image_ids, tag_list, dry_run)
+            return
+
+        validate_image_ids_exist(container, image_ids)
+        annotation_repo = container.db_manager.annotation_repo
+        changed_images: set[int] = set()
+        total_restored = 0
+        would_restore = 0
+
+        if dry_run:
+            would_restore = _estimate_tag_changes(
+                annotation_repo.preview_restore_tag_for_images_batch, image_ids, tag_list
+            )
+        else:
+            for tag in _dedupe_normalized_tags(tag_list):
+                _, item_results = annotation_repo.restore_tag_for_images_batch(image_ids, tag)
+                for iid, item_status in item_results:
+                    if item_status == "changed":
+                        changed_images.add(iid)
+                        total_restored += 1
+
+        if is_json_mode():
+            for image_id in image_ids:
+                status = "dry_run" if dry_run else ("changed" if image_id in changed_images else "skipped")
+                emit_item(
+                    {
+                        "image_id": image_id,
+                        "action": "restore",
+                        "tags": tag_list,
+                        "status": status,
+                    }
+                )
+            result_fields: dict[str, object] = {
+                "target_images": len(image_ids),
+                "tags": tag_list,
+                "restored": total_restored,
+                "dry_run": dry_run,
+            }
+            if dry_run:
+                result_fields["would_restore"] = would_restore
+            emit_result(
+                f"{'[dry-run] ' if dry_run else ''}Restored tags on {len(image_ids)} image(s)",
+                **result_fields,
+            )
+        else:
+            prefix = "[dry-run] " if dry_run else ""
+            console.print(
+                f"{prefix}{OK} {len(image_ids)} 件の画像で {tag_list} の却下を解除"
+                f"{f'予定 (解除見込み {would_restore} 件)' if dry_run else f'完了 (解除 {total_restored} 件)'}"
             )
 
 
