@@ -98,10 +98,10 @@ class BatchTagAddWidget(QWidget):
 
     後方互換性:
     - _on_clear_staging_clicked(): 本番コードからの呼び出し元は無い (「クリア」ボタンは StagingWidget 側のハンドラに接続される)
-    - _refresh_staging_list_ui(): main_window が hasattr 確認後呼び出す
-    - add_selected_images_to_staging(): main_window から呼ばれる公開 API
-    - add_image_ids_to_staging(): main_window から呼ばれる公開 API
-    - set_dataset_state_manager(): main_window から呼ばれる公開 API
+    - _refresh_staging_list_ui(): 本番コードからの呼び出し元は無い (StagingWidget へ委譲する互換ラッパー)
+    - add_selected_images_to_staging(): 本番コードからの呼び出し元は無い (テストから呼ばれる公開 API)
+    - add_image_ids_to_staging(): AnnotateTab から呼ばれる公開 API (MainWindow からは AnnotateTab 経由)
+    - set_dataset_state_manager(): AnnotateTab から呼ばれる公開 API
 
     UI 構成:
     - stagingWidget: ステージング（StagingWidget プロモーション）
@@ -120,7 +120,7 @@ class BatchTagAddWidget(QWidget):
     staging_cleared = Signal()  # ステージングリストクリア（StagingWidget から再公開）
     compare_requested = Signal(list)  # list[int] - 比較要求（StagingWidget から再公開, #1399）
 
-    # 定数（StagingWidget と同値を公開, main_window / テストが参照する）
+    # 定数（StagingWidget と同値を公開, テストが参照する）
     MAX_STAGING_IMAGES = StagingWidget.MAX_STAGING_IMAGES
 
     def __init__(self, parent: QWidget | None = None):
@@ -162,7 +162,7 @@ class BatchTagAddWidget(QWidget):
         logger.info("BatchTagAddWidget initialized")
 
     # ------------------------------------------------------------------
-    # 公開 API（main_window / 外部から呼ばれる）
+    # 公開 API（AnnotateTab / 外部から呼ばれる）
     # ------------------------------------------------------------------
 
     def set_dataset_state_manager(self, dataset_state_manager: "DatasetStateManager") -> None:
@@ -209,8 +209,8 @@ class BatchTagAddWidget(QWidget):
     def get_staged_items(self) -> "OrderedDict[int, tuple[str, str]]":
         """ステージング中の画像メタデータを返す公開 API。
 
-        ADR 0041 (#550 D): main_window はこの公開アクセサ経由でステージング画像の
-        path を構築する (旧来の _staged_images private 参照から移行)。
+        ADR 0041 (#550 D): 外部 (AnnotateTab 経由) はこの公開アクセサでステージング画像の
+        path 等を取得する (旧来の _staged_images private 参照から移行)。
 
         Returns:
             {image_id: (filename, stored_path)} の OrderedDict（追加順）。
@@ -226,7 +226,7 @@ class BatchTagAddWidget(QWidget):
         return self._staging_widget
 
     # ------------------------------------------------------------------
-    # 内部スロット（main_window から直接呼ばれるものを含む）
+    # 内部スロット・互換ラッパー（本番コードからの外部呼び出し元は無い）
     # ------------------------------------------------------------------
 
     @Slot()
@@ -234,7 +234,7 @@ class BatchTagAddWidget(QWidget):
         """「選択中の画像を追加」ボタンクリックハンドラ。
 
         DatasetStateManager.selected_image_ids から ID を取得しステージングに追加。
-        main_window が hasattr 確認後直接呼び出すことがある。
+        本番コードからの呼び出し元は無い (テストのみ)。StagingWidget へ委譲する。
         """
         self._staging_widget.add_selected_images()
 
@@ -251,7 +251,8 @@ class BatchTagAddWidget(QWidget):
     def _refresh_staging_list_ui(self) -> None:
         """ステージングリスト UI を再描画する。
 
-        main_window が hasattr 確認後呼び出す。StagingWidget へ委譲。
+        本番コードからの呼び出し元は無い (表示更新は StagingWidget 内部で完結している)。
+        StagingWidget へ委譲する互換ラッパー。
         """
         self._staging_widget._refresh_staging_list_ui()
 
