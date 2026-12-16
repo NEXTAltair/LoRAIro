@@ -155,7 +155,7 @@
 <!-- agent-kit:begin -->
 ## Agent kit rules
 
-altairs-agent-dev-kit 0.7.1 が管理する区画。手で編集せず `agent_kit.py install` で更新する。
+altairs-agent-dev-kit 0.7.2 が管理する区画。手で編集せず `agent_kit.py install` で更新する。
 Claude Code と Antigravity は同じ内容を自分の rules ディレクトリから読み込む。
 それ以外のエージェントは次の一覧に従ってファイルを読む。
 

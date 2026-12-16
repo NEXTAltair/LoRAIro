@@ -3,7 +3,7 @@
   "skills": {
     "check-existing": {
       "source": "NEXTAltair/altairs-agent-dev-kit",
-      "ref": "v0.7.1",
+      "ref": "v0.7.2",
       "sourceType": "github",
       "skillPath": "skills/check-existing/SKILL.md",
       "computedHash": "a4354295942a3f959bcecbb2004afb7dd3ec706ada26acf6677fc42932c5cb67"
@@ -31,7 +31,7 @@
     },
     "docs-freshness-audit": {
       "source": "NEXTAltair/altairs-agent-dev-kit",
-      "ref": "v0.7.1",
+      "ref": "v0.7.2",
       "sourceType": "github",
       "skillPath": "skills/docs-freshness-audit/SKILL.md",
       "computedHash": "23ff4ec85a0284152a4ce76dcbd5a019ffc63a5b595af52032dbb709589a0eba"
@@ -45,10 +45,10 @@
     },
     "goal-prompt-crafter": {
       "source": "NEXTAltair/altairs-agent-dev-kit",
-      "ref": "v0.7.1",
+      "ref": "v0.7.2",
       "sourceType": "github",
       "skillPath": "skills/goal-prompt-crafter/SKILL.md",
-      "computedHash": "29a6bb5c5d668a24eff0d0ea0a1433560de5ce1957fbd73e7304a3f2337519a7"
+      "computedHash": "8b41b87e4425d5ecaf27f3ebf8925f83a7374f6f5e5679b0caf21fc98b75ac66"
     },
     "interface-design": {
       "source": "./.agents/skills",
@@ -94,28 +94,28 @@
     },
     "pr-autoloop": {
       "source": "NEXTAltair/altairs-agent-dev-kit",
-      "ref": "v0.7.1",
+      "ref": "v0.7.2",
       "sourceType": "github",
       "skillPath": "skills/pr-autoloop/SKILL.md",
       "computedHash": "97671834018d75262b32304361ff70e8831973d802a80a903a74c4ae1b290e41"
     },
     "pr-maintainer": {
       "source": "NEXTAltair/altairs-agent-dev-kit",
-      "ref": "v0.7.1",
+      "ref": "v0.7.2",
       "sourceType": "github",
       "skillPath": "skills/pr-maintainer/SKILL.md",
       "computedHash": "6a52776e2850727868567317d0ea5107e1757a0da5334bf6d69aaa201e980b69"
     },
     "prompt-optimizer": {
       "source": "NEXTAltair/altairs-agent-dev-kit",
-      "ref": "v0.7.1",
+      "ref": "v0.7.2",
       "sourceType": "github",
       "skillPath": "skills/prompt-optimizer/SKILL.md",
       "computedHash": "ec4d290150113dbaa967d9d9b9c0b698b16cc0eb7aa10dcabc3f8324eef0caa3"
     },
     "pytest-qt-bdd": {
       "source": "NEXTAltair/altairs-agent-dev-kit",
-      "ref": "v0.7.1",
+      "ref": "v0.7.2",
       "sourceType": "github",
       "skillPath": "skills/pytest-qt-bdd/SKILL.md",
       "computedHash": "b644ec5c84f0efbc3e1cbac69e3494c20c53d4b57284bf2c041ff3220ee77961"
@@ -150,14 +150,14 @@
     },
     "qa-expert": {
       "source": "NEXTAltair/altairs-agent-dev-kit",
-      "ref": "v0.7.1",
+      "ref": "v0.7.2",
       "sourceType": "github",
       "skillPath": "skills/qa-expert/SKILL.md",
       "computedHash": "2ddce96b514eeaa43063c5425416c9ab7de3f22d3aeb6321b3c3689d9b6a254c"
     },
     "skill-creator": {
       "source": "NEXTAltair/altairs-agent-dev-kit",
-      "ref": "v0.7.1",
+      "ref": "v0.7.2",
       "sourceType": "github",
       "skillPath": "skills/skill-creator/SKILL.md",
       "computedHash": "13327abfd367602a6cc8a622f49fdc6a673a770be80abe8a9cfb0b0e1ded63a9"
