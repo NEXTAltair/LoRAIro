@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from loguru import logger
 from PySide6.QtCore import Qt, Signal, Slot
@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from lorairo.domain.quality_tag import ScoreLabelSource
+from lorairo.domain.quality_tag import ScoreLabelSource, prepend_quality_tag, resolve_quality_tag
 from lorairo.domain.tag_source import TagSource
 from lorairo.gui import theme
 from lorairo.gui.widgets.ds_button import DsButton
@@ -147,6 +147,7 @@ class ExportOverlayBar(QWidget):
 
         self._selected_image_id: int | None = None
         self._selected_db_tags: list[str] = []
+        self._selected_score_labels: list[dict[str, Any]] = []
 
         # 含めるタグの出所 (ADR 0118)。選択肢が揃うまでは空 (= 絞り込まない)。
         self._source_actions: dict[int, QAction] = {}
@@ -178,6 +179,11 @@ class ExportOverlayBar(QWidget):
             replace=dict(self._replaces),
         )
 
+    def set_selected_score_labels(self, score_labels: list[dict[str, Any]]) -> None:
+        """選択画像の score_labels を設定し、出力プレビューへ反映する (ADR 0119)。"""
+        self._selected_score_labels = list(score_labels)
+        self._refresh_preview()
+
     def set_selected_image(self, image_id: int | None, db_tags: list[str]) -> None:
         """ライブプレビュー対象の画像と DB タグ（reject 除外済み）を設定する。
 
@@ -187,6 +193,8 @@ class ExportOverlayBar(QWidget):
         """
         self._selected_image_id = image_id
         self._selected_db_tags = list(db_tags)
+        if image_id is None:
+            self._selected_score_labels = []
         self._refresh_preview()
 
     def add_overlay_exclude(self, tag: str) -> None:
@@ -325,6 +333,7 @@ class ExportOverlayBar(QWidget):
         restored = self._quality_tag_combo.findData(previous) if previous is not None else 0
         self._quality_tag_combo.setCurrentIndex(restored if restored >= 0 else 0)
         self._quality_tag_combo.blockSignals(False)
+        self._refresh_preview()
 
     def selected_quality_tag_model(self) -> str | None:
         """選択中の品質タグモデル名 (``models.name``) を返す。「付けない」なら None。"""
@@ -539,6 +548,7 @@ class ExportOverlayBar(QWidget):
         self._format_combo.setObjectName("formatCombo")
         for value, label in _FORMAT_CHOICES:
             self._format_combo.addItem(label, value)
+        self._format_combo.currentIndexChanged.connect(self._on_preview_option_changed)
         row.addWidget(self._format_combo)
 
         quality_label = QLabel("品質タグ")
@@ -551,6 +561,7 @@ class ExportOverlayBar(QWidget):
             "kohya の keep_tokens でトリガー語を固定している場合は値を 1 増やしてください。"
         )
         self._quality_tag_combo.addItem("付けない", None)
+        self._quality_tag_combo.currentIndexChanged.connect(self._on_preview_option_changed)
         row.addWidget(self._quality_tag_combo)
 
         # 含めるタグの出所 (ADR 0118)。選択肢が 2 つ以上あるときだけ表示する。
@@ -747,8 +758,13 @@ class ExportOverlayBar(QWidget):
     # ライブプレビュー
     # ------------------------------------------------------------------
 
+    @Slot(int)
+    def _on_preview_option_changed(self, _index: int) -> None:
+        """出力形式や品質タグの変更に応じて出力プレビューを更新する。"""
+        self._refresh_preview()
+
     def _refresh_preview(self) -> None:
-        """選択画像の DB タグへ overlay を適用した最終 .txt 行を表示する。"""
+        """選択画像の DB タグへ overlay と品質タグを適用した最終行を表示する。"""
         if self._selected_image_id is None:
             self._preview.setPlainText("")
             return
@@ -759,4 +775,10 @@ class ExportOverlayBar(QWidget):
             self._reader,
             self._tag_format,
         )
+        if self.selected_format() != "json":
+            model_name = self.selected_quality_tag_model()
+            quality_tag = (
+                resolve_quality_tag(self._selected_score_labels, model_name) if model_name else None
+            )
+            result = prepend_quality_tag(result, quality_tag)
         self._preview.setPlainText(", ".join(result))

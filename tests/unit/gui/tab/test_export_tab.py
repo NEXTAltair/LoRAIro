@@ -1629,3 +1629,63 @@ def test_export_json_does_not_pass_quality_tag_model(
 
     _, kwargs = service_container.dataset_export_service.export_with_criteria.call_args
     assert "quality_tag_model" not in kwargs
+
+
+@pytest.mark.gui
+def test_preview_includes_quality_tag_from_current_image_score_labels(
+    qtbot, monkeypatch, service_container: Mock, staging_manager: StagingStateManager
+) -> None:
+    """選択画像の score_labels がプレビューに引き継がれ、品質タグ選択で先頭に反映される (#1765)。"""
+    service_container.dataset_export_service.get_score_label_sources.return_value = [
+        ScoreLabelSource("pony_v7_aesthetic", 2)
+    ]
+    widget = _prepare_source_export(qtbot, monkeypatch, service_container, staging_manager)
+    widget._on_current_image_data_changed(
+        {
+            "id": 1,
+            "tags": [{"tag": "1girl", "model_id": 1}],
+            "score_labels": [{"model": "pony_v7_aesthetic", "label": "score_8"}],
+        }
+    )
+    assert widget._overlay_bar._preview.toPlainText() == "1girl"
+
+    q_combo = widget._overlay_bar._quality_tag_combo
+    q_combo.setCurrentIndex(q_combo.findData("pony_v7_aesthetic"))
+    assert widget._overlay_bar._preview.toPlainText() == "score_8, 1girl"
+
+
+@pytest.mark.gui
+def test_export_finished_reports_quality_tag_missing_count(
+    qtbot, monkeypatch, service_container: Mock, staging_manager: StagingStateManager
+) -> None:
+    """品質タグ選択時は完了メッセージに品質タグ未付与件数を表示する (#1765)。"""
+    service_container.dataset_export_service.get_score_label_sources.return_value = [
+        ScoreLabelSource("pony_v7_aesthetic", 1)
+    ]
+    infos: list[str] = []
+    monkeypatch.setattr(
+        "lorairo.gui.tab.export_tab.show_information", lambda _p, _t, msg: infos.append(msg)
+    )
+    widget = _prepare_source_export(qtbot, monkeypatch, service_container, staging_manager)
+
+    def _mock_export(**kwargs):
+        report = kwargs["report"]
+        report.quality_tag_missing_ids.extend([2, 3])
+        for iid in [1, 2, 3]:
+            report.completed[iid] = {"txt"}
+        return "/tmp/export_out"
+
+    service_container.dataset_export_service.export_with_criteria.side_effect = _mock_export
+    q_combo = widget._overlay_bar._quality_tag_combo
+    q_combo.setCurrentIndex(q_combo.findData("pony_v7_aesthetic"))
+    widget._overlay_bar._export_btn.click()
+
+    assert len(infos) == 1
+    assert "品質タグ未付与: 2 件" in infos[0]
+
+    # 「付けない」のときは品質タグ未付与行を表示しない
+    infos.clear()
+    q_combo.setCurrentIndex(0)
+    widget._overlay_bar._export_btn.click()
+    assert len(infos) == 1
+    assert "品質タグ未付与" not in infos[0]

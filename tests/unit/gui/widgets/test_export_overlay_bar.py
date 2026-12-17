@@ -623,3 +623,27 @@ class TestQualityTagSelection:
     def test_quality_tag_combo_tooltip_mentions_keep_tokens(self, bar: ExportOverlayBar) -> None:
         """品質タグコンボの tooltip に keep_tokens の注意書きを含む。"""
         assert "keep_tokens" in bar._quality_tag_combo.toolTip()
+
+    def test_preview_prepends_selected_quality_tag_before_trigger_and_skips_json(
+        self, bar: ExportOverlayBar
+    ) -> None:
+        """TXT 形式の出力プレビューには品質タグが trigger より前に含まれ、JSON 形式では付かない。"""
+        bar._trigger_edit.setText("mychar")
+        bar._on_trigger_commit()
+        bar.set_score_label_sources([ScoreLabelSource("pony_v7_aesthetic", 2)])
+        bar.set_selected_score_labels([{"model": "pony_v7_aesthetic", "label": "score_7"}])
+        bar.set_selected_image(1, ["1girl"])
+        assert bar._preview.toPlainText() == "mychar, 1girl"
+
+        bar._quality_tag_combo.setCurrentIndex(bar._quality_tag_combo.findData("pony_v7_aesthetic"))
+        assert bar._preview.toPlainText() == "score_7, mychar, 1girl"
+
+        # JSON 形式に切り替えるとプレビューから品質タグが外れる
+        bar._format_combo.setCurrentIndex(bar._format_combo.findData("json"))
+        assert bar._preview.toPlainText() == "mychar, 1girl"
+
+        # TXT に戻すと再表示され、ソース再設定でモデルが消えると外れる
+        bar._format_combo.setCurrentIndex(bar._format_combo.findData("txt_separate"))
+        assert bar._preview.toPlainText() == "score_7, mychar, 1girl"
+        bar.set_score_label_sources([])
+        assert bar._preview.toPlainText() == "mychar, 1girl"

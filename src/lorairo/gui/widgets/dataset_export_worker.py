@@ -65,7 +65,10 @@ class DatasetExportWorker(QObject):
         self.tag_model_ids = tag_model_ids
         self.quality_tag_model = quality_tag_model
         self._cancelled = False
-        self.report = ExportResult(image_ids)
+        self.report = ExportResult(
+            image_ids,
+            quality_tag_model=quality_tag_model if export_format != "json" else None,
+        )
 
     @property
     def is_cancelled(self) -> bool:
@@ -84,7 +87,10 @@ class DatasetExportWorker(QObject):
                 self.cancelled.emit()
                 return
 
-            self.report = ExportResult(self.image_ids)
+            self.report = ExportResult(
+                self.image_ids,
+                quality_tag_model=self.quality_tag_model if self.export_format != "json" else None,
+            )
             total = len(self.image_ids)
             logger.info(
                 f"Starting dataset export: {total} images, {self.resolution}px, format={self.export_format}"
