@@ -20,7 +20,7 @@ from ..database.access_policy import is_read_only, read_only_scope
 from ..database.db_core import resolve_stored_path
 from ..database.db_manager import ImageDatabaseManager
 from ..database.filter_criteria import ImageFilterCriteria
-from ..domain.quality_tag import prepend_quality_tag, resolve_quality_tag
+from ..domain.quality_tag import ScoreLabelSource, prepend_quality_tag, resolve_quality_tag
 from ..domain.tag_source import TagSource, filter_tags_by_source
 from ..filesystem import FileSystemManager
 from ..utils.language_keys import canonical_language_key, translation_for_language
@@ -1309,6 +1309,19 @@ class DatasetExportService:
             出所ごとの TagSource (タグ行数の多い順)。
         """
         return self.db_manager.get_tag_sources(image_ids)
+
+    def get_score_label_sources(self, image_ids: list[int]) -> list[ScoreLabelSource]:
+        """対象画像に ``score_labels`` を持つ scorer モデルを画像数付きで返す (ADR 0119)。
+
+        エクスポートで品質タグ (``quality_tag_model``) を選ぶ UI の選択肢に使う。
+
+        Args:
+            image_ids: エクスポート対象の画像 ID。
+
+        Returns:
+            モデルごとの ScoreLabelSource (画像数の多い順)。
+        """
+        return self.db_manager.get_score_label_sources(image_ids)
 
     def get_available_resolutions(self, image_ids: list[int]) -> dict[int, list[int]]:
         """Get available processed resolutions for given image IDs.

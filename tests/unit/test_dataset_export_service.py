@@ -1877,3 +1877,12 @@ class TestQualityTagExport:
         ]
         assert report.summary()["quality_tag_model"] == "pony_v7_aesthetic"
         assert report.summary()["quality_tag_missing_ids"] == []
+
+    def test_get_score_label_sources_delegates_to_db_manager(
+        self, service: DatasetExportService, mock_db_manager: MagicMock
+    ) -> None:
+        """品質タグ候補一覧の取得は DB マネージャーへ委譲する (ADR 0119, #1765)。"""
+        mock_db_manager.get_score_label_sources.return_value = ["sentinel"]
+
+        assert service.get_score_label_sources([1, 2]) == ["sentinel"]
+        mock_db_manager.get_score_label_sources.assert_called_once_with([1, 2])

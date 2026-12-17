@@ -3,7 +3,21 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
+
+
+@dataclass(frozen=True)
+class ScoreLabelSource:
+    """対象画像集合で ``score_labels`` を持つ scorer モデルと対象画像数 (ADR 0119)。
+
+    Attributes:
+        model_name: scorer モデル名 (``models.name``)。
+        image_count: このモデルの ``score_labels`` を持つ画像の枚数。
+    """
+
+    model_name: str
+    image_count: int
 
 
 def resolve_quality_tag(score_labels: Iterable[dict[str, Any]], model_name: str) -> str | None:

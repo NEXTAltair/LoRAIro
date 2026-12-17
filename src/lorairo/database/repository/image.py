@@ -49,6 +49,7 @@ from sqlalchemy import (
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from ...domain.quality_tag import ScoreLabelSource
 from ...domain.quality_tier import compute_quality_summary
 from ...domain.registration_date_range import (
     build_histogram_day_bins,
@@ -1186,6 +1187,41 @@ class ImageRepository(BaseRepository):
             for model_id in tag_counts
         ]
         return sorted(sources, key=lambda source: (-source.tag_count, source.name))
+
+    def get_score_label_sources(self, image_ids: list[int]) -> list[ScoreLabelSource]:
+        """対象画像に ``score_labels`` を持つ scorer モデルを画像数付きで一覧する (ADR 0119)。
+
+        Args:
+            image_ids: 対象の画像 ID。
+
+        Returns:
+            モデルごとの ``ScoreLabelSource``。画像数の多い順 (同数はモデル名順)。
+
+        Raises:
+            SQLAlchemyError: データベース操作でエラーが発生した場合。
+        """
+        if not image_ids:
+            return []
+
+        image_sets: dict[str, set[int]] = {}
+        with self.session_factory() as session:
+            for i in range(0, len(image_ids), self.BATCH_CHUNK_SIZE):
+                chunk = image_ids[i : i + self.BATCH_CHUNK_SIZE]
+                rows = session.execute(
+                    select(Model.name, ScoreLabel.image_id)
+                    .join(Model, Model.id == ScoreLabel.model_id)
+                    .where(ScoreLabel.image_id.in_(chunk))
+                ).all()
+                for model_name, image_id in rows:
+                    if not model_name or image_id is None:
+                        continue
+                    image_sets.setdefault(model_name, set()).add(image_id)
+
+        sources = [
+            ScoreLabelSource(model_name=model_name, image_count=len(ids))
+            for model_name, ids in image_sets.items()
+        ]
+        return sorted(sources, key=lambda source: (-source.image_count, source.model_name))
 
     def get_processed_image(
         self,
