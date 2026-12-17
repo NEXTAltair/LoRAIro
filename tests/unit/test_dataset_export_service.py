@@ -1641,3 +1641,239 @@ class TestValidateExportRequirements:
         assert report["valid_images"] == 1
         assert report["missing_processed"] == 0
         assert report["missing_metadata"] == 0
+
+
+@pytest.mark.unit
+class TestQualityTagExport:
+    """TXT エクスポートへの score_N 品質タグ opt-in 書き出しテスト (ADR 0119, #1765)。"""
+
+    def test_txt_export_prepends_quality_tag_before_trigger(
+        self, service: DatasetExportService, mock_db_manager: MagicMock, tmp_path: Path
+    ) -> None:
+        """overlay で trigger を追加しても quality_tag が最先頭 (trigger より前) に入る。"""
+        from lorairo.services.export_overlay import ExportOverlayPlan, ExportTagOverlay, ScopedOverlayRule
+
+        processed_path = tmp_path / "img.webp"
+        processed_path.touch()
+        mock_db_manager.get_image_metadata.return_value = {"id": 1}
+        mock_db_manager.get_image_annotations.return_value = {
+            "tags": [{"tag": "1girl"}],
+            "captions": [],
+            "score_labels": [{"model": "pony_v7_aesthetic", "label": "score_7"}],
+            "quality_summary": {},
+        }
+        overlay = ExportOverlayPlan([ScopedOverlayRule(None, ExportTagOverlay(["mychar"], set(), {}))])
+        out_dir = tmp_path / "out"
+
+        with patch.object(service, "_resolve_processed_image_path", return_value=processed_path):
+            service.export_dataset_txt_format(
+                [1],
+                out_dir,
+                overlay_plan=overlay,
+                quality_tag_model="pony_v7_aesthetic",
+            )
+
+        content = (out_dir / "img.txt").read_text(encoding="utf-8")
+        assert content == "score_7, mychar, 1girl"
+
+    def test_txt_export_without_quality_tag_is_unchanged(
+        self, service: DatasetExportService, mock_db_manager: MagicMock, tmp_path: Path
+    ) -> None:
+        """quality_tag_model=None なら .txt と ExportResult.summary() のキー集合が現状と同一。"""
+        from lorairo.services.dataset_export_service import ExportResult
+
+        processed_path = tmp_path / "img.webp"
+        processed_path.touch()
+        mock_db_manager.get_image_metadata.return_value = {"id": 1}
+        mock_db_manager.get_image_annotations.return_value = {
+            "tags": [{"tag": "1girl"}],
+            "captions": [],
+            "score_labels": [{"model": "pony_v7_aesthetic", "label": "score_7"}],
+            "quality_summary": {},
+        }
+        out_default = tmp_path / "out_default"
+        out_none = tmp_path / "out_none"
+        report_default = ExportResult([1])
+        report_none = ExportResult([1])
+
+        with patch.object(service, "_resolve_processed_image_path", return_value=processed_path):
+            service.export_dataset_txt_format([1], out_default, report=report_default)
+            service.export_dataset_txt_format([1], out_none, report=report_none, quality_tag_model=None)
+
+        assert (out_default / "img.txt").read_text(encoding="utf-8") == "1girl"
+        assert (out_none / "img.txt").read_text(encoding="utf-8") == "1girl"
+        assert set(report_none.summary({"txt"}).keys()) == set(report_default.summary({"txt"}).keys())
+
+    def test_txt_export_missing_label_records_id(
+        self, service: DatasetExportService, mock_db_manager: MagicMock, tmp_path: Path
+    ) -> None:
+        """対象モデルのラベルが無い画像はタグなしで書き出し、quality_tag_missing_ids に記録する。"""
+        from lorairo.services.dataset_export_service import ExportResult
+
+        processed_1 = tmp_path / "img1.webp"
+        processed_2 = tmp_path / "img2.webp"
+        processed_1.touch()
+        processed_2.touch()
+
+        def _annotations(image_id: int) -> dict:
+            if image_id == 1:
+                return {
+                    "tags": [{"tag": "1girl"}],
+                    "captions": [],
+                    "score_labels": [{"model": "pony_v7_aesthetic", "label": "score_8"}],
+                    "quality_summary": {},
+                }
+            return {
+                "tags": [{"tag": "1boy"}],
+                "captions": [],
+                "score_labels": [],
+                "quality_summary": {},
+            }
+
+        mock_db_manager.get_image_metadata.side_effect = lambda image_id: {"id": image_id}
+        mock_db_manager.get_image_annotations.side_effect = _annotations
+        report = ExportResult([1, 2])
+        out_dir = tmp_path / "out"
+
+        with patch.object(
+            service,
+            "_resolve_processed_image_path",
+            side_effect=lambda image_id, _res, **_kw: processed_1 if image_id == 1 else processed_2,
+        ):
+            service.export_dataset_txt_format(
+                [1, 2],
+                out_dir,
+                report=report,
+                quality_tag_model="pony_v7_aesthetic",
+            )
+
+        assert (out_dir / "img1.txt").read_text(encoding="utf-8") == "score_8, 1girl"
+        assert (out_dir / "img2.txt").read_text(encoding="utf-8") == "1boy"
+        summary = report.summary({"txt"})
+        assert summary["quality_tag_model"] == "pony_v7_aesthetic"
+        assert summary["quality_tag_missing_ids"] == [2]
+
+    def test_txt_candidates_quality_tag_only_on_tag_line(
+        self, service: DatasetExportService, mock_db_manager: MagicMock, tmp_path: Path
+    ) -> None:
+        """txt_candidates では品質タグが 1 行目 (タグ候補) の先頭だけに入る。"""
+        processed_path = tmp_path / "img.webp"
+        processed_path.touch()
+        mock_db_manager.get_image_metadata.return_value = {"id": 1}
+        mock_db_manager.get_image_annotations.return_value = {
+            "tags": [{"tag": "1girl"}],
+            "captions": [{"caption": "A girl standing"}],
+            "score_labels": [{"model": "pony_v7_aesthetic", "label": "score_6"}],
+            "quality_summary": {},
+        }
+        out_dir = tmp_path / "out"
+
+        with patch.object(service, "_resolve_processed_image_path", return_value=processed_path):
+            service.export_dataset_txt_format(
+                [1],
+                out_dir,
+                caption_candidates=True,
+                quality_tag_model="pony_v7_aesthetic",
+            )
+
+        content = (out_dir / "img.txt").read_text(encoding="utf-8")
+        assert content == "score_6, 1girl\n---===---\nA girl standing"
+
+    def test_txt_export_quality_tag_not_translated(
+        self, service: DatasetExportService, mock_db_manager: MagicMock, tmp_path: Path
+    ) -> None:
+        """多言語出力でも品質タグは翻訳されず、アンダースコアを保ったまま先頭に入る。"""
+        from lorairo.services.dataset_export_service import ExportResult
+
+        processed_path = tmp_path / "img.webp"
+        processed_path.touch()
+        mock_db_manager.get_image_metadata.return_value = {"id": 1}
+        mock_db_manager.get_image_annotations.return_value = {
+            "tags": [{"tag": "1girl"}],
+            "captions": [],
+            "score_labels": [],
+            "quality_summary": {},
+        }
+        # 画像 1 にはラベルあり、画像 2 にはラベルなしで多言語でも missing_ids が重複しないことも確認
+        processed_2 = tmp_path / "img2.webp"
+        processed_2.touch()
+
+        def _annotations(image_id: int) -> dict:
+            if image_id == 1:
+                return {
+                    "tags": [{"tag": "1girl"}],
+                    "captions": [],
+                    "score_labels": [{"model": "pony_v7_aesthetic", "label": "score_9"}],
+                    "quality_summary": {},
+                }
+            return {
+                "tags": [{"tag": "1boy"}],
+                "captions": [],
+                "score_labels": [],
+                "quality_summary": {},
+            }
+
+        mock_db_manager.get_image_metadata.side_effect = lambda image_id: {"id": image_id}
+        mock_db_manager.get_image_annotations.side_effect = _annotations
+        report = ExportResult([1, 2])
+        out_dir = tmp_path / "out"
+
+        with (
+            patch.object(
+                service,
+                "_resolve_processed_image_path",
+                side_effect=lambda image_id, _res, **_kw: processed_path if image_id == 1 else processed_2,
+            ),
+            patch.object(
+                service,
+                "_translate_export_tag_list",
+                side_effect=lambda tags, language, *_args: [
+                    f"訳:{tag}" if language == "ja" else tag for tag in tags
+                ],
+            ) as mock_translate,
+        ):
+            service.export_dataset_txt_format(
+                [1, 2],
+                out_dir,
+                tag_languages=["canonical", "ja"],
+                report=report,
+                quality_tag_model="pony_v7_aesthetic",
+            )
+
+        assert (out_dir / "canonical" / "img.txt").read_text(encoding="utf-8") == "score_9, 1girl"
+        assert (out_dir / "ja" / "img.txt").read_text(encoding="utf-8") == "score_9, 訳:1girl"
+        for call in mock_translate.call_args_list:
+            assert "score_9" not in call.args[0]
+        assert report.quality_tag_missing_ids == [2]
+
+    def test_all_formats_quality_tag_in_txt_not_json(
+        self, service: DatasetExportService, mock_db_manager: MagicMock, tmp_path: Path
+    ) -> None:
+        """export_dataset_all_formats では TXT にだけ品質タグが入り、metadata.json の tags には入らない。"""
+        processed_path = tmp_path / "img.webp"
+        processed_path.touch()
+        mock_db_manager.get_image_metadata.return_value = {"id": 1}
+        mock_db_manager.get_image_annotations.return_value = {
+            "tags": [{"tag": "1girl"}],
+            "captions": [],
+            "score_labels": [{"model": "pony_v7_aesthetic", "label": "score_7"}],
+            "quality_summary": {},
+        }
+        out_dir = tmp_path / "out"
+
+        with patch.object(service, "_resolve_processed_image_path", return_value=processed_path):
+            report = service.export_dataset_all_formats(
+                [1],
+                out_dir,
+                quality_tag_model="pony_v7_aesthetic",
+            )
+
+        assert (out_dir / "img.txt").read_text(encoding="utf-8") == "score_7, 1girl"
+        metadata = json.loads((out_dir / "metadata.json").read_text(encoding="utf-8"))
+        entry = next(iter(metadata.values()))
+        assert entry["tags"] == "1girl"
+        assert entry["score_labels"] == [
+            {"model": "pony_v7_aesthetic", "label": "score_7", "is_edited_manually": False}
+        ]
+        assert report.summary()["quality_tag_model"] == "pony_v7_aesthetic"
+        assert report.summary()["quality_tag_missing_ids"] == []
