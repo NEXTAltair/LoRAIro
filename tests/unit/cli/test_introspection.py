@@ -40,6 +40,7 @@ def test_list_commands_emits_tool_items_and_result() -> None:
     assert "images search" in paths
     assert "tags add" in paths
     assert "tags remove" in paths
+    assert "tags restore" in paths
     assert "tags replace" in paths
 
 
@@ -510,7 +511,7 @@ def test_describe_tags_add_exposes_required_fields() -> None:
 
 
 def test_describe_tags_remove_exposes_required_fields() -> None:
-    """describe tags remove が image_ids / tags 必須フィールドを返す (Issue #702)。"""
+    """describe tags remove が image_ids / tags 必須フィールドを返し、mode が tags restore を案内する。"""
     result = runner.invoke(app, ["--json", "describe", "tags remove"])
 
     assert result.exit_code == 0
@@ -523,6 +524,31 @@ def test_describe_tags_remove_exposes_required_fields() -> None:
     # image_ids / image_ids_file は「どちらか一方」で単独必須ではない (Issue #1216)
     assert fields["image_ids"]["required"] is False
     assert "image_ids_file" in fields
+
+    result_row = next(
+        row for row in rows if row.get("type") == "model" and row["name"] == "TagsRemoveResult"
+    )
+    mode_field = next(f for f in result_row["fields"] if f["name"] == "mode")
+    assert "tags restore" in mode_field["description"]
+    assert "re-add" not in mode_field["description"]
+
+
+def test_describe_tags_restore_exposes_required_fields() -> None:
+    """describe tags restore が image_ids / tags 必須フィールドを返す (Issue #1764)。"""
+    result = runner.invoke(app, ["--json", "describe", "tags restore"])
+
+    assert result.exit_code == 0
+    rows = _jsonl(result.stdout)
+    assert rows[0]["path"] == "tags restore"
+
+    input_row = next(
+        row for row in rows if row.get("type") == "model" and row["name"] == "TagsRestoreInput"
+    )
+    fields = {f["name"]: f for f in input_row["fields"]}
+    assert fields["tags"]["required"] is True
+    assert fields["image_ids"]["required"] is False
+    assert "image_ids_file" in fields
+    assert fields["apply"]["default"] is False
 
 
 def test_describe_tags_replace_exposes_from_to_fields() -> None:
@@ -574,6 +600,22 @@ def test_describe_tags_remove_json_schema_includes_input_and_result() -> None:
     assert "TagsRemoveResult" in schema_names
 
     input_schema = next(row for row in rows if row.get("name") == "TagsRemoveInput")
+    input_props = set(input_schema["schema"]["properties"])
+    assert {"project", "image_ids", "tags", "apply"} <= input_props
+
+
+def test_describe_tags_restore_json_schema_includes_input_and_result() -> None:
+    """tags restore --schema json_schema が TagsRestoreInput / TagsEditItem / TagsRestoreResult スキーマを返す (#1764)。"""
+    result = runner.invoke(app, ["--json", "describe", "tags restore", "--schema", "json_schema"])
+
+    assert result.exit_code == 0
+    rows = _jsonl(result.stdout)
+    schema_names = {row["name"] for row in rows if row.get("type") == "schema"}
+    assert "TagsRestoreInput" in schema_names
+    assert "TagsEditItem" in schema_names
+    assert "TagsRestoreResult" in schema_names
+
+    input_schema = next(row for row in rows if row.get("name") == "TagsRestoreInput")
     input_props = set(input_schema["schema"]["properties"])
     assert {"project", "image_ids", "tags", "apply"} <= input_props
 

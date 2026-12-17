@@ -53,6 +53,18 @@ class TestPreviewTagBatchOps:
         assert repo.preview_add_tag_to_images_batch([], "cat") == 0
         assert repo.preview_add_tag_to_images_batch([1], "   ") == 0
 
+    def test_preview_restore_returns_plan_without_write(self, repo, mock_session):
+        mock_session.execute = MagicMock(return_value=MagicMock(scalars=MagicMock(return_value=[1])))
+
+        plan = repo.preview_restore_tag_for_images_batch([1, 2], "bad_tag")
+
+        assert plan == [(1, "changed"), (2, "skipped")]
+        mock_session.commit.assert_not_called()
+
+    def test_preview_restore_empty_inputs_return_empty(self, repo):
+        assert repo.preview_restore_tag_for_images_batch([], "tag") == []
+        assert repo.preview_restore_tag_for_images_batch([1], "   ") == []
+
 
 @pytest.mark.unit
 class TestRemoveTagFromImagesBatch:

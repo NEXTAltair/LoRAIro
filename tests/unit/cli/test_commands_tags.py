@@ -28,13 +28,21 @@ def _make_container(*, image_exists: bool = True) -> MagicMock:
         True,
         [(1, "changed"), (2, "changed")],
     )
+    container.db_manager.annotation_repo.restore_tag_for_images_batch.return_value = (
+        True,
+        [(1, "changed"), (2, "skipped")],
+    )
     container.db_manager.annotation_repo.replace_tag_for_images_batch.return_value = (
         True,
         [(1, "changed"), (2, "skipped")],
     )
-    # dry-run 見積り用の読み取り専用 preview (Issue #1217)
+    # dry-run 見積り用の読み取り専用 preview (Issue #1217 / #1764)
     container.db_manager.annotation_repo.preview_add_tag_to_images_batch.return_value = 2
     container.db_manager.annotation_repo.preview_remove_tag_from_images_batch.return_value = [
+        (1, "changed"),
+        (2, "skipped"),
+    ]
+    container.db_manager.annotation_repo.preview_restore_tag_for_images_batch.return_value = [
         (1, "changed"),
         (2, "skipped"),
     ]
@@ -358,6 +366,100 @@ class TestTagsRemove:
 
 
 @pytest.mark.unit
+class TestTagsRestore:
+    def test_restore_dry_run_does_not_write(self, mock_project_and_container):
+        result = runner.invoke(
+            app,
+            ["tags", "restore", "--project", "proj", "--image-ids", "1,2", "--tags", "bad_tag"],
+        )
+        assert result.exit_code == 0
+        mock_project_and_container.db_manager.annotation_repo.restore_tag_for_images_batch.assert_not_called()
+
+    def test_restore_apply_writes(self, mock_project_and_container):
+        result = runner.invoke(
+            app,
+            ["tags", "restore", "--project", "proj", "--image-ids", "1,2", "--tags", "bad_tag", "--apply"],
+        )
+        assert result.exit_code == 0
+        mock_project_and_container.db_manager.annotation_repo.restore_tag_for_images_batch.assert_called_once_with(
+            [1, 2], "bad_tag"
+        )
+
+    def test_restore_dry_run_result_has_would_restore(self, mock_project_and_container):
+        """dry-run 出力に見込み件数 (would_restore) が載り DB 書き込みしない (#1764)。"""
+        repo = mock_project_and_container.db_manager.annotation_repo
+        result = runner.invoke(
+            app,
+            ["--json", "tags", "restore", "--project", "proj", "--image-ids", "1,2", "--tags", "bad_tag"],
+        )
+        assert result.exit_code == 0
+        row = _json_result_row(result.stdout)
+        assert row["dry_run"] is True
+        assert row["would_restore"] == 1
+        assert row["restored"] == 0
+        repo.preview_restore_tag_for_images_batch.assert_called_once_with([1, 2], "bad_tag")
+        repo.restore_tag_for_images_batch.assert_not_called()
+
+    def test_restore_dry_run_dedupes_normalized_duplicate_tags(self, mock_project_and_container):
+        """正規化後に同一となる重複入力は would_restore に重複計上しない。"""
+        repo = mock_project_and_container.db_manager.annotation_repo
+        result = runner.invoke(
+            app,
+            [
+                "--json",
+                "tags",
+                "restore",
+                "--project",
+                "proj",
+                "--image-ids",
+                "1,2",
+                "--tags",
+                "bad_tag,BAD_TAG",
+            ],
+        )
+        assert result.exit_code == 0
+        row = _json_result_row(result.stdout)
+        assert row["would_restore"] == 1
+        repo.preview_restore_tag_for_images_batch.assert_called_once()
+
+    def test_restore_apply_result_has_items_without_would_restore(self, mock_project_and_container):
+        """apply 出力は per-image item と restored 件数を返し would_restore を持たない。"""
+        result = runner.invoke(
+            app,
+            [
+                "--json",
+                "tags",
+                "restore",
+                "--project",
+                "proj",
+                "--image-ids",
+                "1,2",
+                "--tags",
+                "bad_tag",
+                "--apply",
+            ],
+        )
+        assert result.exit_code == 0
+        lines = [json.loads(line) for line in result.stdout.strip().splitlines() if line.strip()]
+        items = [r for r in lines if r.get("kind") == "item"]
+        row = next(r for r in lines if r.get("kind") == "result")
+        assert items == [
+            {"kind": "item", "image_id": 1, "action": "restore", "tags": ["bad_tag"], "status": "changed"},
+            {"kind": "item", "image_id": 2, "action": "restore", "tags": ["bad_tag"], "status": "skipped"},
+        ]
+        assert row["dry_run"] is False
+        assert row["restored"] == 1
+        assert "would_restore" not in row
+
+    def test_restore_empty_tags_rejected(self, mock_project_and_container):
+        result = runner.invoke(
+            app,
+            ["--json", "tags", "restore", "--project", "proj", "--image-ids", "1,2", "--tags", " , "],
+        )
+        assert result.exit_code == 2
+
+
+@pytest.mark.unit
 class TestTagsReplace:
     def test_replace_dry_run_does_not_write(self, mock_project_and_container):
         result = runner.invoke(
@@ -437,10 +539,17 @@ class TestBulkImageIdsFile:
             [{"id": i} for i in (criteria.image_ids or [])],
             len(criteria.image_ids or []),
         )
-        # remove/replace はチャンク内全件 changed 扱い
+        # remove/restore/replace はチャンク内全件 changed 扱い
         container.db_manager.annotation_repo.remove_tag_from_images_batch.side_effect = lambda ids, tag: (
             True,
             [(i, "changed") for i in ids],
+        )
+        container.db_manager.annotation_repo.restore_tag_for_images_batch.side_effect = lambda ids, tag: (
+            True,
+            [(i, "changed") for i in ids],
+        )
+        container.db_manager.annotation_repo.preview_restore_tag_for_images_batch.side_effect = (
+            lambda ids, tag: [(i, "changed") for i in ids]
         )
         container.db_manager.annotation_repo.add_tag_to_images_batch.side_effect = (
             lambda ids, tag, model, resolved=None: (True, len(ids))
@@ -586,3 +695,65 @@ class TestBulkImageIdsFile:
         row = next(r for r in lines if r.get("kind") == "result")
         assert row["changed"] == 600
         assert row["target_images"] == 600
+
+    def test_restore_file_chunks_and_aggregates(self, bulk_container, tmp_path):
+        """600 ID を BULK_CHUNK_SIZE (500) 単位でチャンク処理し集約 result を返す (#1764)。"""
+        ids_file = self._ids_file(tmp_path, 600)
+        dry_result = runner.invoke(
+            app,
+            [
+                "--json",
+                "tags",
+                "restore",
+                "--project",
+                "proj",
+                "--image-ids-file",
+                ids_file,
+                "--tags",
+                "bad",
+            ],
+        )
+        assert dry_result.exit_code == 0
+        dry_lines = [
+            json.loads(line)
+            for line in dry_result.stdout.strip().splitlines()
+            if line.strip().startswith("{")
+        ]
+        dry_chunks = [r for r in dry_lines if r.get("kind") == "item"]
+        dry_row = next(r for r in dry_lines if r.get("kind") == "result")
+        assert len(dry_chunks) == 2
+        assert dry_chunks[0]["would_restore"] == 500
+        assert dry_chunks[1]["would_restore"] == 100
+        assert dry_row["dry_run"] is True
+        assert dry_row["would_restore"] == 600
+        bulk_container.db_manager.annotation_repo.restore_tag_for_images_batch.assert_not_called()
+
+        apply_result = runner.invoke(
+            app,
+            [
+                "--json",
+                "tags",
+                "restore",
+                "--project",
+                "proj",
+                "--image-ids-file",
+                ids_file,
+                "--tags",
+                "bad",
+                "--apply",
+            ],
+        )
+        assert apply_result.exit_code == 0
+        apply_lines = [
+            json.loads(line)
+            for line in apply_result.stdout.strip().splitlines()
+            if line.strip().startswith("{")
+        ]
+        apply_chunks = [r for r in apply_lines if r.get("kind") == "item"]
+        apply_row = next(r for r in apply_lines if r.get("kind") == "result")
+        assert len(apply_chunks) == 2
+        assert apply_chunks[0]["processed"] == 500
+        assert apply_chunks[1]["processed"] == 600
+        assert apply_row["target_images"] == 600
+        assert apply_row["restored"] == 600
+        assert "would_restore" not in apply_row

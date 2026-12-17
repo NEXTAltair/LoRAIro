@@ -38,7 +38,7 @@ from lorairo.services.crop_detect_provider import (
 SideEffect = Literal["db_read", "db_write", "file_read", "file_write", "network"]
 SchemaMode = Literal["compact", "json_schema"]
 
-# --image-ids-file (bulk) 入力の共通説明 (tags add/remove/replace + export create、Issue #1216)。
+# --image-ids-file (bulk) 入力の共通説明 (tags add/remove/restore/replace + export create、Issue #1216)。
 _IMAGE_IDS_FILE_DESC = (
     "Path to a newline/comma-separated image ID list for bulk operations "
     "(chunked internally, max 100,000; mutually exclusive with image_ids, Issue #1216). "
@@ -694,11 +694,13 @@ class TagHealthResult(BaseModel):
 
 
 class TagsEditItem(BaseModel):
-    """JSONL item payload emitted per image by ``tags add/remove/replace --json``."""
+    """JSONL item payload emitted per image by ``tags add/remove/restore/replace --json``."""
 
     image_id: int
-    action: Literal["add", "remove", "replace"]
-    tags: list[str] | None = Field(default=None, description="Tags operated on (add/remove commands).")
+    action: Literal["add", "remove", "replace", "restore"]
+    tags: list[str] | None = Field(
+        default=None, description="Tags operated on (add/remove/restore commands)."
+    )
     from_tag: str | None = Field(
         default=None,
         alias="from",
@@ -716,15 +718,16 @@ class TagsEditItem(BaseModel):
 
 
 class TagsBulkProgressItem(BaseModel):
-    """JSONL item emitted per chunk by ``tags add/remove/replace --image-ids-file --json``.
+    """JSONL item emitted per chunk by ``tags add/remove/restore/replace --image-ids-file --json``.
 
     ``--image-ids-file`` (bulk) 経路は per-image の ``TagsEditItem`` ではなく、チャンク
     単位の進捗行を出す (数千画像で per-image 行が過大になるため、Issue #1216)。
     フィールドはアクションにより異なる (add: ``added``/``would_add`` / remove:
-    ``removed``/``would_remove`` / replace: ``changed``/``skipped``)。
+    ``removed``/``would_remove`` / restore: ``restored``/``would_restore`` /
+    replace: ``changed``/``skipped``)。
     """
 
-    action: Literal["add", "remove", "replace"]
+    action: Literal["add", "remove", "replace", "restore"]
     chunk_images: int = Field(description="Number of image IDs processed in this chunk.")
     processed: int = Field(description="Cumulative image IDs processed so far.")
     status: Literal["dry_run", "changed"]
@@ -732,6 +735,8 @@ class TagsBulkProgressItem(BaseModel):
     would_add: int | None = None
     removed: int | None = None
     would_remove: int | None = None
+    restored: int | None = None
+    would_restore: int | None = None
     changed: int | None = None
     skipped: int | None = None
     from_tag: str | None = Field(default=None, alias="from")
@@ -790,7 +795,7 @@ class TagsRemoveResult(BaseModel):
         default="soft_reject",
         description=(
             "Removal mode (Issue #1217). soft_reject marks rejected_at and is reversible "
-            "via tags restore / re-add."
+            "across all layers via tags restore."
         ),
     )
     would_remove: int | None = Field(
@@ -802,6 +807,26 @@ class TagsRemoveResult(BaseModel):
     )
 
     model_config = ConfigDict(title="TagsRemoveResult")
+
+
+class TagsRestoreResult(BaseModel):
+    """JSONL result payload emitted by ``tags restore --json``."""
+
+    kind: Literal["result"] = "result"
+    ok: Literal[True] = True
+    message: str
+    target_images: int
+    tags: list[str]
+    restored: int
+    dry_run: bool
+    would_restore: int | None = Field(
+        default=None,
+        description=(
+            "Estimated restore count if --apply were run (dry-run only, Issue #1764). Absent on apply runs."
+        ),
+    )
+
+    model_config = ConfigDict(title="TagsRestoreResult")
 
 
 class TagsReplaceResult(BaseModel):
@@ -841,6 +866,18 @@ class TagsRemoveInputSchema(BaseModel):
     apply: bool = False
 
     model_config = ConfigDict(title="TagsRemoveInput")
+
+
+class TagsRestoreInputSchema(BaseModel):
+    """Implemented options surface accepted by ``tags restore``."""
+
+    project: str
+    image_ids: str | None = Field(default=None, description="Comma-separated image IDs, max 500.")
+    image_ids_file: str | None = Field(default=None, description=_IMAGE_IDS_FILE_DESC)
+    tags: str = Field(description="Comma-separated tags to restore.")
+    apply: bool = False
+
+    model_config = ConfigDict(title="TagsRestoreInput")
 
 
 class TagsReplaceInputSchema(BaseModel):
@@ -2893,7 +2930,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                         "str",
                         description=(
                             "Removal mode (Issue #1217): `soft_reject` marks rejected_at and is "
-                            "reversible via tags restore / re-add."
+                            "reversible across all layers via `tags restore`."
                         ),
                     ),
                     _f(
@@ -2905,6 +2942,76 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                     ),
                 ),
                 schema=TagsRemoveResult,
+            ),
+        ),
+        errors=(ERROR_MODEL,),
+    ),
+    "tags restore": ToolSpec(
+        name="tags restore",
+        path="tags restore",
+        summary=(
+            "Restore soft-rejected tags across all layers on images. Default dry-run; use --apply to write."
+        ),
+        read_only=False,
+        side_effects=("db_read", "db_write"),
+        inputs=(
+            _input(
+                "TagsRestoreInput",
+                (
+                    _f("project", "str", required=True),
+                    _f(
+                        "image_ids",
+                        "csv[int]?",
+                        description="Comma-separated image IDs, max 500 (or use image_ids_file).",
+                    ),
+                    _f("image_ids_file", "path?", description=_IMAGE_IDS_FILE_DESC),
+                    _f("tags", "csv[str]", required=True, description="Comma-separated tags to restore."),
+                    _f("apply", "bool", default=False, description="Write to DB. Default is dry-run."),
+                ),
+                schema=TagsRestoreInputSchema,
+            ),
+        ),
+        outputs=(
+            _output(
+                "TagsEditItem",
+                (
+                    _f("image_id", "int"),
+                    _f("action", "restore"),
+                    _f("tags", "list[str]"),
+                    _f("status", "str"),
+                ),
+                schema=TagsEditItem,
+            ),
+            _output(
+                "TagsBulkProgressItem",
+                (
+                    _f("action", "str"),
+                    _f("chunk_images", "int"),
+                    _f("processed", "int"),
+                    _f("status", "str"),
+                ),
+                description=(
+                    "Chunk-progress row emitted by --image-ids-file (bulk) instead of per-image "
+                    "TagsEditItem (Issue #1216). Count fields vary by action."
+                ),
+                schema=TagsBulkProgressItem,
+            ),
+            _output(
+                "TagsRestoreResult",
+                (
+                    _f("target_images", "int"),
+                    _f("tags", "list[str]"),
+                    _f("restored", "int"),
+                    _f("dry_run", "bool"),
+                    _f(
+                        "would_restore",
+                        "int?",
+                        description=(
+                            "Estimated restore count if --apply were run (dry-run only, Issue #1764)."
+                        ),
+                    ),
+                ),
+                schema=TagsRestoreResult,
             ),
         ),
         errors=(ERROR_MODEL,),
