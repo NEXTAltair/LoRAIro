@@ -125,7 +125,7 @@ ADR は OKF (Open Knowledge Format) バンドルとして管理する。各 ADR 
 | [0115](0115-trigger-word-terminology-and-storage.md) | トリガーワード系の 4 経路は用語を分けて明示し、保存先は変えない | 2026-12-01 | Accepted |
 | [0117](0117-reimport-externally-edited-learning-texts.md) | 外部で編集した学習テキスト一式は、既存画像に紐付けた新しい版として取り込む | 2026-12-06 | Accepted |
 | [0118](0118-tag-source-selection-for-export-and-display.md) | タグの出所 (tags.model_id) を、エクスポートの対象と画像詳細の表示で選べるようにする | 2026-12-06 | Accepted |
-| [0119](0119-pony-score-tag-export.md) | Pony/Anima 向けに score_N 品質タグを TXT 先頭へ opt-in で書き出す | 2026-12-17 | Proposed |
+| [0119](0119-pony-score-tag-export.md) | Pony/Anima 向けに score_N 品質タグを TXT 先頭へ opt-in で書き出す | 2026-12-17 | Accepted |
 <!-- OKF-TABLE:END -->
 
 ## ADR テンプレート

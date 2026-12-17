@@ -1,7 +1,7 @@
 ---
 type: ADR
 title: Pony/Anima 向けに score_N 品質タグを TXT 先頭へ opt-in で書き出す
-status: Proposed
+status: Accepted
 timestamp: 2026-12-17
 tags: [export, score-labels, pony, gui, cli]
 ---
