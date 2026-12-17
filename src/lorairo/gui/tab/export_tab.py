@@ -152,8 +152,9 @@ class ExportTabWidget(QWidget):
         # 詳細ペインの in-place タグ編集かを「同一 image_id でタグ集合が変化したか」で判別する。
         self._last_preview_image_id: int | None = None
         self._last_preview_tags: frozenset[str] | None = None
-        # プレビューを出所指定で再計算するため、直近の選択画像のタグ行 (全出所) を保持する (ADR 0118)
+        # プレビューを出所指定で再計算するため、直近の選択画像のタグ行 (全出所) と score_labels を保持する (ADR 0118 / 0119)
         self._last_preview_tag_rows: list[dict[str, Any]] = []
+        self._last_preview_score_labels: list[dict[str, Any]] = []
 
         # 左ペインのタグ集計サービス (db_manager がある場合のみ)。
         self._aggregation_service: StagingTagAggregationService | None = (
@@ -462,6 +463,16 @@ class ExportTabWidget(QWidget):
         self._update_scope_counts()
         self._update_available_resolutions(image_ids)
         self._reload_tag_sources(image_ids)
+        self._reload_score_label_sources(image_ids)
+
+    def _reload_score_label_sources(self, image_ids: list[int]) -> None:
+        """対象画像にある score_labels 保有モデルを取り直して出力バーの選択肢にする (ADR 0119)。"""
+        sources = (
+            self._service_container.dataset_export_service.get_score_label_sources(image_ids)
+            if image_ids
+            else []
+        )
+        self._overlay_bar.set_score_label_sources(sources)
 
     def _reload_tag_sources(self, image_ids: list[int]) -> None:
         """対象画像にあるタグの出所を取り直して出力バーの選択肢にする (ADR 0118)。
@@ -479,8 +490,10 @@ class ExportTabWidget(QWidget):
         """含めるタグの出所の選択が変わったら、選択画像の出力プレビューを選択に合わせる (ADR 0118)。"""
         if self._last_preview_image_id is None:
             return
+        self._overlay_bar.set_selected_score_labels(self._last_preview_score_labels)
         self._overlay_bar.set_selected_image(
-            self._last_preview_image_id, self._preview_tag_names(self._last_preview_tag_rows)
+            self._last_preview_image_id,
+            self._preview_tag_names(self._last_preview_tag_rows),
         )
 
     def _preview_tag_names(self, tag_rows: list[dict[str, Any]]) -> list[str]:
@@ -813,14 +826,18 @@ class ExportTabWidget(QWidget):
             self._last_preview_image_id = None
             self._last_preview_tags = None
             self._last_preview_tag_rows = []
+            self._last_preview_score_labels = []
             return
         image_id = image_data.get("id")
         # 同一タグが複数モデル由来で重複し得るため、export の _resolve_export_tags と同じく
         # 出現順を保った unique 化を行う。プレビューに "smile, smile" が出るのを防ぐ (Codex P2)。
         tag_rows = [t for t in image_data.get("tags", []) if isinstance(t, dict)]
+        score_labels = [sl for sl in image_data.get("score_labels", []) if isinstance(sl, dict)]
         self._last_preview_tag_rows = tag_rows
+        self._last_preview_score_labels = score_labels
         # in-place 編集判定には出所指定の影響を受けない全出所のタグ名を使い、プレビューだけを出所で絞る。
         db_tags = self._unique_tag_names(tag_rows)
+        self._overlay_bar.set_selected_score_labels(score_labels)
         self._overlay_bar.set_selected_image(image_id, self._preview_tag_names(tag_rows))
 
         # in-place 編集判定: 同一画像でタグ集合が変わったとき集計/絞り込みを再計算する (Codex P2)。
@@ -854,6 +871,10 @@ class ExportTabWidget(QWidget):
     @Slot()
     def _on_current_image_cleared(self) -> None:
         """選択クリア時に ExportOverlayBar のライブプレビューも空にする (#949, Codex P2)。"""
+        self._last_preview_image_id = None
+        self._last_preview_tags = None
+        self._last_preview_tag_rows = []
+        self._last_preview_score_labels = []
         self._overlay_bar.set_selected_image(None, [])
 
     @Slot(str)
@@ -990,6 +1011,7 @@ class ExportTabWidget(QWidget):
             merge_caption=merge_caption,
             overlay_plan=overlay_plan,
             tag_model_ids=tag_model_ids,
+            quality_tag_model=self._overlay_bar.selected_quality_tag_model(),
         )
         worker.progress.connect(self._on_export_progress)
         worker.finished.connect(self._on_export_finished)
@@ -1103,6 +1125,9 @@ class ExportTabWidget(QWidget):
             skipped = int(summary["skipped"])
             failed = int(summary["failed"])
             counts_line = f"成功: {exported} 件 / スキップ: {skipped} 件 / 失敗: {failed} 件"
+            missing_ids = summary.get("quality_tag_missing_ids")
+            if missing_ids is not None:
+                counts_line = f"{counts_line}\n品質タグ未付与: {len(missing_ids)} 件"
             if failed > 0:
                 self._overlay_bar.set_exporting(
                     False, f"一部失敗 (成功 {exported} / スキップ {skipped} / 失敗 {failed})"

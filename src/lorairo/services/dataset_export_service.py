@@ -20,6 +20,7 @@ from ..database.access_policy import is_read_only, read_only_scope
 from ..database.db_core import resolve_stored_path
 from ..database.db_manager import ImageDatabaseManager
 from ..database.filter_criteria import ImageFilterCriteria
+from ..domain.quality_tag import ScoreLabelSource, prepend_quality_tag, resolve_quality_tag
 from ..domain.tag_source import TagSource, filter_tags_by_source
 from ..filesystem import FileSystemManager
 from ..utils.language_keys import canonical_language_key, translation_for_language
@@ -51,6 +52,8 @@ class ExportResult:
     completed: dict[int, set[str]] = field(default_factory=dict)
     artifacts: dict[int, list[str]] = field(default_factory=dict)
     failures: dict[int, list[dict[str, str]]] = field(default_factory=dict)
+    quality_tag_model: str | None = None
+    quality_tag_missing_ids: list[int] = field(default_factory=list)
     _destination_owners: dict[Path, int] = field(default_factory=dict, repr=False)
     _colliding_ids: set[int] = field(default_factory=set, repr=False)
 
@@ -108,7 +111,7 @@ class ExportResult:
                 for error in self.failures[image_id]
             )
         ]
-        return {
+        result: dict[str, Any] = {
             "ok": not failed_ids,
             "status": "success" if not failed_ids else "partial_success" if exported_ids else "failed",
             "requested": len(self.image_ids),
@@ -127,6 +130,10 @@ class ExportResult:
                 for image_id in failed_ids
             ],
         }
+        if self.quality_tag_model is not None:
+            result["quality_tag_model"] = self.quality_tag_model
+            result["quality_tag_missing_ids"] = list(self.quality_tag_missing_ids)
+        return result
 
 
 @dataclass
@@ -190,6 +197,7 @@ class DatasetExportService:
         tag_format: str = _DEFAULT_EXPORT_TAG_FORMAT,
         overlay_plan: ExportOverlayPlan | None = None,
         tag_languages: list[str] | None = None,
+        quality_tag_model: str | None = None,
     ) -> ExportResult:
         """Export TXT, caption and JSON with one input read and copy per destination.
 
@@ -199,8 +207,9 @@ class DatasetExportService:
         """
         if not image_ids:
             raise ValueError("image_ids list cannot be empty")
+        quality_tag_model = quality_tag_model or None
         language_roots = self._resolve_language_output_roots(output_path, tag_languages)
-        report = ExportResult(image_ids)
+        report = ExportResult(image_ids, quality_tag_model=quality_tag_model)
         metadata_by_language: dict[str, dict[str, dict[str, Any]]] = {
             language: {} for language, _ in language_roots
         }
@@ -235,6 +244,7 @@ class DatasetExportService:
                         metadata_by_language,
                         staged_ids_by_language,
                         report,
+                        quality_tag_model=quality_tag_model,
                     )
                 except Exception as exc:
                     report.fail(image_id, "input", "export_error", str(exc))
@@ -351,6 +361,21 @@ class DatasetExportService:
                         report.fail(image_id, "input", "export_error", str(exc))
         return preview
 
+    @staticmethod
+    def _resolve_image_quality_tag(
+        image_id: int,
+        data: dict[str, Any],
+        quality_tag_model: str | None,
+        report: ExportResult,
+    ) -> str | None:
+        """選択された品質タグモデルの score_label を解決し、未付与なら欠落 ID を記録する。"""
+        if quality_tag_model is None:
+            return None
+        label = resolve_quality_tag(data.get("score_labels", []), quality_tag_model)
+        if label is None and image_id not in report.quality_tag_missing_ids:
+            report.quality_tag_missing_ids.append(image_id)
+        return label
+
     def _export_all_record(
         self,
         image_id: int,
@@ -364,17 +389,24 @@ class DatasetExportService:
         metadata_by_language: dict[str, dict[str, dict[str, Any]]],
         staged_ids_by_language: dict[str, set[int]],
         report: ExportResult,
+        *,
+        quality_tag_model: str | None = None,
     ) -> None:
         """Share each language's translated tags and copied image across both writers."""
         txt_complete = True
         json_complete = True
+        quality_tag = self._resolve_image_quality_tag(image_id, data, quality_tag_model, report)
         for language, root in language_roots:
             output_image = root / source.name
             try:
-                tags = ", ".join(
-                    self._translate_export_tag_list(
-                        canonical_tags, language, reader, translation_cache[language]
-                    )
+                translated_tags = self._translate_export_tag_list(
+                    canonical_tags, language, reader, translation_cache[language]
+                )
+                json_tags = ", ".join(translated_tags)
+                txt_tags = (
+                    ", ".join(prepend_quality_tag(translated_tags, quality_tag))
+                    if quality_tag
+                    else json_tags
                 )
                 self.file_system_manager.copy_file(source, output_image)
                 report.record_artifact(image_id, output_image)
@@ -383,13 +415,13 @@ class DatasetExportService:
                 txt_complete = json_complete = False
                 continue
             try:
-                self._write_export_text_files(image_id, output_image, tags, captions, report)
+                self._write_export_text_files(image_id, output_image, txt_tags, captions, report)
             except Exception as exc:
                 report.fail(image_id, "txt", "export_error", str(exc))
                 txt_complete = False
             try:
                 metadata_by_language[language][str(output_image)] = self._json_export_payload(
-                    data, tags, captions
+                    data, json_tags, captions
                 )
                 staged_ids_by_language[language].add(image_id)
             except Exception as exc:
@@ -446,6 +478,7 @@ class DatasetExportService:
         should_cancel: Callable[[], bool] | None = None,
         caption_candidates: bool = False,
         tag_model_ids: frozenset[int] | None = None,
+        quality_tag_model: str | None = None,
     ) -> Path:
         """Export dataset in TXT format compatible with kohya-ss training.
 
@@ -473,6 +506,8 @@ class DatasetExportService:
                 複数候補形式で書く (kohya sd-scripts の multiline caption)。``merge_caption`` より優先する。
             tag_model_ids: 含めるタグの出所 (``tags.model_id``) 集合。None は出所で絞らず従来どおり
                 全出所を含める (ADR 0118)。
+            quality_tag_model: TXT の先頭 (trigger より前) へ挿入する score_labels の
+                モデル名 (``models.name``)。None なら挿入せず従来どおり (ADR 0119)。
 
         Returns:
             Path: Path to the exported dataset directory
@@ -484,8 +519,11 @@ class DatasetExportService:
         if not image_ids:
             raise ValueError("image_ids list cannot be empty")
 
+        quality_tag_model = quality_tag_model or None
         tracking = report is not None
-        report = report or ExportResult(image_ids)
+        report = report or ExportResult(image_ids, quality_tag_model=quality_tag_model)
+        if quality_tag_model is not None:
+            report.quality_tag_model = quality_tag_model
         language_roots = self._resolve_language_output_roots(output_path, tag_languages)
         for _, language_output_path in language_roots:
             language_output_path.mkdir(parents=True, exist_ok=True)
@@ -517,6 +555,7 @@ class DatasetExportService:
                 merge_caption=merge_caption,
                 caption_candidates=caption_candidates,
                 tag_model_ids=tag_model_ids,
+                quality_tag_model=quality_tag_model,
                 tag_format=tag_format,
                 overlay_plan=overlay_plan,
                 language_roots=language_roots,
@@ -558,6 +597,7 @@ class DatasetExportService:
         merge_caption: bool,
         caption_candidates: bool,
         tag_model_ids: frozenset[int] | None,
+        quality_tag_model: str | None,
         tag_format: str,
         overlay_plan: ExportOverlayPlan | None,
         language_roots: list[tuple[str, Path]],
@@ -588,6 +628,7 @@ class DatasetExportService:
             ):
                 return False
 
+            quality_tag = self._resolve_image_quality_tag(image_id, image_data, quality_tag_model, report)
             for tag_language, language_output_path in language_roots:
                 txt_file = language_output_path / f"{base_filename}.txt"
                 caption_file = language_output_path / f"{base_filename}.caption"
@@ -596,14 +637,13 @@ class DatasetExportService:
                 self.file_system_manager.copy_file(processed_image_path, output_image_path)
                 report.record_artifact(image_id, output_image_path)
 
-                tags = ", ".join(
-                    self._translate_export_tag_list(
-                        canonical_tags,
-                        tag_language,
-                        reader,
-                        translation_cache_by_language[tag_language],
-                    )
+                translated_tags = self._translate_export_tag_list(
+                    canonical_tags,
+                    tag_language,
+                    reader,
+                    translation_cache_by_language[tag_language],
                 )
+                tags = ", ".join(prepend_quality_tag(translated_tags, quality_tag))
                 if caption_candidates:
                     tags = self._join_caption_candidates(tags, captions)
                 elif merge_caption and captions:
@@ -1269,6 +1309,19 @@ class DatasetExportService:
             出所ごとの TagSource (タグ行数の多い順)。
         """
         return self.db_manager.get_tag_sources(image_ids)
+
+    def get_score_label_sources(self, image_ids: list[int]) -> list[ScoreLabelSource]:
+        """対象画像に ``score_labels`` を持つ scorer モデルを画像数付きで返す (ADR 0119)。
+
+        エクスポートで品質タグ (``quality_tag_model``) を選ぶ UI の選択肢に使う。
+
+        Args:
+            image_ids: エクスポート対象の画像 ID。
+
+        Returns:
+            モデルごとの ScoreLabelSource (画像数の多い順)。
+        """
+        return self.db_manager.get_score_label_sources(image_ids)
 
     def get_available_resolutions(self, image_ids: list[int]) -> dict[int, list[int]]:
         """Get available processed resolutions for given image IDs.

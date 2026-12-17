@@ -66,6 +66,7 @@ def export_images_all_formats(
     resolution: int = 512,
     *,
     tag_languages: list[str] | None = None,
+    quality_tag_model: str | None = None,
 ) -> "ExportOperationResult":
     """Export exact IDs as TXT/caption/JSON in one pass, returning per-ID evidence.
 
@@ -77,7 +78,11 @@ def export_images_all_formats(
     container = ServiceContainer()
     container.set_active_project(project_name)
     return container.dataset_export_service.export_dataset_all_formats(
-        image_ids, Path(output_path), resolution, tag_languages=tag_languages
+        image_ids,
+        Path(output_path),
+        resolution,
+        tag_languages=tag_languages,
+        quality_tag_model=quality_tag_model,
     )
 
 

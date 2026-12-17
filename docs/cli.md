@@ -891,6 +891,7 @@ lorairo-cli --json describe "export create"
 - `output`: `str` (required) - Output directory for exported dataset (CLI: `--output`, `-o`)
 - `resolution`: `int` (optional, default `512`) - Target resolution for processed images (CLI: `--resolution`, `-r`)
 - `tag_languages`: `list[str]?` (optional, default `None`) - Tag languages to export. 'canonical' keeps existing tag output; multiple values create language-specific dataset directories. (CLI: `--tag-language`)
+- `quality_tag_model`: `str?` (optional, default `None`) - Scorer model name (models.name) whose score_label is prepended to TXT tags (before triggers). Ignored by --dry-run preview and metadata.json. (CLI: `--quality-tag-model`)
 - `dry_run`: `bool` (optional, default `False`) - Preview image count and manifest without writing dataset outputs or database records. (CLI: `--dry-run`)
 
 **Output `ExportCreateResult`**
@@ -912,6 +913,8 @@ Partial success exits 3; total failure exits 1; both return ok=false; total_imag
 - `total_images`: `int?` (optional, default `None`)
 - `resolution`: `int?` (optional, default `None`)
 - `tag_languages`: `list[str]?` (optional, default `None`)
+- `quality_tag_model`: `str?` (optional, default `None`)
+- `quality_tag_missing_ids`: `list[int]?` (optional, default `None`)
 - `count`: `int?` (optional, default `None`)
 
 **Output `ExportPreviewItem`**

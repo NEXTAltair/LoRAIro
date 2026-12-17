@@ -21,6 +21,7 @@ from ..domain.generation_metadata import (
     GenerationMetadataResult,
     GenerationMetadataStatus,
 )
+from ..domain.quality_tag import ScoreLabelSource
 from ..domain.tag_source import TagSource
 from ..filesystem import FileSystemManager
 from ..utils.log import logger
@@ -1857,6 +1858,17 @@ class ImageDatabaseManager:
 
         """
         return self.image_repo.get_tag_sources(image_ids)
+
+    def get_score_label_sources(self, image_ids: list[int]) -> list[ScoreLabelSource]:
+        """対象画像に ``score_labels`` を持つ scorer モデルを画像数付きで取得します (ADR 0119)。
+
+        Args:
+            image_ids: 画像IDリスト。
+
+        Returns:
+            モデルごとの ScoreLabelSource (画像数の多い順)。
+        """
+        return self.image_repo.get_score_label_sources(image_ids)
 
     def filter_image_ids_with_tag_changes_since(self, image_ids: list[int], since: datetime) -> list[int]:
         """指定日時以降にタグ変更があった image_id に絞り込む (#614)。

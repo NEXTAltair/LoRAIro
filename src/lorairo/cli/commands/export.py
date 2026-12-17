@@ -7,6 +7,7 @@ image_ids を受け取り、タグ txt / キャプション txt / JSON の全形
 
 from contextlib import ExitStack
 from pathlib import Path
+from typing import Any
 
 import typer
 from rich.table import Table
@@ -28,6 +29,39 @@ app = typer.Typer(help="Dataset export commands")
 
 # Rich console (Issue #254: Windows では safe_box=True で ASCII 罫線)
 console = make_console()
+
+
+def _render_export_summary_table(
+    *,
+    requested_count: int,
+    summary: dict[str, Any],
+    resolution: int,
+    tag_languages: list[str] | None,
+    quality_tag_model: str | None,
+    output_path: Path,
+    dry_run: bool,
+    message: str,
+) -> None:
+    """Render human-readable export or dry-run summary table."""
+    table = Table()
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", style="green")
+    table.add_row("Requested Images", str(requested_count))
+    for metric in (("would_export" if dry_run else "exported"), "skipped", "failed"):
+        table.add_row(metric.title(), str(summary[metric]))
+    table.add_row("Resolution", f"{resolution}px")
+    table.add_row("Tag Languages", ", ".join(tag_languages or ["canonical"]))
+    if not dry_run and quality_tag_model:
+        table.add_row(
+            "Quality Tag Missing",
+            str(len(summary.get("quality_tag_missing_ids", []))),
+        )
+    table.add_row("Output Path", str(output_path))
+    console.print(table)
+    console.print(message)
+    if not summary["ok"]:
+        console.print(f"Retry image IDs: {summary['failed_ids']}")
+        console.print(summary["error_details"])
 
 
 @app.command("create")
@@ -66,6 +100,14 @@ def create(
         help=(
             "Tag language to export. Use 'canonical' for existing tag output; repeat for multiple "
             "language-specific dataset directories."
+        ),
+    ),
+    quality_tag_model: str | None = typer.Option(
+        None,
+        "--quality-tag-model",
+        help=(
+            "Scorer model name (models.name) whose score_label is prepended to TXT tags "
+            "(before triggers). Ignored by --dry-run preview and metadata.json."
         ),
     ),
     dry_run: bool = typer.Option(
@@ -140,8 +182,14 @@ def create(
                 else:
                     console.print(item)
         else:
+            export_kwargs: dict[str, Any] = {"tag_languages": tag_languages}
+            if quality_tag_model is not None:
+                export_kwargs["quality_tag_model"] = quality_tag_model
             report = export_service.export_dataset_all_formats(
-                image_ids, output_path, resolution, tag_languages=tag_languages
+                image_ids,
+                output_path,
+                resolution,
+                **export_kwargs,
             )
             summary = report.summary()
             message = (
@@ -160,19 +208,15 @@ def create(
                 tag_languages=tag_languages or ["canonical"],
             )
         else:
-            table = Table()
-            table.add_column("Metric", style="cyan")
-            table.add_column("Value", style="green")
-            table.add_row("Requested Images", str(len(image_ids)))
-            for metric in (("would_export" if dry_run else "exported"), "skipped", "failed"):
-                table.add_row(metric.title(), str(summary[metric]))
-            table.add_row("Resolution", f"{resolution}px")
-            table.add_row("Tag Languages", ", ".join(tag_languages or ["canonical"]))
-            table.add_row("Output Path", str(output_path))
-            console.print(table)
-            console.print(message)
-            if not summary["ok"]:
-                console.print(f"Retry image IDs: {summary['failed_ids']}")
-                console.print(summary["error_details"])
+            _render_export_summary_table(
+                requested_count=len(image_ids),
+                summary=summary,
+                resolution=resolution,
+                tag_languages=tag_languages,
+                quality_tag_model=quality_tag_model,
+                output_path=output_path,
+                dry_run=dry_run,
+                message=message,
+            )
         if not summary["ok"]:
             raise typer.Exit(code=result_exit_code(summary["status"]))
