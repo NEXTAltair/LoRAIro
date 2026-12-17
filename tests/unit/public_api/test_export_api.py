@@ -323,6 +323,32 @@ class TestExportDataset:
 
         assert result.file_count == 4
 
+    def test_export_images_all_formats_passes_quality_tag_model(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """export_images_all_formats が quality_tag_model を DatasetExportService へ渡す (#1765)。"""
+        from lorairo.public_api.export import export_images_all_formats
+
+        mock_service = MagicMock()
+        mock_container = MagicMock()
+        mock_container.dataset_export_service = mock_service
+        monkeypatch.setattr("lorairo.public_api.export.ServiceContainer", lambda: mock_container)
+
+        export_images_all_formats(
+            "my_project",
+            [1, 2],
+            tmp_path / "out",
+            quality_tag_model="pony_v7_aesthetic",
+        )
+
+        mock_service.export_dataset_all_formats.assert_called_once_with(
+            [1, 2],
+            tmp_path / "out",
+            512,
+            tag_languages=None,
+            quality_tag_model="pony_v7_aesthetic",
+        )
+
 
 @pytest.mark.unit
 class TestExportCriteria:

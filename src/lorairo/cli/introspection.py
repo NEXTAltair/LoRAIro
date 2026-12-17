@@ -449,6 +449,13 @@ class ExportCreateInputSchema(BaseModel):
             "multiple values create language-specific dataset directories."
         ),
     )
+    quality_tag_model: str | None = Field(
+        default=None,
+        description=(
+            "Scorer model name (models.name) whose score_label is prepended to TXT tags "
+            "(before triggers). Ignored by --dry-run preview and metadata.json."
+        ),
+    )
 
     model_config = ConfigDict(title="ExportCreateInput")
 
@@ -471,6 +478,8 @@ class ExportCreateResult(BaseModel):
     total_images: int | None = None
     resolution: int | None = None
     tag_languages: list[str] | None = None
+    quality_tag_model: str | None = None
+    quality_tag_missing_ids: list[int] | None = None
     count: int | None = None
 
     model_config = ConfigDict(title="ExportCreateResult")
@@ -2356,6 +2365,14 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                             "multiple values create language-specific dataset directories."
                         ),
                     ),
+                    _f(
+                        "quality_tag_model",
+                        "str?",
+                        description=(
+                            "Scorer model name (models.name) whose score_label is prepended to TXT tags "
+                            "(before triggers). Ignored by --dry-run preview and metadata.json."
+                        ),
+                    ),
                 ),
                 schema=ExportCreateInputSchema,
             ),
@@ -2377,6 +2394,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                     _f("total_images", "int?"),
                     _f("resolution", "int?"),
                     _f("tag_languages", "list[str]?"),
+                    _f("quality_tag_model", "str?"),
+                    _f("quality_tag_missing_ids", "list[int]?"),
                     _f("count", "int?"),
                 ),
                 description=(

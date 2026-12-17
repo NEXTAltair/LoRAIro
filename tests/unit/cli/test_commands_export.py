@@ -832,3 +832,156 @@ def test_export_read_only_without_dry_run_is_rejected_before_work(mock_export_co
     container.set_active_project.assert_not_called()
     container.dataset_export_service.export_dataset_all_formats.assert_not_called()
     assert not (tmp_path / "uncreated").exists()
+
+
+@pytest.mark.unit
+class TestExportCreateQualityTagModel:
+    """export create の --quality-tag-model オプション (ADR 0119, #1765)。"""
+
+    def test_passes_quality_tag_model_and_reports_missing_ids_in_json(
+        self, mock_export_context, tmp_path
+    ) -> None:
+        """--quality-tag-model 指定時にサービスへ渡り、JSON 結果に quality_tag_missing_ids が含まれる。"""
+        from lorairo.services.dataset_export_service import ExportResult
+
+        container, _ = mock_export_context
+
+        def export_with_missing(image_ids, output_path, resolution, **kwargs):
+            report = ExportResult(image_ids, quality_tag_model=kwargs.get("quality_tag_model"))
+            report.completed = {image_id: {"txt", "json"} for image_id in image_ids}
+            report.quality_tag_missing_ids = [2]
+            return report
+
+        container.dataset_export_service.export_dataset_all_formats.side_effect = export_with_missing
+
+        result = runner.invoke(
+            app,
+            [
+                "--json",
+                "export",
+                "create",
+                "--project",
+                "proj",
+                "--image-ids",
+                "1,2",
+                "--output",
+                str(tmp_path / "out"),
+                "--quality-tag-model",
+                "pony_v7_aesthetic",
+            ],
+        )
+
+        assert result.exit_code == 0, result.output
+        kwargs = container.dataset_export_service.export_dataset_all_formats.call_args.kwargs
+        assert kwargs["quality_tag_model"] == "pony_v7_aesthetic"
+        row = json.loads(result.stdout.splitlines()[-1])
+        assert row["quality_tag_model"] == "pony_v7_aesthetic"
+        assert row["quality_tag_missing_ids"] == [2]
+
+    def test_omits_quality_tag_fields_when_not_specified(self, mock_export_context, tmp_path) -> None:
+        """未指定時は quality_tag_model=None が渡り、JSON にも表にも品質タグ行は出ない。"""
+        container, _ = mock_export_context
+
+        json_res = runner.invoke(
+            app,
+            [
+                "--json",
+                "export",
+                "create",
+                "--project",
+                "proj",
+                "--image-ids",
+                "1",
+                "--output",
+                str(tmp_path / "out_json"),
+            ],
+        )
+        assert json_res.exit_code == 0
+        kwargs = container.dataset_export_service.export_dataset_all_formats.call_args.kwargs
+        assert kwargs.get("quality_tag_model") is None
+        row = json.loads(json_res.stdout.splitlines()[-1])
+        assert "quality_tag_model" not in row
+        assert "quality_tag_missing_ids" not in row
+
+        text_res = runner.invoke(
+            app,
+            [
+                "export",
+                "create",
+                "--project",
+                "proj",
+                "--image-ids",
+                "1",
+                "--output",
+                str(tmp_path / "out_text"),
+            ],
+        )
+        assert text_res.exit_code == 0
+        assert "Quality Tag Missing" not in text_res.stdout
+
+    def test_table_shows_quality_tag_missing_count_when_specified(
+        self, mock_export_context, tmp_path
+    ) -> None:
+        """非 JSON 出力では --quality-tag-model 指定時のみ表に Quality Tag Missing 行を出す。"""
+        from lorairo.services.dataset_export_service import ExportResult
+
+        container, _ = mock_export_context
+
+        def export_with_missing(image_ids, output_path, resolution, **kwargs):
+            report = ExportResult(image_ids, quality_tag_model=kwargs.get("quality_tag_model"))
+            report.completed = {image_id: {"txt", "json"} for image_id in image_ids}
+            report.quality_tag_missing_ids = [2, 3]
+            return report
+
+        container.dataset_export_service.export_dataset_all_formats.side_effect = export_with_missing
+
+        result = runner.invoke(
+            app,
+            [
+                "export",
+                "create",
+                "--project",
+                "proj",
+                "--image-ids",
+                "1,2,3",
+                "--output",
+                str(tmp_path / "out"),
+                "--quality-tag-model",
+                "pony_v7_aesthetic",
+            ],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Quality Tag Missing" in result.stdout
+        assert "2" in result.stdout
+
+    def test_dry_run_does_not_pass_quality_tag_model_to_preview(
+        self, real_export_context, tmp_path
+    ) -> None:
+        """--dry-run との併用でも preview_dataset_all_formats には渡さない (preview は対象外)。"""
+        service, _db, _paths = real_export_context
+        from unittest.mock import patch
+
+        with patch.object(
+            service, "preview_dataset_all_formats", wraps=service.preview_dataset_all_formats
+        ) as spy:
+            result = runner.invoke(
+                app,
+                [
+                    "export",
+                    "create",
+                    "--dry-run",
+                    "--project",
+                    "synthetic",
+                    "--image-ids",
+                    "1",
+                    "--output",
+                    str(tmp_path / "out"),
+                    "--quality-tag-model",
+                    "pony_v7_aesthetic",
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        assert "quality_tag_model" not in spy.call_args.kwargs
+        assert "Quality Tag Missing" not in result.stdout
