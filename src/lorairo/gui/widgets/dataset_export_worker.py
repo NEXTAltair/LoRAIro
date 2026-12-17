@@ -38,6 +38,7 @@ class DatasetExportWorker(QObject):
         merge_caption: bool = False,
         overlay_plan: ExportOverlayPlan | None = None,
         tag_model_ids: frozenset[int] | None = None,
+        quality_tag_model: str | None = None,
     ) -> None:
         """Initialize export worker.
 
@@ -50,6 +51,8 @@ class DatasetExportWorker(QObject):
             merge_caption: Whether to merge captions with tags
             overlay_plan: 出力オーバーレイプラン (ADR 0080)。None で従来挙動を維持する。
             tag_model_ids: 含めるタグの出所 (``tags.model_id``) 集合。None で全出所 (ADR 0118)。
+            quality_tag_model: TXT の先頭へ挿入する score_labels のモデル名 (ADR 0119)。
+                None で挿入しない。
         """
         super().__init__()
         self.export_service = export_service
@@ -60,6 +63,7 @@ class DatasetExportWorker(QObject):
         self.merge_caption = merge_caption
         self.overlay_plan = overlay_plan
         self.tag_model_ids = tag_model_ids
+        self.quality_tag_model = quality_tag_model
         self._cancelled = False
         self.report = ExportResult(image_ids)
 
@@ -120,6 +124,7 @@ class DatasetExportWorker(QObject):
                     caption_candidates=self.export_format == "txt_candidates",
                     overlay_plan=self.overlay_plan,
                     tag_model_ids=self.tag_model_ids,
+                    quality_tag_model=self.quality_tag_model,
                     report=self.report,
                     progress_callback=_on_progress,
                     should_cancel=lambda: self._cancelled,

@@ -462,6 +462,16 @@ class ExportTabWidget(QWidget):
         self._update_scope_counts()
         self._update_available_resolutions(image_ids)
         self._reload_tag_sources(image_ids)
+        self._reload_score_label_sources(image_ids)
+
+    def _reload_score_label_sources(self, image_ids: list[int]) -> None:
+        """対象画像にある score_labels 保有モデルを取り直して出力バーの選択肢にする (ADR 0119)。"""
+        sources = (
+            self._service_container.dataset_export_service.get_score_label_sources(image_ids)
+            if image_ids
+            else []
+        )
+        self._overlay_bar.set_score_label_sources(sources)
 
     def _reload_tag_sources(self, image_ids: list[int]) -> None:
         """対象画像にあるタグの出所を取り直して出力バーの選択肢にする (ADR 0118)。
@@ -990,6 +1000,7 @@ class ExportTabWidget(QWidget):
             merge_caption=merge_caption,
             overlay_plan=overlay_plan,
             tag_model_ids=tag_model_ids,
+            quality_tag_model=self._overlay_bar.selected_quality_tag_model(),
         )
         worker.progress.connect(self._on_export_progress)
         worker.finished.connect(self._on_export_finished)

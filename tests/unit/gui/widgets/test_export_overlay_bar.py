@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 import pytest
 from PySide6.QtWidgets import QLabel
 
+from lorairo.domain.quality_tag import ScoreLabelSource
 from lorairo.domain.tag_source import TagSource
 from lorairo.gui.widgets.export_overlay_bar import ExportOverlayBar
 from lorairo.services.export_overlay import ExportTagOverlay
@@ -576,3 +577,49 @@ class TestTagSourceSelection:
         bar.set_tag_sources(self._sources())
 
         assert bar.selected_tag_model_ids() == frozenset({1, 3})
+
+
+class TestQualityTagSelection:
+    """品質タグコンボの選択状態・再読み込み・tooltip (ADR 0119, #1765)。"""
+
+    def test_initial_and_empty_sources_have_only_none_option(self, bar: ExportOverlayBar) -> None:
+        """初期状態と空ソース設定後は「付けない」のみが選ばれ None を返す。"""
+        assert bar.selected_quality_tag_model() is None
+        assert bar._quality_tag_combo.count() == 1
+        assert bar._quality_tag_combo.itemText(0) == "付けない"
+
+        bar.set_score_label_sources([])
+        assert bar.selected_quality_tag_model() is None
+        assert bar._quality_tag_combo.count() == 1
+
+    def test_selects_score_label_source_model_name(self, bar: ExportOverlayBar) -> None:
+        """モデル候補を設定して選択すると、選択中モデル名を返す。"""
+        bar.set_score_label_sources([ScoreLabelSource("pony_v7_aesthetic", 2)])
+
+        assert bar._quality_tag_combo.count() == 2
+        assert bar._quality_tag_combo.itemText(1) == "pony_v7_aesthetic (2枚)"
+        bar._quality_tag_combo.setCurrentIndex(1)
+        assert bar.selected_quality_tag_model() == "pony_v7_aesthetic"
+
+    def test_resetting_sources_clears_missing_selection_back_to_none(self, bar: ExportOverlayBar) -> None:
+        """再設定で選択中のモデルが消えたら None に戻り、残っていれば選択を保つ。"""
+        bar.set_score_label_sources(
+            [
+                ScoreLabelSource("pony_v7_aesthetic", 2),
+                ScoreLabelSource("aesthetic_shadow_v1", 1),
+            ]
+        )
+        bar._quality_tag_combo.setCurrentIndex(bar._quality_tag_combo.findData("pony_v7_aesthetic"))
+        assert bar.selected_quality_tag_model() == "pony_v7_aesthetic"
+
+        # 残っている場合は保持
+        bar.set_score_label_sources([ScoreLabelSource("pony_v7_aesthetic", 3)])
+        assert bar.selected_quality_tag_model() == "pony_v7_aesthetic"
+
+        # 消えたら「付けない」(None) に戻る
+        bar.set_score_label_sources([ScoreLabelSource("aesthetic_shadow_v1", 1)])
+        assert bar.selected_quality_tag_model() is None
+
+    def test_quality_tag_combo_tooltip_mentions_keep_tokens(self, bar: ExportOverlayBar) -> None:
+        """品質タグコンボの tooltip に keep_tokens の注意書きを含む。"""
+        assert "keep_tokens" in bar._quality_tag_combo.toolTip()

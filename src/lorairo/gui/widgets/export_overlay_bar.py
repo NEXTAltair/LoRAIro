@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from lorairo.domain.quality_tag import ScoreLabelSource
 from lorairo.domain.tag_source import TagSource
 from lorairo.gui import theme
 from lorairo.gui.widgets.ds_button import DsButton
@@ -303,6 +304,33 @@ class ExportOverlayBar(QWidget):
             return None
         return checked
 
+    def set_score_label_sources(self, sources: list[ScoreLabelSource]) -> None:
+        """品質タグの選択肢を対象画像にある ``score_labels`` 保有モデルで置き換える (ADR 0119)。
+
+        再設定後も現在選択中のモデルが候補に残っていれば選択を保ち、
+        消えていれば「付けない」(None) に戻す。
+
+        Args:
+            sources: 対象画像に ``score_labels`` を持つモデルの集計結果。
+        """
+        previous = self.selected_quality_tag_model()
+        self._quality_tag_combo.blockSignals(True)
+        self._quality_tag_combo.clear()
+        self._quality_tag_combo.addItem("付けない", None)
+        for source in sources:
+            self._quality_tag_combo.addItem(
+                f"{source.model_name} ({source.image_count}枚)",
+                source.model_name,
+            )
+        restored = self._quality_tag_combo.findData(previous) if previous is not None else 0
+        self._quality_tag_combo.setCurrentIndex(restored if restored >= 0 else 0)
+        self._quality_tag_combo.blockSignals(False)
+
+    def selected_quality_tag_model(self) -> str | None:
+        """選択中の品質タグモデル名 (``models.name``) を返す。「付けない」なら None。"""
+        data = self._quality_tag_combo.currentData()
+        return str(data) if data else None
+
     def changed_since_enabled(self) -> bool:
         """changed-since フィルタが有効かを返す。"""
         return self._changed_since_filter.is_enabled()
@@ -512,6 +540,18 @@ class ExportOverlayBar(QWidget):
         for value, label in _FORMAT_CHOICES:
             self._format_combo.addItem(label, value)
         row.addWidget(self._format_combo)
+
+        quality_label = QLabel("品質タグ")
+        quality_label.setStyleSheet(f"color: {theme.INK_SOFT}; font-size: {theme.FONT_SIZE_SMALL}px;")
+        row.addWidget(quality_label)
+        self._quality_tag_combo = QComboBox()
+        self._quality_tag_combo.setObjectName("qualityTagCombo")
+        self._quality_tag_combo.setToolTip(
+            "選んだモデルの品質タグをタグ列の先頭 (トリガー語より前) に書き出します。"
+            "kohya の keep_tokens でトリガー語を固定している場合は値を 1 増やしてください。"
+        )
+        self._quality_tag_combo.addItem("付けない", None)
+        row.addWidget(self._quality_tag_combo)
 
         # 含めるタグの出所 (ADR 0118)。選択肢が 2 つ以上あるときだけ表示する。
         self._source_menu = QMenu(self)

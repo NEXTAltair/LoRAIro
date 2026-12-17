@@ -13,6 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from lorairo.domain.quality_tag import ScoreLabelSource
 from lorairo.domain.tag_source import TagSource
 from lorairo.gui.state.staging_state import StagingStateManager
 from lorairo.gui.tab.export_tab import ExportTabWidget
@@ -40,6 +41,8 @@ def service_container() -> Mock:
     container.dataset_export_service.get_available_resolutions.return_value = {}
     # ADR 0118: タグの出所の選択肢はデフォルトで無し (個別テストで上書きする)。
     container.dataset_export_service.get_tag_sources.return_value = []
+    # ADR 0119: 品質タグの選択肢もデフォルトで無し (個別テストで上書きする)。
+    container.dataset_export_service.get_score_label_sources.return_value = []
     return container
 
 
@@ -1563,3 +1566,66 @@ def test_on_tag_db_ready_wires_panel_translation(db_tab: ExportTabWidget) -> Non
     db_tab.on_tag_db_ready()
     assert db_tab.staging_tag_panel._reader is reader
     assert db_tab.staging_tag_panel._language_combo.isEnabled()
+
+
+@pytest.mark.gui
+def test_staging_change_loads_score_label_sources_into_overlay_bar(
+    qtbot, monkeypatch, service_container: Mock, staging_manager: StagingStateManager
+) -> None:
+    """ステージング集合が変わると get_tag_sources と同じタイミングで get_score_label_sources が呼ばれる (#1765)。"""
+    service_container.dataset_export_service.get_score_label_sources.return_value = [
+        ScoreLabelSource("pony_v7_aesthetic", 2)
+    ]
+    widget = _prepare_source_export(qtbot, monkeypatch, service_container, staging_manager)
+
+    service_container.dataset_export_service.get_score_label_sources.assert_called_with([1, 2, 3])
+    assert widget._overlay_bar._quality_tag_combo.count() == 2
+    assert widget._overlay_bar._quality_tag_combo.itemData(1) == "pony_v7_aesthetic"
+
+
+@pytest.mark.gui
+@pytest.mark.parametrize("export_format", ["txt_separate", "txt_merged", "txt_candidates"])
+def test_export_txt_passes_selected_quality_tag_model(
+    qtbot,
+    monkeypatch,
+    service_container: Mock,
+    staging_manager: StagingStateManager,
+    export_format: str,
+) -> None:
+    """TXT 系形式で品質タグを選ぶと worker 経由で quality_tag_model が渡る (#1765)。"""
+    service_container.dataset_export_service.get_score_label_sources.return_value = [
+        ScoreLabelSource("pony_v7_aesthetic", 3)
+    ]
+    widget = _prepare_source_export(qtbot, monkeypatch, service_container, staging_manager)
+    fmt_combo = widget._overlay_bar._format_combo
+    fmt_combo.setCurrentIndex(fmt_combo.findData(export_format))
+    q_combo = widget._overlay_bar._quality_tag_combo
+    q_combo.setCurrentIndex(q_combo.findData("pony_v7_aesthetic"))
+
+    widget._overlay_bar._export_btn.click()
+
+    _, kwargs = service_container.dataset_export_service.export_with_criteria.call_args
+    assert kwargs["quality_tag_model"] == "pony_v7_aesthetic"
+
+
+@pytest.mark.gui
+def test_export_json_does_not_pass_quality_tag_model(
+    qtbot,
+    monkeypatch,
+    service_container: Mock,
+    staging_manager: StagingStateManager,
+) -> None:
+    """JSON 形式では worker が export_with_criteria に quality_tag_model を渡さない (#1765)。"""
+    service_container.dataset_export_service.get_score_label_sources.return_value = [
+        ScoreLabelSource("pony_v7_aesthetic", 3)
+    ]
+    widget = _prepare_source_export(qtbot, monkeypatch, service_container, staging_manager)
+    fmt_combo = widget._overlay_bar._format_combo
+    fmt_combo.setCurrentIndex(fmt_combo.findData("json"))
+    q_combo = widget._overlay_bar._quality_tag_combo
+    q_combo.setCurrentIndex(q_combo.findData("pony_v7_aesthetic"))
+
+    widget._overlay_bar._export_btn.click()
+
+    _, kwargs = service_container.dataset_export_service.export_with_criteria.call_args
+    assert "quality_tag_model" not in kwargs
